@@ -232,12 +232,15 @@ export function ChatPage() {
     c.archiveSession(session.id);
   };
 
-  const startNewChat = (agent: Agent | null) => {
+  const startNewChat = (
+    agent: Agent | null,
+    projectId: string | null = null,
+  ) => {
     // A manual ⊕ pick outranks a pending deep link; when called FROM the
     // intent effect the ref is already set to this param, so this is a no-op.
     supersedeAgentIntent();
     setSessionTransition(null);
-    if (agent) c.handleStartNewChat(agent);
+    if (agent) c.handleStartNewChat(agent, projectId);
     else c.handleNewChat();
     setComposingNew(true);
   };
@@ -337,8 +340,7 @@ export function ChatPage() {
         onPrefetchSession={prefetchSession}
         projects={projects}
         onNewProjectChat={(projectId, agent) => {
-          c.handleProjectChange(projectId, { forceNewChat: true });
-          startNewChat(agent);
+          startNewChat(agent, projectId);
         }}
       />
     </div>

@@ -483,6 +483,24 @@ describe("useChatController project context", () => {
     expect(h.store.setActiveSession).toHaveBeenCalledWith(null);
   });
 
+  it("starts a new chat in the project requested by the project menu", () => {
+    h.store.activeSessionId = null;
+    h.store.selectedProjectId = null;
+    h.store.selectedAgentId = agentA.id;
+    h.sessions = [];
+    h.agents = [agentA, agentB];
+    h.projects = [project];
+
+    const { result } = renderHook(() => useChatController());
+    h.store.setSelectedProjectId.mockClear();
+    h.store.setActiveSession.mockClear();
+
+    act(() => result.current.handleStartNewChat(agentB, project.id));
+
+    expect(h.store.setSelectedProjectId).toHaveBeenCalledWith(project.id);
+    expect(h.store.setActiveSession).toHaveBeenCalledWith(null);
+  });
+
   it("clears the current session project when using the plain new-chat action", () => {
     const projectSession = makeSession({
       id: "project-session",

@@ -456,7 +456,7 @@ describe("ChatPage ?agent= deep link", () => {
   it("starts a new chat with the linked agent and strips the param", () => {
     const { replace } = renderPage("agent=agent-1");
     expect(mockStartNewChat).toHaveBeenCalledTimes(1);
-    expect(mockStartNewChat).toHaveBeenCalledWith(agent);
+    expect(mockStartNewChat).toHaveBeenCalledWith(agent, null);
     expect(replace).toHaveBeenCalledWith("/acme/chat");
     // composingNew opened the conversation pane instead of the neutral prompt.
     expect(screen.getByText("chat-input")).toBeInTheDocument();
@@ -490,7 +490,7 @@ describe("ChatPage ?agent= deep link", () => {
     availableAgentsRef.current = [agent];
     agentsSettledRef.current = true;
     rerender();
-    expect(mockStartNewChat).toHaveBeenCalledWith(agent);
+    expect(mockStartNewChat).toHaveBeenCalledWith(agent, null);
     expect(replace).toHaveBeenCalledWith("/acme/chat");
   });
 
@@ -543,10 +543,11 @@ describe("ChatPage project chat entry", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "new-project-chat" }));
 
-    expect(mockHandleProjectChange).toHaveBeenCalledWith("project-1", {
-      forceNewChat: true,
-    });
-    expect(mockStartNewChat).toHaveBeenCalledWith({ id: "agent-1", name: "Alpha" });
+    expect(mockHandleProjectChange).not.toHaveBeenCalled();
+    expect(mockStartNewChat).toHaveBeenCalledWith(
+      { id: "agent-1", name: "Alpha" },
+      "project-1",
+    );
   });
 });
 

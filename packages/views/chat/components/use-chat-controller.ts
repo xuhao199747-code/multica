@@ -716,13 +716,14 @@ export function useChatController(opts?: { isActive?: boolean }) {
   // active session so the user lands on an empty compose for that agent. The
   // session row is created lazily on the first send (see ensureSession).
   const handleStartNewChat = useCallback(
-    (agent: Agent) => {
+    (agent: Agent, projectId: string | null = null) => {
       uiLogger.info("startNewChat", {
         agentId: agent.id,
+        projectId,
         previousSessionId: activeSessionId,
       });
       setSelectedAgentId(agent.id);
-      setSelectedProjectId(null);
+      setSelectedProjectId(projectId);
       setActiveSession(null);
       requestInputFocus();
     },
