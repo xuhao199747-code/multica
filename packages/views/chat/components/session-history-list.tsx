@@ -1,12 +1,14 @@
 "use client";
 
-import { useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { AnimatePresence, motion, useIsPresent } from "motion/react";
 import { Virtuoso, type Components } from "react-virtuoso";
+import { ChevronDown } from "@multica/ui/icons";
 import { useReducedMotion } from "@multica/core/appearance";
 import { UI_EASE_OUT, UI_MOTION_DURATION } from "@multica/ui/lib/motion";
 import { cn } from "@multica/ui/lib/utils";
 import type { ChatSession } from "@multica/core/types";
+import { useT } from "../../i18n";
 
 type ListContext = { footer?: ReactNode };
 
@@ -19,6 +21,9 @@ type ListContext = { footer?: ReactNode };
  * never swaps the scroller element or resets scroll position.
  */
 export const SESSION_LIST_VIRTUALIZE_AFTER = 60;
+
+/** Keep pinned chats plus this many unpinned chats before offering “show more”. */
+export const SESSION_LIST_COLLAPSE_AFTER = 6;
 
 // Keep component identities stable, including when there is no archive entry.
 // Passing an explicit undefined components prop breaks Virtuoso 4.18 builds.
@@ -59,6 +64,8 @@ export function SessionHistoryList({
   estimatedRowHeight = 56,
   animateExit = false,
   scrollable = true,
+  collapseAfter,
+  alwaysVisibleId,
 }: {
   sessions: ChatSession[];
   renderRow: (session: ChatSession) => ReactNode;
@@ -69,45 +76,88 @@ export function SessionHistoryList({
   animateExit?: boolean;
   /** Let a parent group own scrolling when several sections share one list. */
   scrollable?: boolean;
+  /** Pinned chats stay visible; hide unpinned chats beyond this count. */
+  collapseAfter?: number;
+  /** Keep the currently open chat visible even when it falls outside the window. */
+  alwaysVisibleId?: string | null;
 }) {
+  const { t } = useT("chat");
   const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
+  const [expanded, setExpanded] = useState(false);
+  const visibleSessions = useMemo(() => {
+    if (collapseAfter == null) return sessions;
+    const pinned = sessions.filter((session) => session.pinned);
+    const unpinned = sessions.filter((session) => !session.pinned);
+    if (unpinned.length <= collapseAfter || expanded) return sessions;
+    const visibleIds = new Set(pinned.map((session) => session.id));
+    for (const session of unpinned.slice(0, collapseAfter)) {
+      visibleIds.add(session.id);
+    }
+    if (alwaysVisibleId) visibleIds.add(alwaysVisibleId);
+    return sessions.filter((session) => visibleIds.has(session.id));
+  }, [sessions, collapseAfter, expanded, alwaysVisibleId]);
+  const canCollapse =
+    collapseAfter != null &&
+    sessions.filter((session) => !session.pinned).length > collapseAfter;
+  const hiddenCount = sessions.length - visibleSessions.length;
+  const toggle = canCollapse ? (
+    <button
+      type="button"
+      aria-expanded={expanded}
+      onClick={() => setExpanded((current) => !current)}
+      className="flex w-full items-center gap-1 rounded-md px-2 py-1 text-left text-caption font-medium text-muted-foreground outline-none transition-colors hover:bg-accent/50 hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring"
+    >
+      <ChevronDown
+        aria-hidden="true"
+        className={cn(
+          "size-3.5 shrink-0 transition-transform",
+          expanded && "rotate-180",
+        )}
+      />
+      {expanded
+        ? t(($) => $.list.show_less)
+        : t(($) => $.list.show_more, { count: hiddenCount })}
+    </button>
+  ) : null;
+  const listFooter = footer || toggle ? <>{footer}{toggle}</> : undefined;
   const height =
     maxHeight == null
       ? "100%"
-      : Math.min(maxHeight, sessions.length * estimatedRowHeight);
+      : Math.min(maxHeight, visibleSessions.length * estimatedRowHeight);
 
   if (animateExit) {
-    const virtualize = sessions.length > SESSION_LIST_VIRTUALIZE_AFTER;
+    const virtualize = visibleSessions.length > SESSION_LIST_VIRTUALIZE_AFTER;
+    const useScroller = scrollable && (virtualize || maxHeight != null);
     return (
       <div
         ref={setScrollEl}
         data-chat-session-scroller=""
-        className={scrollable ? "overflow-y-auto" : "overflow-visible"}
-        style={{ height: scrollable ? height : "auto" }}
+        className={useScroller ? "overflow-y-auto" : "overflow-visible"}
+        style={{ height: useScroller ? height : "auto" }}
       >
-        {virtualize && scrollable ? (
+        {virtualize && useScroller ? (
           scrollEl ? (
             <Virtuoso
               customScrollParent={scrollEl}
-              data={sessions}
+              data={visibleSessions}
               defaultItemHeight={estimatedRowHeight}
               increaseViewportBy={200}
               computeItemKey={(_, session) => session.id}
               itemContent={(_, session) => renderRow(session)}
               components={COMPONENTS}
-              context={{ footer }}
+              context={{ footer: listFooter }}
             />
           ) : null
         ) : (
           <>
             <AnimatePresence initial={false}>
-              {sessions.map((session) => (
+              {visibleSessions.map((session) => (
                 <SessionExitRow key={session.id}>
                   {renderRow(session)}
                 </SessionExitRow>
               ))}
             </AnimatePresence>
-            {footer}
+            {listFooter}
           </>
         )}
       </div>
@@ -117,13 +167,13 @@ export function SessionHistoryList({
   return (
     <Virtuoso
       style={{ height }}
-      data={sessions}
+      data={visibleSessions}
       defaultItemHeight={estimatedRowHeight}
       increaseViewportBy={200}
       computeItemKey={(_, session) => session.id}
       itemContent={(_, session) => renderRow(session)}
       components={COMPONENTS}
-      context={{ footer }}
+      context={{ footer: listFooter }}
     />
   );
 }

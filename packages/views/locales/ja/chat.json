@@ -263,6 +263,8 @@
     "archived_title": "アーカイブ済み",
     "row_actions_aria": "チャットの操作",
     "unread_label": "{{value}} 件の未読",
+    "show_more": "さらに {{count}} 件表示",
+    "show_less": "折りたたむ",
     "wakeup_preview": "報告に戻りました",
     "wakeup_active": "報告待ち"
   },

@@ -268,6 +268,8 @@
     "archived_title": "Archivado",
     "row_actions_aria": "Acciones del chat",
     "unread_label": "{{value}} sin leer",
+    "show_more": "Mostrar {{count}} más",
+    "show_less": "Mostrar menos",
     "wakeup_preview": "Volvió a informar",
     "wakeup_active": "Esperando para informar"
   },

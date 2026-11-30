@@ -268,6 +268,8 @@
     "archived_title": "Archived",
     "row_actions_aria": "Chat actions",
     "unread_label": "{{value}} unread",
+    "show_more": "Show {{count}} more",
+    "show_less": "Show less",
     "wakeup_preview": "Came back to report",
     "wakeup_active": "Waiting to report back"
   },

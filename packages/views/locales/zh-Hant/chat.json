@@ -263,6 +263,8 @@
     "archived_title": "已歸檔",
     "row_actions_aria": "聊天操作",
     "unread_label": "{{value}} 則未讀",
+    "show_more": "再顯示 {{count}} 個",
+    "show_less": "收合",
     "wakeup_preview": "回來匯報",
     "wakeup_active": "等待回來匯報"
   },

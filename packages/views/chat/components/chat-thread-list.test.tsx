@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach, type Mock } from "vitest";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { VirtuosoMockContext } from "react-virtuoso";
 import { I18nProvider } from "@multica/core/i18n/react";
@@ -400,6 +400,77 @@ describe("ChatThreadList project groups", () => {
     fireEvent.click(emptyHeader.parentElement!.querySelector('button:not([aria-expanded])')!);
     fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Alpha" }));
     expect(onNewProjectChat).toHaveBeenCalledWith("project-empty", agent);
+  });
+
+  it("folds project chats after six unpinned chats while keeping pinned chats visible", async () => {
+    const projectSessions = [
+      makeSession({
+        id: "alpha-pinned",
+        project_id: "project-alpha",
+        pinned: true,
+        updated_at: "2026-07-08T04:00:00Z",
+      }),
+      ...Array.from({ length: 8 }, (_, index) =>
+        makeSession({
+          id: `alpha-${index}`,
+          project_id: "project-alpha",
+          updated_at: `2026-07-08T03:00:0${7 - index}Z`,
+        }),
+      ),
+    ];
+    renderList(null, {
+      renderedSessions: projectSessions,
+      projects: [projects[0]!],
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Alpha \(9\)/ }));
+    expect(screen.getByText("Chat alpha-pinned")).toBeInTheDocument();
+    expect(screen.getByText("Chat alpha-0")).toBeInTheDocument();
+    expect(screen.getByText("Chat alpha-5")).toBeInTheDocument();
+    expect(screen.queryByText("Chat alpha-6")).not.toBeInTheDocument();
+
+    const more = screen.getByRole("button", { name: "Show 2 more" });
+    expect(more).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(more);
+    expect(screen.getByText("Chat alpha-7")).toBeInTheDocument();
+
+    const less = screen.getByRole("button", { name: "Show less" });
+    expect(less).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(less);
+    await waitFor(() =>
+      expect(screen.queryByText("Chat alpha-6")).not.toBeInTheDocument(),
+    );
+  });
+
+  it("keeps the active chat visible when it falls outside the folded window", () => {
+    const projectSessions = Array.from({ length: 8 }, (_, index) =>
+      makeSession({
+        id: `alpha-${index}`,
+        project_id: "project-alpha",
+        updated_at: `2026-07-08T03:00:0${7 - index}Z`,
+      }),
+    );
+    renderList("alpha-7", {
+      renderedSessions: projectSessions,
+      projects: [projects[0]!],
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Alpha \(8\)/ }));
+    expect(screen.getByText("Chat alpha-7")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Show 1 more" })).toBeInTheDocument();
+  });
+
+  it("folds long ungrouped history after six unpinned chats", () => {
+    renderList(null, {
+      renderedSessions: Array.from({ length: 8 }, (_, index) =>
+        makeSession({ id: `history-${index}` }),
+      ),
+    });
+
+    expect(screen.getByText("Chat history-0")).toBeInTheDocument();
+    expect(screen.queryByText("Chat history-6")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Show 2 more" }));
+    expect(screen.getByText("Chat history-7")).toBeInTheDocument();
   });
 
   it("keeps empty project groups available when there are no chats at all", () => {

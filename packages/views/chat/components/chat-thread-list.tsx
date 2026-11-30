@@ -69,7 +69,11 @@ import { removeChatMessageFromCaches } from "@multica/core/realtime";
 import { useLocale, useT } from "../../i18n";
 import { ProjectMenu } from "../../projects/components/project-row-actions";
 import { getProjectFoldersExtension, useProjectFolders } from "../../extensions";
-import { SESSION_LIST_VIRTUALIZE_AFTER, SessionHistoryList } from "./session-history-list";
+import {
+  SESSION_LIST_COLLAPSE_AFTER,
+  SESSION_LIST_VIRTUALIZE_AFTER,
+  SessionHistoryList,
+} from "./session-history-list";
 import { SessionRenameInput } from "./session-rename-input";
 import { AgentPicker } from "./new-chat-button";
 
@@ -1180,6 +1184,8 @@ export function ChatThreadList({
             sessions={projectSessions}
             renderRow={renderRow}
             animateExit
+            collapseAfter={SESSION_LIST_COLLAPSE_AFTER}
+            alwaysVisibleId={activeSessionId}
             scrollable={
               projectSessions.length > SESSION_LIST_VIRTUALIZE_AFTER
             }
@@ -1408,6 +1414,8 @@ export function ChatThreadList({
               sessions={ungroupedSessions}
               renderRow={renderRow}
               animateExit
+              collapseAfter={SESSION_LIST_COLLAPSE_AFTER}
+              alwaysVisibleId={activeSessionId}
               scrollable={ungroupedSessions.length > SESSION_LIST_VIRTUALIZE_AFTER}
             />
           )}

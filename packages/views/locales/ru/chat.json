@@ -278,6 +278,8 @@
     "archived_title": "Архив",
     "row_actions_aria": "Действия с чатом",
     "unread_label": "{{value}} непрочитанных",
+    "show_more": "Показать ещё {{count}}",
+    "show_less": "Свернуть",
     "wakeup_preview": "Вернулся с отчётом",
     "wakeup_active": "Ждёт, чтобы вернуться с отчётом"
   },
