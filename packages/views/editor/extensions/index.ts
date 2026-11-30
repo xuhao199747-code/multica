@@ -130,6 +130,8 @@ export interface EditorExtensionsOptions {
   getMentionContextItems?: () => MentionItem[];
   mentionHideGuests?: boolean;
   mentionHideSquads?: boolean;
+  /** Keep only issue/project/doc reference targets (chat: one user, one agent). */
+  mentionContextOnly?: boolean;
   /** When true, attach the `/` picker. Default false. */
   enableSlashCommands?: boolean;
   /**
@@ -228,7 +230,7 @@ export function createEditorExtensions(
       ...(options.disableMentions
         ? { suggestion: { allow: () => false } }
         : options.queryClient
-          ? { suggestion: createMentionSuggestion(options.queryClient, { mode: options.mentionMode, getContextItems: options.getMentionContextItems, hideGuests: options.mentionHideGuests, hideSquads: options.mentionHideSquads }) }
+          ? { suggestion: createMentionSuggestion(options.queryClient, { mode: options.mentionMode, getContextItems: options.getMentionContextItems, hideGuests: options.mentionHideGuests, hideSquads: options.mentionHideSquads, contextOnly: options.mentionContextOnly }) }
           : {}),
     }),
     // Linear-style bare identifier → issue mention. Attached only when a

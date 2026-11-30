@@ -111,6 +111,7 @@ vi.mock("../../editor", async () => ({
       onUploadingChange?: (uploading: boolean) => void;
       mentionMode?: string;
       mentionContextItems?: unknown[];
+      mentionContextOnly?: boolean;
     },
     ref: React.Ref<unknown>,
   ) {
@@ -868,6 +869,7 @@ describe("ChatInput @ context wiring", () => {
 
     expect(editorProps.last?.mentionMode).toBe("context");
     expect(editorProps.last?.mentionContextItems).toBe(contextItems);
+    expect(editorProps.last?.mentionContextOnly).toBe(true);
   });
 });
 

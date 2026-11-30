@@ -206,6 +206,12 @@ interface ContentEditorBaseProps {
   mentionHideGuests?: boolean;
   /** Leave squads out of the @ list, for places a squad cannot be asked (doc discussions). */
   mentionHideSquads?: boolean;
+  /**
+   * Keep only issue/project/doc reference targets. Chat uses this because a
+   * session is bound to one agent and the send path never dispatches another
+   * agent from a mention.
+   */
+  mentionContextOnly?: boolean;
   /** Enable the `/` command picker. Defaults false. */
   enableSlashCommands?: boolean;
   /**
@@ -418,6 +424,7 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
       mentionContextItems,
       mentionHideGuests = false,
       mentionHideSquads = false,
+      mentionContextOnly = false,
       enableSlashCommands = false,
       slashCommandMode = "skill",
       showBlockHandles = false,
@@ -643,6 +650,7 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
         getMentionContextItems: () => mentionContextItemsRef.current,
         mentionHideGuests,
         mentionHideSquads,
+        mentionContextOnly,
         enableSlashCommands,
         slashCommandMode,
         quickActionMenu: {
