@@ -159,6 +159,7 @@
     "interrupted": "Envoi interrompu — le fichier n'a pas été enregistré. Joignez-le de nouveau.",
     "remove": "Supprimer",
     "remove_attachment_named": "Supprimer {{filename}}",
+    "preview_attachment_named": "Aperçu de {{filename}}",
     "retry": "Réessayer",
     "uploading_label": "Envoi de {{filename}}…",
     "failed_label": "Impossible d'envoyer {{filename}}"

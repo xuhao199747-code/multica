@@ -43,6 +43,22 @@ vi.mock("@multica/core/api", () => ({
   api: { uploadFile: mockApiUploadFile },
 }));
 
+// The shared viewer is covered by attachment-preview-modal tests; here the
+// tray only needs to prove it hands the uploaded attachment to it.
+const mockTryOpenPreview = vi.hoisted(() => vi.fn(() => true));
+vi.mock("../../editor/attachment-preview-modal", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../../editor/attachment-preview-modal")>();
+  return {
+    ...actual,
+    useAttachmentPreview: () => ({
+      tryOpen: mockTryOpenPreview,
+      open: mockTryOpenPreview,
+      modal: null,
+    }),
+  };
+});
+
 function makeUpload(overrides: Partial<UploadResult> & { id: string; link: string; filename: string }): UploadResult {
   return {
     workspace_id: "ws-1",
@@ -427,6 +443,7 @@ beforeEach(() => {
     notifyAfter(write);
   }
   mockApiUploadFile.mockReset();
+  mockTryOpenPreview.mockClear();
   mockToastInfo.mockClear();
   mockApiUploadFile.mockImplementation(async () =>
     makeUpload({ id: "att-1", link: "https://cdn.example/att-1.png", filename: "img.png" }),
@@ -555,6 +572,13 @@ describe("ChatInput draft upload strip", () => {
       "src",
       "https://cdn.example/preview.png",
     );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Preview preview.png" }),
+    );
+    expect(mockTryOpenPreview).toHaveBeenCalledWith({
+      kind: "full",
+      attachment: expect.objectContaining({ id: "att-preview" }),
+    });
     // Success is just the thumbnail: Codex never leaves an "Uploaded" label on
     // a finished tile.
     expect(screen.queryByText("Uploaded")).not.toBeInTheDocument();

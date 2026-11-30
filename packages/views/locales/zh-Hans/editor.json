@@ -155,6 +155,7 @@
     "interrupted": "上传已中断——文件未保存。请重新添加。",
     "remove": "移除",
     "remove_attachment_named": "移除 {{filename}}",
+    "preview_attachment_named": "查看 {{filename}}",
     "retry": "重试",
     "uploading_label": "正在上传 {{filename}}...",
     "failed_label": "{{filename}} 上传失败"

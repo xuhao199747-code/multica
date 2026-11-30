@@ -5,6 +5,7 @@ import { FileImage, FileText, Loader2, RefreshCw, X } from "@multica/ui/icons";
 import { cn } from "@multica/ui/lib/utils";
 import type { DraftUpload } from "@multica/core/drafts";
 import { useT } from "../../i18n";
+import { useAttachmentPreview } from "../../editor/attachment-preview-modal";
 
 interface ChatAttachmentTrayProps {
   uploads: DraftUpload[];
@@ -37,6 +38,7 @@ export function ChatAttachmentTray({
   onRetry,
 }: ChatAttachmentTrayProps) {
   const { t } = useT("editor");
+  const preview = useAttachmentPreview();
   const scrollerRef = useRef<HTMLDivElement>(null);
   const [edges, setEdges] = useState({ left: false, right: false });
 
@@ -110,11 +112,27 @@ export function ChatAttachmentTray({
               >
                 <div className="relative size-full overflow-hidden rounded-2xl border border-surface-border bg-surface-raised">
                   {isImage ? (
-                    <img
-                      src={url}
-                      alt={upload.filename}
-                      className="size-full object-cover"
-                    />
+                    <button
+                      type="button"
+                      aria-label={t(($) => $.upload.preview_attachment_named, {
+                        filename: upload.filename,
+                      })}
+                      className="block size-full cursor-zoom-in outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-solid focus-visible:outline-ring"
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => {
+                        if (upload.status !== "uploaded") return;
+                        preview.tryOpen({
+                          kind: "full",
+                          attachment: upload.attachment,
+                        });
+                      }}
+                    >
+                      <img
+                        src={url}
+                        alt={upload.filename}
+                        className="size-full object-cover"
+                      />
+                    </button>
                   ) : (
                     <div className="flex size-full flex-col items-center justify-center gap-2 p-3 text-muted-foreground">
                       {contentType?.startsWith("image/") ? (
@@ -200,6 +218,7 @@ export function ChatAttachmentTray({
           className="pointer-events-none absolute inset-y-1 right-3 w-6 bg-gradient-to-l from-surface to-transparent"
         />
       )}
+      {preview.modal}
     </div>
   );
 }

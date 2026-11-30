@@ -143,6 +143,7 @@
     "interrupted": "Subida interrumpida: el archivo no se guardó. Adjúntalo de nuevo.",
     "remove": "Quitar",
     "remove_attachment_named": "Quitar {{filename}}",
+    "preview_attachment_named": "Vista previa de {{filename}}",
     "retry": "Reintentar",
     "uploading_label": "Subiendo {{filename}}…",
     "failed_label": "No se ha podido subir {{filename}}"

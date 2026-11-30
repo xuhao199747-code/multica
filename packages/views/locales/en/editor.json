@@ -159,6 +159,7 @@
     "interrupted": "Upload interrupted — the file wasn’t saved. Attach it again.",
     "remove": "Remove",
     "remove_attachment_named": "Remove {{filename}}",
+    "preview_attachment_named": "Preview {{filename}}",
     "retry": "Retry",
     "uploading_label": "Uploading {{filename}}...",
     "failed_label": "Couldn’t upload {{filename}}"

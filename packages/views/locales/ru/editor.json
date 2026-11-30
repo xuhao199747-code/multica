@@ -167,6 +167,7 @@
     "interrupted": "Загрузка прервана — файл не сохранён. Прикрепите его снова.",
     "remove": "Удалить",
     "remove_attachment_named": "Удалить {{filename}}",
+    "preview_attachment_named": "Просмотр {{filename}}",
     "retry": "Повторить",
     "uploading_label": "Загрузка {{filename}}…",
     "failed_label": "Не удалось загрузить {{filename}}"
