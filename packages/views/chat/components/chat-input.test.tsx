@@ -261,13 +261,14 @@ vi.mock("@multica/core/chat", () => {
 
 import { ChatInput } from "./chat-input";
 import { useChatStore } from "@multica/core/chat";
-import { useCommentDraftStore } from "@multica/core/issues/stores";
+import { useCommentComposerStore, useCommentDraftStore } from "@multica/core/issues/stores";
 import { composeAnnotatedReply } from "@multica/core/drafts/reply-annotation";
 
 type ChatInputOnSend = React.ComponentProps<typeof ChatInput>["onSend"];
 type ChatInputCommit = Parameters<ChatInputOnSend>[2];
 
 beforeEach(() => {
+  useCommentComposerStore.setState({ runningAgentReply: "steer" });
   dropHandlers.onDrop = null;
   editorProps.last = null;
   editorState.cleared = 0;
@@ -1118,6 +1119,23 @@ describe("ChatInput project context", () => {
     expect(onSend).toHaveBeenCalledWith("use the new location", undefined, expect.any(Function), []);
   });
 
+  it("queues a plain-text draft when the running-reply preference is after_run", async () => {
+    useCommentComposerStore.setState({ runningAgentReply: "after_run" });
+    const onSend = vi.fn<ChatInputOnSend>(async () => true);
+    renderInput({ isRunning: true, allowSubmitWhileRunning: true, canSteerWhileRunning: true, onSend });
+    fireEvent.change(screen.getByTestId("editor"), { target: { value: "next turn" } });
+    expect(screen.getByRole("status")).toHaveTextContent("Start after this run");
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+    expect(onSend).toHaveBeenCalledWith(
+      "next turn",
+      undefined,
+      expect.any(Function),
+      [],
+      { queue: true },
+    );
+  });
+
   it("shows whether a draft will join the current run", () => {
     const props = { isRunning: true, allowSubmitWhileRunning: true, canSteerWhileRunning: true };
     const { rerender } = renderInput(props);
@@ -1142,7 +1160,13 @@ describe("ChatInput project context", () => {
     expect(screen.getByRole("status")).toHaveTextContent("Start after this run");
     expect(screen.queryByText("Add to current run")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    await waitFor(() => expect(onSend).toHaveBeenCalledWith(content, undefined, expect.any(Function), []));
+    await waitFor(() => expect(onSend).toHaveBeenCalledWith(
+      content,
+      undefined,
+      expect.any(Function),
+      [],
+      { queue: true },
+    ));
 
     fireEvent.change(editor, { target: { value: "Write release notes" } });
     rerender(element(props));

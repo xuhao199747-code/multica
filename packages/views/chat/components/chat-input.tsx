@@ -47,7 +47,7 @@ import {
   VoiceStrip,
   type ComposerVoice,
 } from "../../voice";
-import { useCommentDraftStore } from "@multica/core/issues/stores";
+import { useCommentComposerStore, useCommentDraftStore } from "@multica/core/issues/stores";
 import { composeAnnotatedReply, EMPTY_REPLY_ANNOTATIONS, hasReplyIntent } from "@multica/core/drafts/reply-annotation";
 import { ReplyAnnotations } from "../../issues/components/reply-annotations";
 import type { ChatAnnotations } from "./use-chat-annotations";
@@ -82,6 +82,7 @@ interface ChatInputProps {
     attachmentIds: string[] | undefined,
     commitInput: (options?: { extraDraftKeys?: string[]; clearEditor?: boolean }) => void,
     draftAttachments: Attachment[],
+    options?: { queue?: boolean },
   ) => void | boolean | Promise<void | boolean>;
   restoreDraftRequest?: {
     id: string;
@@ -256,6 +257,7 @@ export function ChatInput({
   const storeUploads = useChatStore(
     (s) => s.inputDraftAttachments[draftKey] ?? EMPTY_UPLOADS,
   );
+  const steerByDefault = useCommentComposerStore((s) => s.runningAgentReply !== "after_run");
   const setInputDraft = useChatStore((s) => s.setInputDraft);
   const setInputDraftAttachments = useChatStore((s) => s.setInputDraftAttachments);
   const clearInputDraft = useChatStore((s) => s.clearInputDraft);
@@ -380,6 +382,10 @@ export function ChatInput({
     liveRegistryKey: `chat:${loadedDraftKey}`,
   });
   const hasUnfinishedDraftUpload = draftUploads.some((upload) => upload.status !== "uploaded");
+  const willSteer = steerByDefault && canSteerWhileRunning === true
+    && draftUploads.length === 0 && !inputDraft.includes("](slash://skill/");
+  const queueWhileRunning =
+    isRunning === true && canSteerWhileRunning !== undefined && !willSteer;
   const submitUploadGate = {
     ...gate,
     uploading: gate.uploading || hasUnfinishedDraftUpload,
@@ -635,13 +641,12 @@ export function ChatInput({
       const sent = attachedPage
         ? `[${escapeMarkdownLabel(attachedPage.label)}](mention://${attachedPage.type}/${attachedPage.id})\n\n${content}`
         : content;
-      const sendArgs = [
-        sent,
-        uniqueActiveIds.length > 0 ? uniqueActiveIds : undefined,
-        commitInput,
-        draftAttachments.filter((attachment) => uniqueActiveIds.includes(attachment.id)),
-      ] as const;
-      const accepted = await onSend(...sendArgs);
+      const sendAttachmentIds = uniqueActiveIds.length > 0 ? uniqueActiveIds : undefined;
+      const sendAttachments =
+        draftAttachments.filter((attachment) => uniqueActiveIds.includes(attachment.id));
+      const accepted = queueWhileRunning
+        ? await onSend(sent, sendAttachmentIds, commitInput, sendAttachments, { queue: true })
+        : await onSend(sent, sendAttachmentIds, commitInput, sendAttachments);
       // Owner rejected the send (or threw, which useComposerSubmit also treats
       // as a rejection): the draft was never committed, so it stays put for
       // retry. Only a commit — here or by the owner — clears it.
@@ -729,8 +734,6 @@ export function ChatInput({
   const canSubmitNow = !disabled && !noAgent && (!isRunning || !!allowSubmitWhileRunning);
   const showRunHint = isRunning && allowSubmitWhileRunning && canSteerWhileRunning !== undefined
     && !hasNothingToSend && !disabled && !noAgent;
-  const willSteer = canSteerWhileRunning && draftUploads.length === 0
-    && !inputDraft.includes("](slash://skill/");
   const voice = useComposerVoice({
     insert: (text) => editorRef.current?.insertText(text) ?? false,
     submit: canSubmitNow ? () => void submit() : undefined,
