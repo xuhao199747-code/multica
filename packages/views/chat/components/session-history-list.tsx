@@ -105,7 +105,7 @@ export function SessionHistoryList({
       type="button"
       aria-expanded={expanded}
       onClick={() => setExpanded((current) => !current)}
-      className="flex w-full items-center gap-1 rounded-md px-2 py-1 text-left text-caption font-medium text-muted-foreground outline-none transition-colors hover:bg-accent/50 hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring"
+      className="flex w-full items-center justify-center gap-1 rounded-md px-2 py-1 text-center text-caption font-medium text-faint-foreground outline-none transition-colors hover:bg-accent/50 hover:text-muted-foreground focus-visible:ring-1 focus-visible:ring-ring"
     >
       <ChevronDown
         aria-hidden="true"
