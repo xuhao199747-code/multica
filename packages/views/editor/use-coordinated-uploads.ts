@@ -220,6 +220,10 @@ export interface CoordinatedUploads {
   handleUpload: (file: File, uploadId?: string) => Promise<UploadResult | null>;
   /** Drop a placeholder (dismiss a failure / interrupted). */
   removeUpload: (clientUploadId: string) => void;
+  /** Re-run a failed upload when this mount still holds its source file. */
+  retryUpload: (clientUploadId: string) => boolean;
+  /** Whether a failed upload can be retried (its bytes are still in memory). */
+  canRetryUpload: (clientUploadId: string) => boolean;
   /**
    * The last file the attachment storage limit refused (MUL-9489), shown by
    * the composer as a StorageLimitNotice under its editor. Cleared by the
@@ -269,11 +273,23 @@ export function useCoordinatedUploads(
      * draft, so composers with a pinnable editor register the LOADED key.
      */
     liveRegistryKey?: string;
+    /**
+     * Draw attachments in a separate tray instead of the editor document.
+     * Chat uses this: the tray is the only attachment surface, so uploads must
+     * not insert placeholders into the body, write finished links back into it,
+     * or discard a failed placeholder the user can retry.
+     */
+    attachmentTray?: boolean;
   },
 ): CoordinatedUploads {
   const { t } = useT("editor");
   const [localUploads, setLocalUploads] = useState<DraftUpload[]>([]);
   const [storageRefusal, setStorageRefusal] = useState<StorageLimitRefusal | null>(null);
+  const attachmentTray = opts?.attachmentTray === true;
+  // Failed uploads keep their bytes only for this mount: the draft stores a
+  // serializable placeholder, not a File. After a reload the tile still shows
+  // the failure but offers no Retry, because there is nothing left to send.
+  const retryFilesRef = useRef<Map<string, File>>(new Map());
   // Latest-value ref: handleUpload snapshots the target at invocation time.
   const resolveUploadTargetRef = useRef(opts?.resolveUploadTarget);
   resolveUploadTargetRef.current = opts?.resolveUploadTarget;
@@ -341,6 +357,7 @@ export function useCoordinatedUploads(
   // already the signal for exactly this divergence.
   const editorHoldsThisTarget = !binding || registryKey === binding.registryKey;
   useEffect(() => {
+    if (attachmentTray) return;
     if (!editorHoldsThisTarget) return;
     const pending = uploads.filter(
       (u) => u.status === "uploading" && !rebuiltUploadIdsRef.current.has(u.clientUploadId),
@@ -367,7 +384,7 @@ export function useCoordinatedUploads(
     return () => {
       cancelled = true;
     };
-  }, [uploads, editorRef, editorHoldsThisTarget]);
+  }, [uploads, editorRef, editorHoldsThisTarget, attachmentTray]);
 
   const issueId = ctx.issueId;
   const commentId = ctx.commentId;
@@ -419,6 +436,7 @@ export function useCoordinatedUploads(
       } else {
         setLocalUploads((prev) => [...prev, placeholder]);
       }
+      if (attachmentTray) retryFilesRef.current.set(clientUploadId, file);
 
       return new Promise<UploadResult | null>((resolve) => {
         startUpload({
@@ -428,6 +446,7 @@ export function useCoordinatedUploads(
           ctx: { issueId, commentId, chatSessionId },
           onSettled: (outcome) => {
             if (outcome.status === "uploaded") {
+              retryFilesRef.current.delete(clientUploadId);
               if (target) {
                 // Generation guard: only write if the draft still tracks it.
                 if (target.getUploads().some((u) => u.clientUploadId === clientUploadId)) {
@@ -439,7 +458,7 @@ export function useCoordinatedUploads(
                   // mount is alive: resolving the promise below drives the
                   // normal inline blob→URL swap, and a placeholder the user
                   // deleted mid-upload must stay deleted.
-                  if (!mountedRef.current) {
+                  if (!mountedRef.current && !attachmentTray) {
                     deliverFinishedUpload(target, clientUploadId, outcome.attachment);
                   }
                 }
@@ -456,6 +475,25 @@ export function useCoordinatedUploads(
               resolve(toUploadResult(outcome.attachment));
             } else {
               const reason = outcome.error.message;
+              if (attachmentTray) {
+                if (target) {
+                  if (target.getUploads().some((u) => u.clientUploadId === clientUploadId)) {
+                    target.failUpload(clientUploadId, reason);
+                  }
+                } else {
+                  setLocalUploads((prev) =>
+                    prev.map((u) =>
+                      u.clientUploadId === clientUploadId
+                        ? { ...u, status: "failed" as const, error: reason }
+                        : u,
+                    ),
+                  );
+                }
+                const refusal = storageLimitRefusal(outcome.error, file.name);
+                if (refusal && mountedRef.current) setStorageRefusal(refusal);
+                resolve(null);
+                return;
+              }
               // A failure leaves NOTHING behind. The toast below has already
               // said it, at the moment it happened, and the file is still on
               // disk — a chip adds no information and cannot retry (the bytes
@@ -499,7 +537,7 @@ export function useCoordinatedUploads(
         });
       });
     },
-    [binding, editorRef, issueId, commentId, chatSessionId, t],
+    [binding, editorRef, issueId, commentId, chatSessionId, t, attachmentTray],
   );
 
   const removeUpload = useCallback(
@@ -513,10 +551,29 @@ export function useCoordinatedUploads(
       if (tracked.some((u) => u.clientUploadId === clientUploadId && u.status === "uploading")) {
         abortUpload(clientUploadId);
       }
+      retryFilesRef.current.delete(clientUploadId);
       if (binding) binding.removeUpload(clientUploadId);
       else setLocalUploads((prev) => prev.filter((u) => u.clientUploadId !== clientUploadId));
     },
     [binding],
+  );
+
+  const canRetryUpload = useCallback(
+    (clientUploadId: string) => retryFilesRef.current.has(clientUploadId),
+    [],
+  );
+
+  const retryUpload = useCallback(
+    (clientUploadId: string) => {
+      const file = retryFilesRef.current.get(clientUploadId);
+      if (!file) return false;
+      const target = binding ? (resolveUploadTargetRef.current?.() ?? binding) : undefined;
+      if (target) target.removeUpload(clientUploadId);
+      else setLocalUploads((prev) => prev.filter((u) => u.clientUploadId !== clientUploadId));
+      void handleUpload(file, clientUploadId);
+      return true;
+    },
+    [binding, handleUpload],
   );
 
   // Submit-time truth for the local (non-persisted) path: a deliberate
@@ -543,6 +600,8 @@ export function useCoordinatedUploads(
     attachments,
     handleUpload,
     removeUpload,
+    retryUpload,
+    canRetryUpload,
     gate,
     storageRefusal,
     dismissStorageRefusal,

@@ -140,11 +140,15 @@
     "uploading": "{{filename}} をアップロード中"
   },
   "upload": {
+    "attachments_label": "添付ファイル",
     "uploaded": "アップロード済み",
     "failed": "{{filename}} をアップロードできませんでした: {{reason}}",
+    "failed_short": "アップロード失敗",
     "in_progress": "アップロード中…",
     "interrupted": "アップロードが中断されました—ファイルは保存されていません。もう一度添付してください。",
     "remove": "削除",
+    "remove_attachment_named": "{{filename}} を削除",
+    "retry": "再試行",
     "uploading_label": "{{filename}} をアップロード中…",
     "failed_label": "{{filename}} をアップロードできませんでした"
   },

@@ -147,11 +147,15 @@
     "uploading": "正在上傳 {{filename}}"
   },
   "upload": {
+    "attachments_label": "附件",
     "uploaded": "已上傳",
     "failed": "{{filename}} 上傳失敗：{{reason}}",
+    "failed_short": "上傳失敗",
     "in_progress": "上傳中…",
     "interrupted": "上傳已中斷——檔案未儲存。請重新新增。",
     "remove": "移除",
+    "remove_attachment_named": "移除 {{filename}}",
+    "retry": "重試",
     "uploading_label": "正在上傳 {{filename}}…",
     "failed_label": "{{filename}} 上傳失敗"
   },

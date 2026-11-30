@@ -110,6 +110,8 @@ export interface EditorExtensionsOptions {
   onUploadFileRef?: RefObject<
     ((file: File, uploadId: string) => Promise<UploadResult | null>) | undefined
   >;
+  /** Host-owned attachment tray: paste/drop bypass the document. */
+  onAttachFilesRef?: RefObject<((files: File[]) => void) | undefined>;
   /**
    * Character count above which a plain-text paste becomes a .txt attachment
    * instead of document text. A ref so the value can change without
@@ -265,7 +267,11 @@ export function createEditorExtensions(
       return true;
     }, () => options.onEnterRef?.current),
     createBlurShortcutExtension(),
-    createFileUploadExtension(options.onUploadFileRef!, options.pasteAsFileThresholdRef),
+    createFileUploadExtension(
+      options.onUploadFileRef!,
+      options.pasteAsFileThresholdRef,
+      options.onAttachFilesRef,
+    ),
     ...(options.collaboration
       ? [
           Collaboration.configure({

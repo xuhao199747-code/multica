@@ -5,7 +5,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { AnimatePresence, motion } from "motion/react";
 import { useReducedMotion } from "@multica/core/appearance";
 import { UI_EASE_IN, UI_EASE_OUT, UI_MOTION_DURATION } from "@multica/ui/lib/motion";
-import { FileImage, FileText, Loader2, Scan, TriangleAlert, X } from "@multica/ui/icons";
+import { Scan, TriangleAlert, X } from "@multica/ui/icons";
 import { IconButton } from "@multica/ui/components/common/icon-button";
 import { toast } from "sonner";
 import { cn } from "@multica/ui/lib/utils";
@@ -25,6 +25,7 @@ import {
 } from "../../editor/use-coordinated-uploads";
 import { SubmitButton } from "@multica/ui/components/common/submit-button";
 import { ChatAddMenu } from "./chat-add-menu";
+import { ChatAttachmentTray } from "./chat-attachment-tray";
 import { CHAT_COLUMN, CHAT_GUTTER } from "./chat-column";
 import { useChatStore, DRAFT_NEW_SESSION } from "@multica/core/chat";
 import { attachmentToDraftUpload, type DraftUpload } from "@multica/core/drafts";
@@ -56,25 +57,6 @@ const logger = createLogger("chat.ui");
 const EMPTY_UPLOADS: DraftUpload[] = [];
 /** Editor identity for the chat composer — see the editorKey note below. */
 const CHAT_COMPOSER_EDITOR_KEY = "chat-composer";
-
-function attachmentReferenceUrls(attachment: Attachment): string[] {
-  const withUploadFields = attachment as Attachment & {
-    markdownLink?: string;
-    link?: string;
-  };
-  return [
-    withUploadFields.markdownLink,
-    attachment.markdown_url,
-    attachment.download_url,
-    attachment.url,
-    withUploadFields.link,
-    attachment.id ? `/api/attachments/${attachment.id}/download` : "",
-  ].filter((url): url is string => !!url);
-}
-
-function isAttachmentReferenced(content: string, attachment: Attachment): boolean {
-  return attachmentReferenceUrls(attachment).some((url) => content.includes(url));
-}
 
 interface ChatInputProps {
   onSend: (
@@ -274,8 +256,6 @@ export function ChatInput({
   const annotationDraftKey = annotationSlot?.draftKey;
   const annotations = useCommentDraftStore((s) =>
     annotationDraftKey ? s.getAnnotations(annotationDraftKey) : EMPTY_REPLY_ANNOTATIONS);
-  // Saved annotations always carry a note, so they are sendable on their own.
-  const hasNothingToSend = isEmpty && !inputDraft.trim() && annotations.length === 0;
   const appliedRestoreIdRef = useRef<string | null>(null);
   const appliedConversationStarterIdRef = useRef<number | null>(null);
   const editorKey = editorKeyOverride ?? CHAT_COMPOSER_EDITOR_KEY;
@@ -307,38 +287,19 @@ export function ChatInput({
   // write the editor drives must use the latter.
   const editorDraftKeyRef = useRef(draftKey);
 
-  // Write a document into a draft slot: text, plus a prune of the attachments
-  // its body no longer references (deleting an image's markdown drops the
-  // staged upload with it). Shared by the live `onUpdate` and the draft-switch
-  // flush below, so a document can never be filed under one rule by one path
-  // and a different rule by the other. Attachments are read live for `key`
-  // rather than passed in — during a divergence the rendered `draftAttachments`
-  // belongs to the selected draft, not the loaded one.
+  // Write a document into a draft slot. Shared by the live `onUpdate` and the
+  // draft-switch flush below, so a document can never be filed under different
+  // rules by the two paths. Attachments live in the tray, not the body, so
+  // typing never prunes them; the tray's remove button is the only unbind.
   const commitDraft = useCallback(
     (key: string, markdown: string) => {
       setInputDraft(key, markdown);
-      const uploads =
-        useChatStore.getState().inputDraftAttachments[key] ?? EMPTY_UPLOADS;
-      if (uploads.length === 0) return;
-      // Prune only COMPLETED uploads the body no longer references — deleting
-      // an image's markdown drops the staged upload with it. Placeholders
-      // (uploading / failed / interrupted) have no body reference yet; the
-      // status chips are their only UI, so they must survive every keystroke.
-      const referenced = uploads.filter(
-        (u) => u.status !== "uploaded" || isAttachmentReferenced(markdown, u.attachment),
-      );
-      if (referenced.length !== uploads.length) {
-        setInputDraftAttachments(key, referenced);
-      }
     },
-    [setInputDraft, setInputDraftAttachments],
+    [setInputDraft],
   );
-  // Submit gate. `uploading` disables the SubmitButton the instant an upload
-  // starts; `isBlocked()` is re-read inside handleSend for the paths that skip
-  // the button entirely (Mod+Enter mid-paste, drag-drop racing the keyboard).
-  // Both read the editor document, which is the actual upload queue — this
-  // used to be a local in-flight counter that a manual delete of the pending
-  // image would leave stuck (MUL-4808).
+  // Editor-side submit gate. The attachment tray adds its own draft-upload
+  // gate below; this one still covers in-document uploads from restored
+  // legacy drafts.
   const uploadGate = useUploadGate(editorRef);
 
   // Reactive mirror of `editorDraftKeyRef` for the live-editor registry: a
@@ -374,21 +335,32 @@ export function ChatInput({
     attachments: draftAttachments,
     handleUpload,
     removeUpload,
+    retryUpload,
+    canRetryUpload,
     gate,
     storageRefusal,
     dismissStorageRefusal,
   } = useCoordinatedUploads(uploadBinding, storeUploads, {}, uploadGate, editorRef, {
     resolveUploadTarget: () => makeUploadBinding(editorDraftKeyRef.current),
     liveRegistryKey: `chat:${loadedDraftKey}`,
+    attachmentTray: true,
   });
-  const hasUnfinishedDraftUpload = draftUploads.some((upload) => upload.status !== "uploaded");
+  const hasUnfinishedDraftUpload = draftUploads.some((upload) => upload.status === "uploading");
+  // The editor gate only knows about in-document uploads. Chat stages files in
+  // the tray, so every "is something still uploading" affordance has to read
+  // the draft records too — otherwise Send goes dead with no spinner or reason.
+  const uploading = gate.uploading || hasUnfinishedDraftUpload;
+  // Saved annotations always carry a note, so they are sendable on their own;
+  // so is a completed attachment with no message text.
+  const hasNothingToSend =
+    isEmpty && !inputDraft.trim() && annotations.length === 0 && draftAttachments.length === 0;
   const willSteer = steerByDefault && canSteerWhileRunning === true
     && draftUploads.length === 0 && !inputDraft.includes("](slash://skill/");
   const queueWhileRunning =
     isRunning === true && canSteerWhileRunning !== undefined && !willSteer;
   const submitUploadGate = {
     ...gate,
-    uploading: gate.uploading || hasUnfinishedDraftUpload,
+    uploading,
     isBlocked: () => gate.isBlocked() || hasUnfinishedDraftUpload,
   };
 
@@ -498,11 +470,17 @@ export function ChatInput({
     setInputDraftAttachments,
   ]);
 
-  // Drop zone wraps the rounded card so a drop anywhere on the input
-  // surface routes the file through the editor's upload extension (same
-  // handler as the in-editor paste path).
+  // Files never enter the editor document in chat. Every entry point (drop
+  // zone, paste/drop inside Tiptap, the + menu) lands in the tray instead.
+  const attachFilesToTray = (files: File[]) => {
+    if (!uploadEnabled) return;
+    for (const file of files) void handleUpload(file);
+  };
+
+  // Drop zone wraps the rounded card so a drop anywhere on the input surface
+  // stages into the same tray as the editor's paste path.
   const { isDragOver, dropZoneProps } = useFileDropZone({
-    onDrop: (files) => files.forEach((f) => editorRef.current?.uploadFile(f)),
+    onDrop: attachFilesToTray,
   });
 
   // The unified await-then-render send contract (MUL-5181). `useComposerSubmit`
@@ -522,6 +500,7 @@ export function ChatInput({
     editorRef,
     uploadGate: submitUploadGate,
     containerRef: composerRef,
+    allowEmpty: draftAttachments.length > 0,
     // Chat keeps the caret in the box after a send (the next turn is typed in
     // the same place), except when the commit left the editor alone — see
     // `editorScrubbedRef`.
@@ -564,13 +543,12 @@ export function ChatInput({
         });
         return false;
       }
-      // Only send attachment IDs for uploads still present in the content.
-      // Edits / deletions that remove the markdown URL also drop the binding.
-      const activeIds: string[] = [];
-      for (const attachment of draftAttachments) {
-        if (isAttachmentReferenced(content, attachment)) activeIds.push(attachment.id);
-      }
-      const uniqueActiveIds = Array.from(new Set(activeIds));
+      // The tray is the attachment source of truth: every completed upload is
+      // bound, whether or not the body mentions it (it normally does not —
+      // chat no longer inserts attachment markdown into the message).
+      const uniqueActiveIds = Array.from(
+        new Set(draftAttachments.map((attachment) => attachment.id)),
+      );
       // Capture draft key BEFORE onSend — creating a new session mutates
       // activeSessionId synchronously, so reading it after onSend would point
       // at the new session and leave the old draft orphaned.
@@ -642,8 +620,9 @@ export function ChatInput({
         ? `[${escapeMarkdownLabel(attachedPage.label)}](mention://${attachedPage.type}/${attachedPage.id})\n\n${content}`
         : content;
       const sendAttachmentIds = uniqueActiveIds.length > 0 ? uniqueActiveIds : undefined;
-      const sendAttachments =
-        draftAttachments.filter((attachment) => uniqueActiveIds.includes(attachment.id));
+      const sendAttachments = draftAttachments.filter((attachment) =>
+        uniqueActiveIds.includes(attachment.id),
+      );
       const accepted = queueWhileRunning
         ? await onSend(sent, sendAttachmentIds, commitInput, sendAttachments, { queue: true })
         : await onSend(sent, sendAttachmentIds, commitInput, sendAttachments);
@@ -671,7 +650,7 @@ export function ChatInput({
       (isRunning && !allowSubmitWhileRunning) ||
       editorDraftKeyRef.current !== draftKey
     ) return;
-    if (gate.isBlocked()) {
+    if (gate.isBlocked() || hasUnfinishedDraftUpload) {
       toast.info(t(($) => $.conversation_starters.uploading));
       return;
     }
@@ -698,6 +677,7 @@ export function ChatInput({
     disabled,
     draftKey,
     gate,
+    hasUnfinishedDraftUpload,
     isRunning,
     noAgent,
     onConversationStarterApplied,
@@ -744,28 +724,9 @@ export function ChatInput({
     disabled: !!disabled || !!noAgent,
   });
 
-  const draftUploadPreviewUrl = (upload: DraftUpload): string | null => {
-    if (upload.status !== "uploaded") return null;
-    const attachment = upload.attachment;
-    return attachment.thumbnail_url || attachment.download_url || attachment.markdown_url || attachment.url || null;
-  };
-
-  const draftUploadStatus = (upload: DraftUpload): string => {
-    switch (upload.status) {
-      case "uploaded":
-        return tEditor(($) => $.upload.uploaded);
-      case "uploading":
-        return tEditor(($) => $.upload.uploading_label, { filename: upload.filename });
-      case "failed":
-        return tEditor(($) => $.upload.failed_label, { filename: upload.filename });
-      case "interrupted":
-        return tEditor(($) => $.upload.interrupted);
-    }
-  };
-
-  // The strip and the editor describe the same attachment twice. Removing it
-  // from the strip must also drop the markdown node the editor rendered, or a
-  // "removed" file is still sent and keeps its card in the composer.
+  // New drafts keep attachments only in the tray. Legacy drafts may still carry
+  // an inline attachment node, so removing the tile also strips that reference
+  // when one exists.
   const removeDraftUpload = (upload: DraftUpload) => {
     removeUpload(upload.clientUploadId);
     if (upload.status !== "uploaded") return;
@@ -787,7 +748,7 @@ export function ChatInput({
   return (
     <>
     {annotationSlot?.composer?.render(canSubmitNow ? {
-      submit, submitting, uploading: gate.uploading, restart: false,
+      submit, submitting, uploading, restart: false,
       recipients: null, draftContent: inputDraft, annotations,
     } : undefined)}
     <div
@@ -918,62 +879,12 @@ export function ChatInput({
           </div>
         )}
         {draftUploads.length > 0 && (
-          <div
-            data-testid="chat-input-draft-uploads"
-            aria-label={t(($) => $.input.draft_attachments)}
-            className="flex min-w-0 flex-nowrap gap-2 overflow-x-auto px-3 pb-1 pt-2 [scrollbar-width:thin]"
-          >
-            {draftUploads.map((upload) => {
-              const previewUrl = draftUploadPreviewUrl(upload);
-              const contentType = upload.status === "uploaded"
-                ? upload.attachment.content_type
-                : upload.contentType;
-              const isImage = !!previewUrl && contentType?.startsWith("image/");
-              return (
-                <div
-                  key={upload.clientUploadId}
-                  data-slot="chat-input-draft-upload"
-                  className="flex min-w-52 max-w-64 shrink-0 flex-nowrap items-center gap-2 rounded-md border border-surface-border bg-surface-raised px-2 py-1.5"
-                >
-                  {isImage ? (
-                    <img
-                      src={previewUrl}
-                      alt={upload.filename}
-                      className="size-9 shrink-0 rounded-md object-cover"
-                    />
-                  ) : upload.status === "uploading" ? (
-                    <Loader2 aria-hidden className="size-4 shrink-0 animate-spin text-muted-foreground" />
-                  ) : contentType?.startsWith("image/") ? (
-                    <FileImage aria-hidden className="size-4 shrink-0 text-muted-foreground" />
-                  ) : (
-                    <FileText aria-hidden className="size-4 shrink-0 text-muted-foreground" />
-                  )}
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate text-caption font-medium" title={upload.filename}>
-                      {upload.filename}
-                    </p>
-                    <p
-                      className={cn(
-                        "truncate text-caption text-muted-foreground",
-                        upload.status === "failed" && "text-destructive",
-                      )}
-                    >
-                      {draftUploadStatus(upload)}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    aria-label={t(($) => $.input.remove_attachment, { filename: upload.filename })}
-                    className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring"
-                    onMouseDown={(event) => event.preventDefault()}
-                    onClick={() => removeDraftUpload(upload)}
-                  >
-                    <X aria-hidden className="size-3.5" />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
+          <ChatAttachmentTray
+            uploads={draftUploads}
+            canRetry={canRetryUpload}
+            onRemove={removeDraftUpload}
+            onRetry={(upload) => retryUpload(upload.clientUploadId)}
+          />
         )}
         <div ref={editorAreaRef} className="flex-1 min-h-0 overflow-y-auto px-3 py-2">
           <ContentEditor
@@ -991,7 +902,7 @@ export function ChatInput({
               commitDraft(editorDraftKeyRef.current, md);
             }}
             onSubmit={submit}
-            onUploadFile={uploadEnabled ? handleUpload : undefined}
+            onAttachFiles={uploadEnabled ? attachFilesToTray : undefined}
             pasteAsFileThreshold={PASTE_AS_FILE_THRESHOLD}
             onUploadingChange={uploadGate.onUploadingChange}
             attachments={draftAttachments}
@@ -1034,7 +945,7 @@ export function ChatInput({
             {(uploadEnabled || projectSelectionEnabled) && (
               <ChatAddMenu
                 onSelectFile={uploadEnabled
-                  ? (file) => editorRef.current?.uploadFile(file)
+                  ? (file) => attachFilesToTray([file])
                   : undefined}
                 projects={projects}
                 projectId={projectId}
@@ -1068,22 +979,22 @@ export function ChatInput({
           )}
           <SubmitButton
             onClick={submit}
-            disabled={hasNothingToSend || submitting || !!disabled || !!noAgent || hasUnfinishedDraftUpload}
+            disabled={hasNothingToSend || submitting || !!disabled || !!noAgent || uploading}
             loading={submitting}
-            busy={gate.uploading}
+            busy={uploading}
             // Queue-capable runs reuse this one action slot: an empty composer
             // offers Stop, while live content swaps it to Send. Older
             // servers cannot accept follow-ups, so they remain stop-only. An
             // upload blocks submit, so it also falls back to Stop rather than
-            // removing chat's only cancellation path; the attachment node
-            // remains the visible upload-progress surface in the editor.
+            // removing chat's only cancellation path; the attachment tile
+            // carries the visible upload-progress overlay.
             running={
               !!isRunning &&
-              (!allowSubmitWhileRunning || hasNothingToSend || gate.uploading)
+              (!allowSubmitWhileRunning || hasNothingToSend || uploading)
             }
             onStop={onStop}
             // While blocked, the placeholder copy is exactly the reason.
-            disabledReason={gate.uploading
+            disabledReason={uploading
               ? tEditor(($) => $.upload.in_progress)
               : disabled || noAgent
                 ? placeholder
@@ -1098,7 +1009,7 @@ export function ChatInput({
                   </>
                 )
                 : t(($) => $.input.send_tooltip)}
-            ariaLabel={gate.uploading
+            ariaLabel={uploading
               ? tEditor(($) => $.upload.in_progress)
               : t(($) => $.input.send_tooltip)}
             stopTooltip={t(($) => $.input.stop_tooltip)}

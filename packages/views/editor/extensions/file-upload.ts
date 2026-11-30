@@ -314,6 +314,12 @@ export function createFileUploadExtension(
    * editor that never opts in behaves exactly as before.
    */
   pasteAsFileThresholdRef?: React.RefObject<number | undefined>,
+  /**
+   * Host-owned attachment tray. When present, files bypass the document
+   * entirely: paste/drop hand them to this callback instead of inserting
+   * placeholder nodes, so the tray remains the only attachment surface.
+   */
+  onAttachFilesRef?: React.RefObject<((files: File[]) => void) | undefined>,
 ) {
   return Extension.create({
     name: "fileUpload",
@@ -321,6 +327,11 @@ export function createFileUploadExtension(
       const { editor } = this;
 
       const handleFiles = async (files: File[]) => {
+        const attach = onAttachFilesRef?.current;
+        if (attach) {
+          attach(files);
+          return true;
+        }
         const handler = onUploadFileRef.current;
         if (!handler) return false;
         for (const file of files) {
@@ -344,7 +355,7 @@ export function createFileUploadExtension(
                 if (!threshold || threshold <= 0) return false;
                 const text = event.clipboardData?.getData("text/plain") ?? "";
                 if (text.length <= threshold) return false;
-                if (!onUploadFileRef.current) return false;
+                if (!onUploadFileRef.current && !onAttachFilesRef?.current) return false;
                 // A paste INTO a code block is the one long paste that is
                 // deliberately inline — the user opened a fence to show the
                 // thing. Converting it to an attachment would take away what
@@ -354,7 +365,7 @@ export function createFileUploadExtension(
                 handleFiles([markPastedTextFile(file, text)]);
                 return true;
               }
-              if (!onUploadFileRef.current) return false;
+              if (!onUploadFileRef.current && !onAttachFilesRef?.current) return false;
               handleFiles(dedupFiles(files));
               return true;
             },
@@ -362,6 +373,11 @@ export function createFileUploadExtension(
               const dragEvent = event as DragEvent;
               const files = dragEvent.dataTransfer?.files;
               if (!files?.length) return false;
+              const attach = onAttachFilesRef?.current;
+              if (attach) {
+                attach(dedupFiles(files));
+                return true;
+              }
               const handler = onUploadFileRef.current;
               if (!handler) return false;
               // Resolve drop position from mouse coordinates.

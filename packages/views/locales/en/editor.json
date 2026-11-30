@@ -151,11 +151,15 @@
     "uploading": "Uploading {{filename}}"
   },
   "upload": {
+    "attachments_label": "Attachments",
     "uploaded": "Uploaded",
     "failed": "Couldn't upload {{filename}}: {{reason}}",
+    "failed_short": "Upload failed",
     "in_progress": "Uploading...",
     "interrupted": "Upload interrupted — the file wasn’t saved. Attach it again.",
     "remove": "Remove",
+    "remove_attachment_named": "Remove {{filename}}",
+    "retry": "Retry",
     "uploading_label": "Uploading {{filename}}...",
     "failed_label": "Couldn’t upload {{filename}}"
   },

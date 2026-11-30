@@ -135,11 +135,15 @@
     "uploading": "Subiendo {{filename}}"
   },
   "upload": {
+    "attachments_label": "Archivos adjuntos",
     "uploaded": "Subido",
     "failed": "No se ha podido subir {{filename}}: {{reason}}",
+    "failed_short": "Error al subir",
     "in_progress": "Subiendo…",
     "interrupted": "Subida interrumpida: el archivo no se guardó. Adjúntalo de nuevo.",
     "remove": "Quitar",
+    "remove_attachment_named": "Quitar {{filename}}",
+    "retry": "Reintentar",
     "uploading_label": "Subiendo {{filename}}…",
     "failed_label": "No se ha podido subir {{filename}}"
   },

@@ -108,6 +108,7 @@ vi.mock("../../editor", async () => ({
       onUpdate?: (md: string) => void;
       placeholder?: string;
       onUploadFile?: (file: File, uploadId: string) => Promise<UploadResult | null>;
+      onAttachFiles?: (files: File[]) => void;
       onUploadingChange?: (uploading: boolean) => void;
       mentionMode?: string;
       mentionContextItems?: unknown[];
@@ -121,6 +122,7 @@ vi.mock("../../editor", async () => ({
       onUpdate,
       placeholder,
       onUploadFile,
+      onAttachFiles,
       onUploadingChange,
     } = props;
     editorProps.last = props as unknown as Record<string, unknown>;
@@ -142,6 +144,10 @@ vi.mock("../../editor", async () => ({
         editorState.focused += 1;
       },
       uploadFile: async (file: File) => {
+        if (onAttachFiles) {
+          onAttachFiles([file]);
+          return;
+        }
         uploadingRef.current += 1;
         // Mirror the real editor: the pending node lands before the await, and
         // the host learns about it through onUploadingChange, not by polling.
@@ -234,7 +240,8 @@ vi.mock("../../projects/components/project-picker", () => ({
 // Mock chat store with an in-memory implementation that supports both
 // (selector) calls and getState(). Draft attachments hold coordinator-owned
 // DraftUpload entries (MUL-5181 L2).
-vi.mock("@multica/core/chat", () => {
+vi.mock("@multica/core/chat", async () => {
+  const { useSyncExternalStore } = await import("react");
   const state = {
     activeSessionId: null as string | null,
     selectedAgentId: "agent-1",
@@ -250,12 +257,30 @@ vi.mock("@multica/core/chat", () => {
     removeInputDraftUpload: vi.fn(),
     clearInputDraft: vi.fn(),
   };
+  // The real store is a zustand store: every write re-renders subscribers.
+  // The tray's whole point is that uploads live outside the editor document,
+  // so a non-reactive mock would strand the component on its first render
+  // after a drop. Keep this mock honest.
+  const listeners = new Set<() => void>();
+  const notify = () => {
+    for (const listener of listeners) listener();
+  };
+  const subscribe = (listener: () => void) => {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  };
   return {
     DRAFT_NEW_SESSION: "__draft_new__",
     useChatStore: Object.assign(
       (selector?: (s: typeof state) => unknown) =>
-        selector ? selector(state) : state,
-      { getState: () => state },
+        useSyncExternalStore(
+          subscribe,
+          () => (selector ? selector(state) : state),
+          () => (selector ? selector(state) : state),
+        ),
+      { getState: () => state, __notify: notify },
     ),
   };
 });
@@ -267,6 +292,21 @@ import { composeAnnotatedReply } from "@multica/core/drafts/reply-annotation";
 
 type ChatInputOnSend = React.ComponentProps<typeof ChatInput>["onSend"];
 type ChatInputCommit = Parameters<ChatInputOnSend>[2];
+
+/**
+ * Wrap a mocked store write so it publishes, like a real zustand `set`.
+ * Implementations are replaced in `beforeEach`, so this runs after them.
+ */
+function notifyAfter(fn: ReturnType<typeof vi.fn>): void {
+  const impl = fn.getMockImplementation() as
+    | ((...args: unknown[]) => unknown)
+    | undefined;
+  fn.mockImplementation((...args: unknown[]) => {
+    const result = impl?.(...args);
+    (useChatStore as unknown as { __notify: () => void }).__notify();
+    return result;
+  });
+}
 
 beforeEach(() => {
   useCommentComposerStore.setState({ runningAgentReply: "steer" });
@@ -373,6 +413,19 @@ beforeEach(() => {
     delete state.inputDrafts[key];
     delete state.inputDraftAttachments[key];
   });
+  for (const write of [
+    state.setInputDraft,
+    state.appendToInputDraft,
+    state.setInputDraftAttachments,
+    state.addInputDraftAttachment,
+    state.addInputDraftUpload,
+    state.settleInputDraftUpload,
+    state.failInputDraftUpload,
+    state.removeInputDraftUpload,
+    state.clearInputDraft,
+  ]) {
+    notifyAfter(write);
+  }
   mockApiUploadFile.mockReset();
   mockToastInfo.mockClear();
   mockApiUploadFile.mockImplementation(async () =>
@@ -495,14 +548,17 @@ describe("ChatInput draft upload strip", () => {
 
     const strip = screen.getByTestId("chat-input-draft-uploads");
     expect(strip.className).toContain("overflow-x-auto");
-    expect(strip.className).toContain("flex-nowrap");
-    expect(screen.getByText("preview.png")).toBeInTheDocument();
+    expect(strip.firstElementChild?.className).toContain("w-max");
+    expect(strip.firstElementChild?.className).toContain("gap-2");
+    expect(screen.getAllByRole("listitem")[0]?.className).toContain("size-[122px]");
     expect(screen.getByAltText("preview.png")).toHaveAttribute(
       "src",
       "https://cdn.example/preview.png",
     );
-    expect(screen.getByText("Uploaded")).toBeInTheDocument();
-    expect(screen.getByText("Uploading pending.zip...")).toBeInTheDocument();
+    // Success is just the thumbnail: Codex never leaves an "Uploaded" label on
+    // a finished tile.
+    expect(screen.queryByText("Uploaded")).not.toBeInTheDocument();
+    expect(screen.getByText("Uploading...")).toBeInTheDocument();
 
     const sendButton = screen.getAllByRole("button").at(-1)!;
     expect(sendButton).toHaveAttribute("aria-disabled", "true");
@@ -855,7 +911,15 @@ describe("ChatInput conversation starter send", () => {
       id: "att-1", link: "https://cdn.example/att-1.png", filename: "image.png",
     })));
     expect(onSend).not.toHaveBeenCalled();
-    expect(useChatStore.getState().inputDrafts["__draft_new__"]).toContain("att-1.png");
+    // Tray uploads never write markdown into the message body, and the
+    // rejected starter is not replayed once the upload finishes.
+    expect(useChatStore.getState().inputDrafts["__draft_new__"] ?? "").toBe("");
+    expect(useChatStore.getState().inputDraftAttachments["__draft_new__"]).toEqual([
+      expect.objectContaining({
+        status: "uploaded",
+        attachment: expect.objectContaining({ id: "att-1" }),
+      }),
+    ]);
   });
 });
 
@@ -1289,6 +1353,9 @@ describe("ChatInput attachment wiring", () => {
   it("routes dropped files through the coordinator upload", async () => {
     renderInput();
     expect(dropHandlers.onDrop).not.toBeNull();
+    // Chat never gives the editor an inline uploader in tray mode.
+    expect(editorProps.last?.onUploadFile).toBeUndefined();
+    expect(editorProps.last?.onAttachFiles).toEqual(expect.any(Function));
     const file = new File(["x"], "drop.png", { type: "image/png" });
     await act(async () => {
       dropHandlers.onDrop?.([file]);
@@ -1298,6 +1365,33 @@ describe("ChatInput attachment wiring", () => {
     });
     expect(mockApiUploadFile).toHaveBeenCalledTimes(1);
     expect(mockApiUploadFile.mock.calls[0]?.[0]).toBe(file);
+  });
+
+  it("keeps a failed upload as a retryable tile", async () => {
+    mockApiUploadFile
+      .mockRejectedValueOnce(new Error("network down"))
+      .mockResolvedValueOnce(
+        makeUpload({
+          id: "att-retried",
+          link: "/api/attachments/att-retried/download",
+          filename: "retry.png",
+        }),
+      );
+    renderInput();
+
+    const file = new File(["x"], "retry.png", { type: "image/png" });
+    await act(async () => {
+      dropHandlers.onDrop?.([file]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText("Upload failed")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+
+    await waitFor(() => expect(mockApiUploadFile).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByText("Upload failed")).not.toBeInTheDocument());
+    expect(screen.getByAltText("retry.png")).toBeInTheDocument();
   });
 
   it("passes attachment_ids to onSend for uploads still referenced in the content", async () => {
@@ -1340,15 +1434,10 @@ describe("ChatInput attachment wiring", () => {
     );
   });
 
-  it("binds attachment_ids when the upload's markdownLink differs from its link (MUL-3130 regression)", async () => {
-    // Pin: real LocalStorage uploads return `link` =
-    // /uploads/<key>?exp&sig (short-lived) and `markdownLink` =
-    // /api/attachments/<id>/download (stable). The editor persists
-    // `markdownLink` into the markdown body, so chat-input's upload
-    // map MUST key on `markdownLink` too — keying on `link` would
-    // leave content.includes(url) false at send time and silently
-    // drop the attachment binding. This is exactly the blocker
-    // GPT-Boy raised in PR #3937 review.
+  it("binds every completed tray upload without relying on body references", async () => {
+    // The tray is the source of truth. The stable markdown URL still exists on
+    // the attachment row, but chat no longer writes it into the message body,
+    // so submit must bind the row directly rather than scanning for a URL.
     const onSend = vi.fn();
     const SHORT_LIVED_LINK = "/uploads/workspaces/ws-1/foo.png?exp=42&sig=stale";
     const STABLE_MARKDOWN_LINK = "/api/attachments/att-99/download";
@@ -1381,13 +1470,10 @@ describe("ChatInput attachment wiring", () => {
 
     expect(onSend).toHaveBeenCalledTimes(1);
     const [content, ids] = onSend.mock.calls[0]!;
-    // The markdown body carries the stable URL — the short-lived
-    // signed `?exp&sig` link must never make it into the message body.
-    expect(content).toContain(STABLE_MARKDOWN_LINK);
+    // No attachment markdown in the body at all, and no short-lived URL leak.
+    expect(content).toBe("");
     expect(content).not.toContain("?exp=");
     expect(content).not.toContain("?sig=");
-    // And the attachment id is bound, even though `result.link` no
-    // longer matches the URL the editor actually persisted.
     expect(ids).toEqual(["att-99"]);
   });
 
@@ -1479,9 +1565,8 @@ describe("ChatInput attachment wiring", () => {
     second.rerender(element({}));
 
     // Mount #1's upload settles. Its target draft is session-a — which mount
-    // #2's editor is HOLDING (not showing as selected). The registry must be
-    // keyed by the LOADED draft, so the insert reaches that document; keying
-    // by selection would misroute or drop it.
+    // #2's editor is HOLDING (not showing as selected). The settle must land
+    // on the LOADED draft's attachment row, not on the selected one.
     await act(async () => {
       resolveA(
         makeUpload({
@@ -1494,14 +1579,19 @@ describe("ChatInput attachment wiring", () => {
       await Promise.resolve();
     });
 
-    expect(insertMarkdownSpy).toHaveBeenCalledWith(
-      expect.stringContaining("/api/attachments/att-pinned/download"),
+    // Tray mode never writes attachment markdown into the body.
+    expect(insertMarkdownSpy).not.toHaveBeenCalled();
+    expect(state.inputDrafts["session-a"] ?? "").toBe("");
+    expect(state.inputDraftAttachments["session-a"]).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          status: "uploaded",
+          attachment: expect.objectContaining({ id: "att-pinned" }),
+        }),
+      ]),
     );
-    expect(state.inputDrafts["session-a"] ?? "").toContain(
-      "/api/attachments/att-pinned/download",
-    );
-    // The selected-but-not-loaded draft must not receive the link.
-    expect(state.inputDrafts["session-b"] ?? "").not.toContain("att-pinned");
+    // The selected-but-not-loaded draft must not receive the attachment.
+    expect(state.inputDraftAttachments["session-b"]).toBeUndefined();
 
     await act(async () => {
       resolveB(makeUpload({ id: "att-b", link: "/api/attachments/att-b/download", filename: "b.png" }));
@@ -1545,9 +1635,8 @@ describe("ChatInput attachment wiring", () => {
   });
 
   it("keeps an in-flight placeholder while the user keeps typing", () => {
-    // commitDraft prunes uploaded rows the body no longer references; a
-    // placeholder has no body reference yet, so a keystroke must never prune
-    // it — that would drop the chip and strand the settle on the guard.
+    // Attachments live in the tray, so a keystroke must never prune one — that
+    // would drop the tile and strand the settle on the guard.
     const state = useChatStore.getState() as unknown as {
       inputDraftAttachments: Record<string, DraftUpload[]>;
     };
@@ -1562,6 +1651,35 @@ describe("ChatInput attachment wiring", () => {
     expect(state.inputDraftAttachments["__draft_new__"]?.[0]).toMatchObject({
       status: "uploading",
       clientUploadId: "c-flight",
+    });
+  });
+
+  it("keeps a completed tray attachment while the user keeps typing", () => {
+    const attachment = makeUpload({
+      id: "att-typing",
+      link: "/api/attachments/att-typing/download",
+      filename: "kept.png",
+    });
+    const state = useChatStore.getState() as unknown as {
+      inputDraftAttachments: Record<string, DraftUpload[]>;
+    };
+    state.inputDraftAttachments["__draft_new__"] = [
+      {
+        clientUploadId: "c-kept",
+        status: "uploaded",
+        filename: "kept.png",
+        size: 1,
+        attachment,
+      },
+    ];
+    renderInput();
+
+    fireEvent.change(screen.getByTestId("editor"), { target: { value: "message text" } });
+
+    expect(state.inputDraftAttachments["__draft_new__"]).toHaveLength(1);
+    expect(state.inputDraftAttachments["__draft_new__"]?.[0]).toMatchObject({
+      status: "uploaded",
+      clientUploadId: "c-kept",
     });
   });
 

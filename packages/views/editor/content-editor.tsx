@@ -153,6 +153,12 @@ interface ContentEditorBaseProps {
    */
   onUploadFile?: (file: File, uploadId: string) => Promise<UploadResult | null>;
   /**
+   * Host-owned attachment tray. When provided, paste/drop and the imperative
+   * `uploadFile` hand files here instead of inserting attachment nodes into
+   * the document.
+   */
+  onAttachFiles?: (files: File[]) => void;
+  /**
    * Character count above which a plain-text paste is uploaded as a
    * `pasted-text.txt` attachment instead of being inserted as body text.
    * Requires `onUploadFile`; without an uploader the paste stays text.
@@ -414,6 +420,7 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
       onEnter,
       onBlur,
       onUploadFile,
+      onAttachFiles,
       pasteAsFileThreshold,
       onUploadingChange,
       showBubbleMenu = true,
@@ -452,6 +459,7 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
     const onUploadFileRef = useRef<
       ((file: File, uploadId: string) => Promise<UploadResult | null>) | undefined
     >(undefined);
+    const onAttachFilesRef = useRef<((files: File[]) => void) | undefined>(undefined);
     // Same reasoning as placeholderRef below: the extension array is built once
     // at mount, so the paste-as-file threshold is read through a ref to stay
     // live without remounting the editor.
@@ -573,6 +581,7 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
     onReadyRef.current = onReady;
     onUploadingChangeRef.current = onUploadingChange;
     onUploadFileRef.current = wrappedOnUploadFile;
+    onAttachFilesRef.current = onAttachFiles;
     pasteAsFileThresholdRef.current = pasteAsFileThreshold;
     mentionContextItemsRef.current = mentionContextItems ?? [];
     quickActionMenuRef.current = quickActionMenu;
@@ -644,6 +653,7 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
         onSubmitRef,
         onEnterRef,
         onUploadFileRef,
+        onAttachFilesRef,
         pasteAsFileThresholdRef,
         disableMentions,
         mentionMode,
@@ -1051,6 +1061,10 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
         editor?.commands.blur();
       },
       uploadFile: (file: File) => {
+        if (onAttachFilesRef.current) {
+          onAttachFilesRef.current([file]);
+          return;
+        }
         if (!editor || !onUploadFileRef.current) return;
         const endPos = editor.state.doc.content.size;
         uploadAndInsertFile(editor, file, onUploadFileRef.current, endPos);

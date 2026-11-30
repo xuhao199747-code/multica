@@ -159,11 +159,15 @@
     "uploading": "Загрузка {{filename}}"
   },
   "upload": {
+    "attachments_label": "Вложения",
     "uploaded": "Загружено",
     "failed": "Не удалось загрузить {{filename}}: {{reason}}",
+    "failed_short": "Не удалось загрузить",
     "in_progress": "Загрузка…",
     "interrupted": "Загрузка прервана — файл не сохранён. Прикрепите его снова.",
     "remove": "Удалить",
+    "remove_attachment_named": "Удалить {{filename}}",
+    "retry": "Повторить",
     "uploading_label": "Загрузка {{filename}}…",
     "failed_label": "Не удалось загрузить {{filename}}"
   },
