@@ -444,6 +444,121 @@ describe("ChatThreadList project groups", () => {
     expect(screen.getByText("Chat loose-chat")).toBeInTheDocument();
   });
 
+  it("shows unread numbers on collapsed project groups and hides them when expanded", () => {
+    const projectSessions = [
+      makeSession({
+        id: "alpha-current",
+        project_id: "project-alpha",
+        unread_count: 9,
+      }),
+      makeSession({
+        id: "alpha-unread",
+        project_id: "project-alpha",
+        unread_count: 3,
+      }),
+      makeSession({
+        id: "alpha-archived",
+        project_id: "project-alpha",
+        status: "archived",
+        unread_count: 7,
+      }),
+    ];
+    renderList("alpha-current", {
+      renderedSessions: projectSessions,
+      projects: [projects[0]!],
+    });
+
+    const alpha = document.querySelector(
+      '[data-chat-project-group="project-alpha"]',
+    ) as HTMLElement;
+    const unread = within(alpha).getByTitle("3 unread");
+    expect(unread).toHaveTextContent("3");
+    expect(unread.className).toContain("text-[oklch(0.62_0.14_18)]");
+
+    fireEvent.click(screen.getByRole("button", { name: /Alpha \(2\)/ }));
+    expect(within(alpha).queryByTitle("3 unread")).not.toBeInTheDocument();
+    expect(within(alpha).getAllByLabelText("New reply")).toHaveLength(1);
+  });
+
+  it("aggregates unread numbers for a collapsed folder and hides them when expanded", () => {
+    testFolders = [{ id: "folder-1", name: "Growth" }];
+    testFolderOf = new Map([
+      ["project-alpha", "folder-1"],
+      ["project-beta", "folder-1"],
+    ]);
+    useSidebarTreeStore.setState({
+      expanded: ["chat:folder:closed:folder-1"],
+    });
+
+    renderList(null, {
+      renderedSessions: [
+        makeSession({
+          id: "alpha-unread",
+          project_id: "project-alpha",
+          unread_count: 2,
+        }),
+        makeSession({
+          id: "beta-unread",
+          project_id: "project-beta",
+          unread_count: 4,
+        }),
+        makeSession({
+          id: "loose-unread",
+          project_id: null,
+          unread_count: 11,
+        }),
+      ],
+      projects: [projects[0]!, projects[1]!],
+    });
+
+    const folder = document.querySelector(
+      '[data-chat-folder="folder-1"]',
+    ) as HTMLElement;
+    expect(within(folder).getByTitle("6 unread")).toHaveTextContent("6");
+    expect(within(folder).queryByText("Chat alpha-unread")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Growth \(2\)/ }));
+    expect(within(folder).queryByTitle("6 unread")).not.toBeInTheDocument();
+
+    const alpha = within(folder).getByText(/Alpha/).closest("section") as HTMLElement;
+    const beta = within(folder).getByText(/Beta/).closest("section") as HTMLElement;
+    expect(within(alpha).getByTitle("2 unread")).toHaveTextContent("2");
+    expect(within(beta).getByTitle("4 unread")).toHaveTextContent("4");
+  });
+
+  it("caps the visible unread number", () => {
+    renderList(null, {
+      renderedSessions: [
+        makeSession({
+          id: "alpha-unread",
+          project_id: "project-alpha",
+          unread_count: 150,
+        }),
+      ],
+      projects: [projects[0]!],
+    });
+
+    const alpha = document.querySelector(
+      '[data-chat-project-group="project-alpha"]',
+    ) as HTMLElement;
+    expect(within(alpha).getByTitle("150 unread")).toHaveTextContent("99+");
+  });
+
+  it("hides the unread number when nothing is unread", () => {
+    renderList(null, {
+      renderedSessions: [
+        makeSession({ id: "alpha-read", project_id: "project-alpha" }),
+      ],
+      projects: [projects[0]!],
+    });
+    const alpha = document.querySelector(
+      '[data-chat-project-group="project-alpha"]',
+    ) as HTMLElement;
+    expect(
+      alpha.querySelector("[data-chat-unread-count]"),
+    ).not.toBeInTheDocument();
+  });
+
   it("keeps project creation out of the section heading while retaining row actions", () => {
     renderList(null, { projects: [projects[0]!] });
 

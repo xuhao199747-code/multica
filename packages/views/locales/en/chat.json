@@ -267,6 +267,7 @@
     "unarchive": "Unarchive",
     "archived_title": "Archived",
     "row_actions_aria": "Chat actions",
+    "unread_label": "{{value}} unread",
     "wakeup_preview": "Came back to report",
     "wakeup_active": "Waiting to report back"
   },

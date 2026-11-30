@@ -267,6 +267,7 @@
     "unarchive": "Désarchiver",
     "archived_title": "Archivées",
     "row_actions_aria": "Actions de discussion",
+    "unread_label": "{{value}} non lus",
     "wakeup_preview": "Revenu faire le point",
     "wakeup_active": "Attend pour faire le point"
   },

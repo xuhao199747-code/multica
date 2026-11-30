@@ -262,6 +262,7 @@
     "unarchive": "보관 해제",
     "archived_title": "보관됨",
     "row_actions_aria": "채팅 작업",
+    "unread_label": "{{value}}개 읽지 않음",
     "wakeup_preview": "보고하러 돌아옴",
     "wakeup_active": "보고 대기 중"
   },

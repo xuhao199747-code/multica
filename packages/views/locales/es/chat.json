@@ -267,6 +267,7 @@
     "unarchive": "Desarchivar",
     "archived_title": "Archivado",
     "row_actions_aria": "Acciones del chat",
+    "unread_label": "{{value}} sin leer",
     "wakeup_preview": "Volvió a informar",
     "wakeup_active": "Esperando para informar"
   },

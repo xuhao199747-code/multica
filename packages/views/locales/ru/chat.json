@@ -277,6 +277,7 @@
     "unarchive": "Разархивировать",
     "archived_title": "Архив",
     "row_actions_aria": "Действия с чатом",
+    "unread_label": "{{value}} непрочитанных",
     "wakeup_preview": "Вернулся с отчётом",
     "wakeup_active": "Ждёт, чтобы вернуться с отчётом"
   },

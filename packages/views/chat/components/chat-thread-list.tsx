@@ -834,6 +834,28 @@ export function ChatThreadList({
       projects: activeProjects.filter((project) => folders.folderOf.get(project.id) === folder.id),
     }));
   const looseProjects = activeProjects.filter((project) => !folders.folderOf.has(project.id));
+  const countUnread = (list: ChatSession[]) =>
+    list.reduce(
+      (sum, session) =>
+        session.id === activeSessionId ? sum : sum + (session.unread_count ?? 0),
+      0,
+    );
+  const renderUnreadCount = (count: number) => {
+    if (count <= 0) return null;
+    const label = t(($) => $.list.unread_label, { value: count });
+    return (
+      <span
+        data-chat-unread-count={count}
+        title={label}
+        aria-label={label}
+        // A quiet red number, not a notification dot: it sits beside the row
+        // menu and only appears while the group is collapsed.
+        className="w-7 shrink-0 text-right text-caption font-semibold tabular-nums text-[oklch(0.62_0.14_18)]"
+      >
+        {count > 99 ? "99+" : count}
+      </span>
+    );
+  };
   // Project groups are the workspace-level index; keep them above the long
   // tail of ad-hoc chats so a deployment's new grouping is visible on open.
   const hasProjectGroups =
@@ -999,6 +1021,7 @@ export function ChatThreadList({
     const collapsed = storedExpanded === undefined
       ? projectSessions.length > 0
       : !storedExpanded;
+    const projectUnread = collapsed ? countUnread(projectSessions) : 0;
     const pinned = pinnedProjectSet.has(project.id);
 
     return (
@@ -1108,6 +1131,7 @@ export function ChatThreadList({
               <span className="font-normal">({projectSessions.length})</span>
             </span>
           </button>
+          {renderUnreadCount(projectUnread)}
           <div className="relative shrink-0">
             <ProjectMenu
               project={project}
@@ -1202,6 +1226,18 @@ export function ChatThreadList({
                   ? false
                   : undefined;
               const collapsed = storedExpanded === undefined ? false : !storedExpanded;
+              const folderProjectIds = new Set(
+                folderProjects.map((project) => project.id),
+              );
+              const folderUnread = collapsed
+                ? countUnread(
+                    historySessions.filter(
+                      (session) =>
+                        !!session.project_id &&
+                        folderProjectIds.has(session.project_id),
+                    ),
+                  )
+                : 0;
               return (
                 <section
                   key={folder.id}
@@ -1311,6 +1347,7 @@ export function ChatThreadList({
                         </span>
                       </span>
                     </button>
+                    {renderUnreadCount(folderUnread)}
                     {foldersExtension && (
                       <foldersExtension.FolderMenu
                         folder={folder}
