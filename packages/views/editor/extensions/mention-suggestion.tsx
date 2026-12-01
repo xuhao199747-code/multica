@@ -166,10 +166,6 @@ function groupItems(items: MentionItem[], query: string): MentionGroup[] {
   return groups;
 }
 
-function isReferenceMention(type: MentionItem["type"]): boolean {
-  return type === "issue" || type === "project" || type === "doc";
-}
-
 // MentionList — the popup rendered inside the editor
 
 const MAX_ITEMS = 20;
@@ -845,12 +841,6 @@ interface MentionSuggestionOptions {
   hideGuests?: boolean;
   /** Leave squads out, where a squad cannot be asked (doc discussions). */
   hideSquads?: boolean;
-  /**
-   * Keep only reference targets (issues, projects, docs). Chat is one user
-   * with one agent, so offering members, agents, squads or @all there would
-   * suggest an invocation that the send path cannot perform.
-   */
-  contextOnly?: boolean;
 }
 
 export function createMentionSuggestion(
@@ -893,12 +883,11 @@ export function createMentionSuggestion(
     const q = query.toLowerCase();
 
     const allItem: MentionItem[] =
-      !guest && !options.contextOnly && ("all members".includes(q) || "all".includes(q))
+      !guest && ("all members".includes(q) || "all".includes(q))
         ? [{ id: "all", label: "All members", type: "all" as const }]
         : [];
 
     const memberItems: MentionItem[] = members
-      .filter(() => !options.contextOnly)
       .filter((m) => !(options.hideGuests && m.role === "guest"))
       .filter((m) => m.name.toLowerCase().includes(q) || matchesPinyin(m.name, q))
       .map((m) => ({
@@ -910,7 +899,6 @@ export function createMentionSuggestion(
     const agentItems: MentionItem[] = agents
       .filter(
         (a) =>
-          !options.contextOnly &&
           !guest &&
           !a.archived_at &&
           (a.name.toLowerCase().includes(q) || matchesPinyin(a.name, q)) &&
@@ -933,7 +921,6 @@ export function createMentionSuggestion(
     const squadItems: MentionItem[] = squads
       .filter(
         (s) =>
-          !options.contextOnly &&
           !guest &&
           !options.hideSquads &&
           !s.archived_at &&
@@ -1018,9 +1005,7 @@ export function createMentionSuggestion(
     items: ({ query }) => {
       if (options.mode === "context") {
         const normalizedQuery = query.trim();
-        const contextItems = (options.getContextItems?.() ?? [])
-          .filter((item) => !options.contextOnly || isReferenceMention(item.type))
-          .filter((item) => matchesMentionQuery(item, query));
+        const contextItems = (options.getContextItems?.() ?? []).filter((item) => matchesMentionQuery(item, query));
         if (!normalizedQuery) return contextItems;
         return mergeMentionItems(contextItems, buildSyncItems(query));
       }

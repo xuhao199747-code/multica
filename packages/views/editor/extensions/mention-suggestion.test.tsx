@@ -511,23 +511,6 @@ describe("createMentionSuggestion", () => {
     expect(squads(createMentionSuggestion(qc, { hideSquads: true }))).toEqual([]);
   });
 
-  it("keeps chat mentions to reference targets", () => {
-    const qc = fakeQc({
-      members: [{ user_id: "u1", name: "Alice", role: "member" }],
-      agents: [{ id: "a1", name: "Aegis", archived_at: null, visibility: "workspace", owner_id: null }],
-      squads: [{ id: "s1", name: "Alpha squad", leader_id: "a1", archived_at: null }],
-    });
-    const types = (config: ReturnType<typeof createMentionSuggestion>) =>
-      (config.items!(itemArgs("a")) as MentionItem[]).map((i) => i.type);
-
-    expect(types(createMentionSuggestion(qc))).toEqual(
-      expect.arrayContaining(["member", "agent", "squad"]),
-    );
-    expect(types(createMentionSuggestion(qc, { contextOnly: true }))).toEqual(
-      expect.not.arrayContaining(["member", "agent", "squad", "all"]),
-    );
-  });
-
   it("matches cached live projects synchronously and leaves archived ones to the server", () => {
     const qc = fakeQc({
       projects: [

@@ -909,9 +909,6 @@ export function ChatInput({
             debounceMs={100}
             mentionMode={contextItems ? "context" : "default"}
             mentionContextItems={contextItems}
-            // Chat is 1:1: a mention cannot invoke another agent, so offer
-            // only reference targets (issues, projects, docs).
-            mentionContextOnly
             enableSlashCommands
             // The bubble menu carries the only affordance that can strip
             // formatting — "Normal text" (setParagraph) plus the mark/list

@@ -65,9 +65,8 @@ import { CollapsibleSlot } from "./components/collapsible-slot";
  * Starting a chat is where the agent is chosen: the header ⊕ opens an agent
  * picker (see NewChatButton), so the compose box no longer needs its own
  * agent selector. Unlike the FAB, this page passes no `contextItems` to
- * `ChatInput`, so its `@` mentions fall back to issue/project/doc search.
- * Agents and squads stay out of that list: a 1:1 chat cannot invoke a second
- * agent from a mention, so offering one would be a dead affordance.
+ * `ChatInput`, so its `@` mentions fall back to manual search (issue-comment
+ * style).
  */
 export function ChatPage() {
   const { t } = useT("chat");
