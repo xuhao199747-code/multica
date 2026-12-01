@@ -730,16 +730,20 @@ function ProjectTreeItem({
           onContextMenu={(event: MouseEvent) => {
             if (shouldOpenRowMenu(event)) rowMenu.openAtPointer(event);
           }}
-          trailing={showCount ? <PanelCount value={project.issue_count - project.done_count} /> : undefined}
-        />
-        <ProjectMenu
-          project={project}
-          triggerClassName="opacity-100"
-          leading={
-            <DropdownMenuItem onClick={() => openCreateIssueWithPreference({ project_id: project.id })}>
-              <Plus />
-              {t(($) => $.panels.work.new_issue_here)}
-            </DropdownMenuItem>
+          trailing={
+            <div className="relative z-10 flex shrink-0 items-center gap-1">
+              {showCount && <PanelCount value={project.issue_count - project.done_count} />}
+              <ProjectMenu
+                project={project}
+                triggerClassName="opacity-100"
+                leading={
+                  <DropdownMenuItem onClick={() => openCreateIssueWithPreference({ project_id: project.id })}>
+                    <Plus />
+                    {t(($) => $.panels.work.new_issue_here)}
+                  </DropdownMenuItem>
+                }
+              />
+            </div>
           }
         />
       </CollectionRowContext.Provider>

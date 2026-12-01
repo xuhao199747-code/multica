@@ -322,6 +322,13 @@ describe("ProjectsSection", () => {
     expect(openCreateIssue).toHaveBeenCalledWith({ project_id: "p2" });
   });
 
+  it("keeps a project's ⋯ actions at the end of its row", () => {
+    renderSection(PROJECTS, { showCount: true });
+    const row = screen.getByRole("link", { name: "Mobile" }).closest<HTMLElement>('[data-mc="nav-item"]')!;
+    const actions = within(row).getByRole("button", { name: "Project actions" });
+    expect(row.lastElementChild).toContainElement(actions);
+  });
+
   it("opens the project's menu on right-click, led by a new issue in it", async () => {
     renderSection();
     fireEvent.contextMenu(screen.getByText("Mobile"), { clientX: 20, clientY: 40 });
