@@ -109,7 +109,10 @@ function toPreview(content: string): string {
 
 /**
  * Pinned chats stay above everything else; within each group the user's drag
- * order wins, and ids they have never dragged keep the server's activity order.
+ * order wins. Chats created after the last reorder are absent from the manual
+ * order — they surface above the hand-arranged rows (newest activity first)
+ * instead of being buried at the bottom, while never-dragged rows keep the
+ * server's activity order.
  */
 function orderChatSessions(sessions: ChatSession[], manualOrder: readonly string[]): ChatSession[] {
   const ranked = sortChatSessions(sessions);
@@ -122,11 +125,11 @@ function orderChatSessions(sessions: ChatSession[], manualOrder: readonly string
       if (pinned !== 0) return pinned;
       const aRank = rank.get(a.session.id);
       const bRank = rank.get(b.session.id);
-      if (aRank !== undefined || bRank !== undefined) {
-        if (aRank === undefined) return 1;
-        if (bRank === undefined) return -1;
-        if (aRank !== bRank) return aRank - bRank;
+      if (aRank === undefined || bRank === undefined) {
+        if (aRank === undefined && bRank === undefined) return a.index - b.index;
+        return aRank === undefined ? -1 : 1;
       }
+      if (aRank !== bRank) return aRank - bRank;
       return a.index - b.index;
     })
     .map(({ session }) => session);

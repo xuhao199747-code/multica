@@ -9,7 +9,10 @@ import {
 } from "../platform/workspace-storage";
 
 interface ChatOrderState {
-  /** Manual chat order, first-to-last. Missing ids keep activity order. */
+  /**
+   * Manual chat order, first-to-last. Missing ids (chats created after the
+   * last reorder) keep activity order and surface above the manual rows.
+   */
   order: string[];
   setOrder: (order: string[]) => void;
 }

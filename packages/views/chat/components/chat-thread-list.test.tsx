@@ -763,6 +763,49 @@ describe("ChatThreadList manual order, pins and folders", () => {
     expect(rowIds()).toEqual(["s3", "s1", "s2"]);
   });
 
+  it("puts a new unranked chat above manually ordered chats in its project", () => {
+    useChatOrderStore.setState({ order: ["alpha-old-1", "alpha-old-2"] });
+    renderList(null, {
+      renderedSessions: [
+        makeSession({
+          id: "alpha-pinned",
+          project_id: "project-alpha",
+          pinned: true,
+          updated_at: "2026-07-08T01:00:00Z",
+        }),
+        makeSession({
+          id: "alpha-old-1",
+          project_id: "project-alpha",
+          updated_at: "2026-07-08T02:00:00Z",
+        }),
+        makeSession({
+          id: "alpha-old-2",
+          project_id: "project-alpha",
+          updated_at: "2026-07-08T04:00:00Z",
+        }),
+        makeSession({
+          id: "alpha-new",
+          project_id: "project-alpha",
+          updated_at: "2026-07-08T05:00:00Z",
+        }),
+      ],
+      projects: [
+        { id: "project-alpha", title: "Alpha", icon: null, archived_at: null },
+      ] as unknown as Project[],
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Alpha \(4\)/ }));
+
+    // Pinned stays first; the brand-new chat (absent from the manual order)
+    // comes next; the hand-arranged rows keep their relative order.
+    expect(rowIds()).toEqual([
+      "alpha-pinned",
+      "alpha-new",
+      "alpha-old-1",
+      "alpha-old-2",
+    ]);
+  });
+
   it("moves a chat to the target chat's project while reordering it", () => {
     const projectSessions = [
       makeSession({
