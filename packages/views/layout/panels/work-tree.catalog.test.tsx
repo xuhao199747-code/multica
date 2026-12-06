@@ -4,10 +4,13 @@ import { fireEvent, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { setApiInstance } from "@multica/core/api";
 import type { ApiClient } from "@multica/core/api/client";
+import { createAuthStore, registerAuthStore } from "@multica/core/auth";
 import { projectSidebarSource } from "@multica/core/issues/sidebar-list";
 import { useSidebarKeptStore } from "@multica/core/issues/stores/sidebar-kept-store";
 import { useSidebarTreeStore } from "@multica/core/issues/stores/sidebar-tree-store";
-import type { Project } from "@multica/core/types";
+import { WorkspaceSlugProvider } from "@multica/core/paths";
+import type { Project, Workspace } from "@multica/core/types";
+import { workspaceKeys } from "@multica/core/workspace/queries";
 import { renderWithI18n } from "../../test/i18n";
 import { NavigationProvider, type NavigationAdapter } from "../../navigation";
 import { ProjectsSection } from "./work-tree";
@@ -28,7 +31,6 @@ vi.mock("@multica/core/paths", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@multica/core/paths")>();
   return { ...actual, useWorkspacePaths: () => actual.paths.workspace("acme") };
 });
-
 const adapter: NavigationAdapter = {
   push: vi.fn(),
   replace: vi.fn(),
@@ -61,26 +63,35 @@ let listIssueStatuses: ReturnType<typeof vi.fn>;
 
 function renderSection() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  qc.setQueryData(workspaceKeys.list(), [{ id: "ws-1", slug: "acme", name: "Acme" } as Workspace]);
   renderWithI18n(
     <QueryClientProvider client={qc}>
-      <NavigationProvider value={adapter}>
-        <ProjectsSection
-          wsId="ws-1"
-          userId="u1"
-          pathname="/acme/issues"
-          projects={[PROJECT]}
-          totalProjects={1}
-          plainRowsLit
-          activeIssueId={null}
-          litSource={null}
-          locatedSource={null}
-        />
-      </NavigationProvider>
+      <WorkspaceSlugProvider slug="acme">
+        <NavigationProvider value={adapter}>
+          <ProjectsSection
+            wsId="ws-1"
+            userId="u1"
+            pathname="/acme/issues"
+            projects={[PROJECT]}
+            totalProjects={1}
+            plainRowsLit
+            activeIssueId={null}
+            litSource={null}
+            locatedSource={null}
+          />
+        </NavigationProvider>
+      </WorkspaceSlugProvider>
     </QueryClientProvider>,
   );
 }
 
 beforeEach(() => {
+  const auth = createAuthStore({
+    api: {} as ApiClient,
+    storage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  });
+  auth.setState({ user: { id: "u1" } as never, isLoading: false, status: "authenticated" });
+  registerAuthStore(auth);
   listIssueTableRows = vi.fn(async () => ({ rows: [], total: 0, next_cursor: null }));
   listIssueStatuses = vi.fn(async () => ({ statuses: [TODO_STATUS], categories: [], total: 1 }));
   setApiInstance({

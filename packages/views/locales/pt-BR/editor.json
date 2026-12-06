@@ -155,10 +155,16 @@
     "uploading": "Enviando {{filename}}"
   },
   "upload": {
+    "attachments_label": "Anexos",
+    "uploaded": "Enviado",
     "failed": "Não foi possível enviar {{filename}}: {{reason}}",
+    "failed_short": "Falha no envio",
     "in_progress": "Enviando...",
     "interrupted": "Envio interrompido — o arquivo não foi salvo. Anexe-o novamente.",
     "remove": "Remover",
+    "remove_attachment_named": "Remover {{filename}}",
+    "preview_attachment_named": "Pré-visualizar {{filename}}",
+    "retry": "Tentar novamente",
     "failed_label": "Não foi possível enviar {{filename}}"
   },
   "title_editor": {
