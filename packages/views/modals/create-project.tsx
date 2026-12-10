@@ -330,7 +330,7 @@ export function CreateProjectModal({
   };
 
   const handleCreateLocalDirectory = async () => {
-    const projectName = title.trim();
+    const projectName = titleRef.current.trim();
     if (!projectName || localCreating || localPicking) return;
     setLocalPickError(null);
     setLocalCreating(true);
@@ -1157,7 +1157,7 @@ export function CreateProjectModal({
                           variant="ghost"
                           className="h-6 flex-1 min-w-0 text-caption"
                           onClick={handleCreateLocalDirectory}
-                          disabled={localPicking || localCreating || !title.trim() || !daemonStatus.running}
+                          disabled={localPicking || localCreating || !hasTitle || !daemonStatus.running}
                         >
                           <span className="truncate">
                             {localCreating
@@ -1190,7 +1190,7 @@ export function CreateProjectModal({
                       variant="ghost"
                       className="w-full text-caption"
                       onClick={handleCreateLocalDirectory}
-                      disabled={localPicking || localCreating || !title.trim() || !daemonStatus.running}
+                      disabled={localPicking || localCreating || !hasTitle || !daemonStatus.running}
                     >
                       {localCreating
                         ? t(($) => $.create_project.local_creating)

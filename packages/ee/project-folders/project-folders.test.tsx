@@ -193,7 +193,7 @@ it("files a project into the folder created from its move menu", async () => {
   await waitFor(() =>
     expect(request).toHaveBeenCalledWith("/api/project-folders", {
       method: "POST",
-      body: JSON.stringify({ name: "Partners" }),
+      body: JSON.stringify({ name: "Partners", parent_id: null }),
     }),
   );
   await waitFor(() =>
