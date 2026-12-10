@@ -13,7 +13,6 @@ import {
   FolderOpen,
   FolderKanban,
   Link2,
-  Loader2,
   Pencil,
   Pin,
   PinOff,
@@ -28,6 +27,7 @@ import {
   DropdownMenuSubTrigger,
 } from "@multica/ui/components/ui/dropdown-menu";
 import { cn } from "@multica/ui/lib/utils";
+import { Spinner } from "@multica/ui/components/ui/spinner";
 import { copyText } from "@multica/ui/lib/clipboard";
 import { toast } from "sonner";
 import { useWorkspaceId } from "@multica/core/hooks";
@@ -480,8 +480,8 @@ export function ChatThreadList({
       );
     } else if (isRunning) {
       previewNode = (
-        <span className="flex min-w-0 items-center gap-1.5 text-emerald-500">
-          <Loader2 className="size-3 shrink-0 animate-spin" />
+        <span className="flex min-w-0 items-center gap-1.5 text-success">
+          <Spinner aria-hidden className="size-3" />
           <span className="truncate">{t(($) => $.list.typing)}</span>
         </span>
       );
