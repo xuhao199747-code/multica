@@ -19,7 +19,7 @@
     "unavailable": "聊天不可用",
     "stop_agent": "停止 AI 代理",
     "file_too_large_title": "檔案過大",
-    "file_too_large_message": "檔案必須小於 100 MB。",
+    "file_too_large_message": "檔案必須小於 500 MB。",
     "working": "AI 代理正在處理…",
     "message": "訊息…"
   },

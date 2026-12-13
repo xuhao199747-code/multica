@@ -852,7 +852,7 @@ func (c *APIClient) UploadPrivatePlugin(ctx context.Context, path string, archiv
 
 // DownloadFile downloads a file from the given URL and returns the response body.
 // This is used for downloading attachments via their signed download_url.
-// Downloads are limited to 100 MB to match the upload size limit.
+// Downloads are limited to 500 MB to match the upload size limit.
 //
 // The URL may be absolute (a signed CloudFront/S3 URL) or relative
 // (a server-relative path like "/api/attachments/{id}/download" or
@@ -900,7 +900,7 @@ func (c *APIClient) DownloadFile(ctx context.Context, downloadURL string) ([]byt
 		return nil, newHTTPError(http.MethodGet, downloadURL, resp)
 	}
 
-	const maxDownloadSize = 100 << 20 // 100 MB
+	const maxDownloadSize = 500 << 20 // 500 MB
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxDownloadSize))
 	return data, wrapBodyRead(req, err)
 }

@@ -2,7 +2,7 @@ package handler
 
 import "net/http"
 
-const maxUploadSize = 100 << 20 // 100 MiB per file
+const maxUploadSize = 500 << 20 // 500 MiB per file
 
 // File contents have their own limit; multipart boundaries and metadata
 // need extra room within the whole-request cap.

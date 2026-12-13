@@ -164,7 +164,7 @@ export interface FileAsset {
 }
 
 /** Mirrors `packages/core/constants/upload.ts` locally for mobile. */
-const MAX_FILE_SIZE = 100 * 1024 * 1024;
+const MAX_FILE_SIZE = 500 * 1024 * 1024;
 
 /** Hard ceiling for every HTTP request. Mobile-specific because iOS may
  *  suspend a backgrounded network task without ever resolving/rejecting

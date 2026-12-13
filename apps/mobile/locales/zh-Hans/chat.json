@@ -19,7 +19,7 @@
     "unavailable": "聊天不可用",
     "stop_agent": "停止智能体",
     "file_too_large_title": "文件过大",
-    "file_too_large_message": "文件必须小于 100 MB。",
+    "file_too_large_message": "文件必须小于 500 MB。",
     "working": "智能体正在处理...",
     "message": "消息..."
   },

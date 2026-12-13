@@ -415,7 +415,7 @@ func (h *Handler) UploadFile(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var sizeErr *http.MaxBytesError
 		if errors.As(err, &sizeErr) {
-			writeError(w, http.StatusRequestEntityTooLarge, "file exceeds the 100 MiB upload limit")
+			writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("file exceeds the %d MiB upload limit", maxUploadSize>>20))
 		} else {
 			writeError(w, http.StatusBadRequest, "invalid multipart form")
 		}

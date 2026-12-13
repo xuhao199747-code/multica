@@ -19,7 +19,7 @@
     "unavailable": "Chat unavailable",
     "stop_agent": "Stop agent",
     "file_too_large_title": "File too large",
-    "file_too_large_message": "Files must be smaller than 100 MB.",
+    "file_too_large_message": "Files must be smaller than 500 MB.",
     "working": "Agent is working...",
     "message": "Message..."
   },
