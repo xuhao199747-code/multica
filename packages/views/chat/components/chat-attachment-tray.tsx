@@ -191,7 +191,7 @@ export function ChatAttachmentTray({
                     filename: upload.filename,
                   })}
                   className={cn(
-                    "absolute -right-0.5 -top-0.5 z-10 flex size-5 items-center justify-center rounded-md border border-surface-border bg-surface text-muted-foreground shadow-sm outline-none",
+                    "absolute -right-0.5 -top-0.5 z-10 flex size-5 items-center justify-center rounded-md border border-surface-border bg-surface text-muted-foreground shadow-surface outline-none",
                     "opacity-0 transition-opacity group-hover/attachment:opacity-100 group-focus-within/attachment:opacity-100 focus-visible:opacity-100",
                     "hover:bg-surface-hover hover:text-foreground focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring",
                   )}
