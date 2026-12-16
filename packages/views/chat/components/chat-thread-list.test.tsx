@@ -1,3 +1,4 @@
+import { Fragment, isValidElement, type ReactNode } from "react";
 import { describe, expect, it, vi, beforeEach, type Mock } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -116,22 +117,42 @@ vi.mock("../../projects/components/project-row-actions", () => ({
     pinLabel,
     unpinLabel,
   }: {
-    leading?: { props?: { onClick?: () => void } };
+    leading?: ReactNode;
     pinLabel?: string;
     unpinLabel?: string;
-  }) => (
-    <span
-      data-testid="project-menu"
-      data-pin-label={pinLabel}
-      data-unpin-label={unpinLabel}
-    >
-      {leading && (
-        <button type="button" onClick={leading.props?.onClick}>
-          New chat
-        </button>
-      )}
-    </span>
-  ),
+  }) => {
+    const textOf = (node: ReactNode): string => {
+      if (typeof node === "string" || typeof node === "number") return String(node);
+      if (Array.isArray(node)) return node.map(textOf).join("");
+      return "";
+    };
+    const renderLeading = (node: ReactNode): ReactNode => {
+      if (Array.isArray(node)) {
+        return node.map((child, index) => (
+          <Fragment key={index}>{renderLeading(child)}</Fragment>
+        ));
+      }
+      if (isValidElement(node)) {
+        const props = node.props as { onClick?: () => void; children?: ReactNode };
+        if (node.type === Fragment) return renderLeading(props.children);
+        return (
+          <button type="button" onClick={props.onClick}>
+            {textOf(props.children)}
+          </button>
+        );
+      }
+      return node;
+    };
+    return (
+      <span
+        data-testid="project-menu"
+        data-pin-label={pinLabel}
+        data-unpin-label={unpinLabel}
+      >
+        {renderLeading(leading)}
+      </span>
+    );
+  },
 }));
 
 vi.mock("./new-chat-button", () => ({
@@ -208,6 +229,10 @@ type RenderListOptions = {
   onSelectSession?: Mock<(session: ChatSession) => void>;
   onPrefetchSession?: Mock<(sessionId: string) => void>;
   onNewProjectChat?: Mock<(projectId: string, agent: Agent) => void>;
+  onNewProjectGroupChat?: Mock<(projectId: string) => void>;
+  onSelectRoom?: Mock<(roomId: string) => void>;
+  rooms?: import("@multica/core/types").ChatRoom[];
+  activeRoomId?: string | null;
   renderedSessions?: ChatSession[];
   renderedAgents?: Agent[];
   projects?: Project[];
@@ -220,6 +245,10 @@ function renderList(
     onSelectSession = vi.fn(),
     onPrefetchSession = vi.fn(),
     onNewProjectChat = vi.fn(),
+    onNewProjectGroupChat = vi.fn(),
+    onSelectRoom = vi.fn(),
+    rooms = [],
+    activeRoomId = null,
     renderedSessions = sessions,
     renderedAgents = [agent],
     projects = [],
@@ -237,6 +266,10 @@ function renderList(
           onPrefetchSession={onPrefetchSession}
           projects={projects}
           onNewProjectChat={onNewProjectChat}
+          onNewProjectGroupChat={onNewProjectGroupChat}
+          onSelectRoom={onSelectRoom}
+          rooms={rooms}
+          activeRoomId={activeRoomId}
         />
       </I18nProvider>
     </VirtuosoMockContext.Provider>
@@ -247,6 +280,8 @@ function renderList(
     onSelectSession,
     onPrefetchSession,
     onNewProjectChat,
+    onNewProjectGroupChat,
+    onSelectRoom,
     rerenderList: (list: ChatSession[], activeId: string | null = activeSessionId) =>
       view.rerender(makeUi(list, activeId)),
   };
@@ -400,6 +435,53 @@ describe("ChatThreadList project groups", () => {
     fireEvent.click(emptyHeader.parentElement!.querySelector('button:not([aria-expanded])')!);
     fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Alpha" }));
     expect(onNewProjectChat).toHaveBeenCalledWith("project-empty", agent);
+  });
+
+  it("offers 新建群聊 in the project menu and opens it for that project", () => {
+    const { onNewProjectGroupChat } = renderList(null, {
+      renderedSessions: [],
+      projects: [projects[2]!],
+    });
+    const newGroupButton = within(screen.getByTestId("project-menu")).getByRole("button", {
+      name: "新建群聊",
+    });
+    fireEvent.click(newGroupButton);
+    expect(onNewProjectGroupChat).toHaveBeenCalledWith("project-empty");
+  });
+
+  it("renders project-linked group chats under their project group and selects them", () => {
+    const room = {
+      id: "room-1",
+      workspace_id: "ws-1",
+      squad_id: "squad-1",
+      project_id: "project-empty",
+      creator_id: "user-1",
+      lead_agent_id: "agent-lead",
+      title: "项目群聊",
+      instructions: "",
+      status: "active",
+      next_sequence: 0,
+      last_read_sequence: 0,
+      unread_count: 1,
+      pending_approvals: 0,
+      active_tasks: 0,
+      created_at: new Date(0).toISOString(),
+      updated_at: new Date(0).toISOString(),
+    } as unknown as import("@multica/core/types").ChatRoom;
+    const { onSelectRoom } = renderList(null, {
+      renderedSessions: [],
+      projects: [projects[2]!],
+      rooms: [room],
+      activeRoomId: "room-1",
+    });
+    expect(screen.getByRole("button", { name: /Empty \(1\)/ })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    const roomButton = screen.getByText("项目群聊").closest("button")!;
+    expect(roomButton).toHaveAttribute("data-chat-project-room", "room-1");
+    fireEvent.click(roomButton);
+    expect(onSelectRoom).toHaveBeenCalledWith("room-1");
   });
 
   it("folds project chats after six unpinned chats while keeping pinned chats visible", async () => {

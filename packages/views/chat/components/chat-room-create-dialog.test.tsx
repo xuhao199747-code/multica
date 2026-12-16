@@ -79,6 +79,30 @@ describe("ChatRoomCreateDialog", () => {
     expect(onClose).toHaveBeenCalled();
   });
 
+  it("locks the project selector and submits the current project when opened from a project", async () => {
+    const { onClose, onCreated } = renderDialog({ lockedProjectId: "project-1" });
+    const squadSelect = screen.getByLabelText("选择小队") as HTMLSelectElement;
+    await waitFor(() => expect(squadSelect.options.length).toBe(2));
+    const projectSelect = screen.getByLabelText("选择项目") as HTMLSelectElement;
+    expect(projectSelect.value).toBe("project-1");
+    expect(projectSelect.disabled).toBe(true);
+    expect(screen.getByText(/已关联当前项目/)).toBeInTheDocument();
+
+    fireEvent.change(squadSelect, { target: { value: "squad-1" } });
+    fireEvent.change(screen.getByLabelText("群聊名称"), { target: { value: "项目讨论" } });
+    fireEvent.click(screen.getByRole("button", { name: "创建群聊" }));
+
+    await waitFor(() =>
+      expect(createRoom).toHaveBeenCalledWith({
+        squad_id: "squad-1",
+        title: "项目讨论",
+        project_id: "project-1",
+      }),
+    );
+    await waitFor(() => expect(onCreated).toHaveBeenCalledWith("room-new"));
+    expect(onClose).toHaveBeenCalled();
+  });
+
   it("requires a squad before submitting", async () => {
     renderDialog();
     await screen.findByRole("option", { name: "产品小队" });

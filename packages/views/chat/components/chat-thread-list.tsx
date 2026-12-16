@@ -1,3 +1,4 @@
+/* eslint-disable i18next/no-literal-string -- DAWE-70 v1 group chat copy */
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
@@ -13,6 +14,7 @@ import {
   FolderOpen,
   FolderKanban,
   Link2,
+  MessagesSquare,
   Pencil,
   Pin,
   PinOff,
@@ -53,7 +55,7 @@ import {
 } from "@multica/core/chat/mutations";
 import { useChatStore } from "@multica/core/chat";
 import { useChatOrderStore } from "@multica/core/chat/order-store";
-import type { Agent, ChatSession, PendingChatTasksResponse, Project } from "@multica/core/types";
+import type { Agent, ChatRoom, ChatSession, PendingChatTasksResponse, Project } from "@multica/core/types";
 import { ActorAvatar } from "../../common/actor-avatar";
 import { DeferredTooltip } from "../../common/deferred-tooltip";
 import {
@@ -160,6 +162,10 @@ export function ChatThreadList({
   onPrefetchSession,
   projects = [],
   onNewProjectChat,
+  onNewProjectGroupChat,
+  rooms = [],
+  activeRoomId = null,
+  onSelectRoom,
 }: {
   sessions: ChatSession[];
   agents: Agent[];
@@ -173,6 +179,12 @@ export function ChatThreadList({
   onPrefetchSession?: (sessionId: string) => void;
   projects?: Project[];
   onNewProjectChat?: (projectId: string, agent: Agent) => void;
+  /** Open the group-chat create dialog locked to a project. */
+  onNewProjectGroupChat?: (projectId: string) => void;
+  /** Group chat rooms, rendered under their linked project when present. */
+  rooms?: ChatRoom[];
+  activeRoomId?: string | null;
+  onSelectRoom?: (roomId: string) => void;
 }) {
   const { t } = useT("chat");
   const { t: tLayout } = useT("layout");
@@ -1018,6 +1030,8 @@ export function ChatThreadList({
     const projectSessions = historySessions.filter(
       (session) => session.project_id === project.id,
     );
+    const projectRooms = rooms.filter((room) => room.project_id === project.id);
+    const projectItemCount = projectSessions.length + projectRooms.length;
     const storedExpanded = expandedTreeKeys.includes(
       chatExpansionKey("project", project.id, true),
     )
@@ -1025,10 +1039,16 @@ export function ChatThreadList({
       : expandedTreeKeys.includes(chatExpansionKey("project", project.id, false))
         ? false
         : undefined;
-    const collapsed = storedExpanded === undefined
-      ? projectSessions.length > 0
-      : !storedExpanded;
-    const projectUnread = collapsed ? countUnread(projectSessions) : 0;
+    const hasActiveRoom = projectRooms.some((room) => room.id === activeRoomId);
+    const collapsed = hasActiveRoom
+      ? false
+      : storedExpanded === undefined
+        ? projectItemCount > 0
+        : !storedExpanded;
+    const projectUnread = collapsed
+      ? countUnread(projectSessions) +
+        projectRooms.reduce((sum, room) => sum + (room.unread_count ?? 0), 0)
+      : 0;
     const pinned = pinnedProjectSet.has(project.id);
 
     return (
@@ -1135,7 +1155,7 @@ export function ChatThreadList({
             )}
             <span className="min-w-0 truncate">
               {project.icon ?? "📁"} {project.title}{" "}
-              <span className="font-normal">({projectSessions.length})</span>
+              <span className="font-normal">({projectItemCount})</span>
             </span>
           </button>
           {renderUnreadCount(projectUnread)}
@@ -1146,13 +1166,25 @@ export function ChatThreadList({
               pinLabel={t(($) => $.list.pin_project)}
               unpinLabel={t(($) => $.list.unpin_project)}
               leading={
-                onNewProjectChat ? (
-                  <DropdownMenuItem
-                    onClick={() => setProjectPickerId(project.id)}
-                  >
-                    <Plus className="size-3.5" />
-                    {t(($) => $.window.new_chat_tooltip)}
-                  </DropdownMenuItem>
+                onNewProjectChat || onNewProjectGroupChat ? (
+                  <>
+                    {onNewProjectChat && (
+                      <DropdownMenuItem
+                        onClick={() => setProjectPickerId(project.id)}
+                      >
+                        <Plus className="size-3.5" />
+                        {t(($) => $.window.new_chat_tooltip)}
+                      </DropdownMenuItem>
+                    )}
+                    {onNewProjectGroupChat && (
+                      <DropdownMenuItem
+                        onClick={() => onNewProjectGroupChat(project.id)}
+                      >
+                        <MessagesSquare className="size-3.5" />
+                        新建群聊
+                      </DropdownMenuItem>
+                    )}
+                  </>
                 ) : undefined
               }
             />
@@ -1182,6 +1214,46 @@ export function ChatThreadList({
             )}
           </div>
         </div>
+        {!collapsed && projectRooms.length > 0 && (
+          <div
+            className="space-y-0.5 px-2 pb-1"
+            data-chat-project-rooms={project.id}
+          >
+            {projectRooms.map((room) => (
+              <button
+                key={room.id}
+                type="button"
+                aria-current={activeRoomId === room.id ? "true" : undefined}
+                data-chat-project-room={room.id}
+                className={cn(
+                  "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-body hover:bg-muted",
+                  activeRoomId === room.id && "bg-muted",
+                )}
+                onClick={() => onSelectRoom?.(room.id)}
+              >
+                <MessagesSquare className="size-3.5 shrink-0 text-muted-foreground" />
+                <span className="min-w-0 flex-1 truncate">{room.title}</span>
+                {room.active_tasks > 0 && (
+                  <span
+                    role="img"
+                    aria-label="任务运行中"
+                    title="任务运行中"
+                    className="size-1.5 shrink-0 rounded-full bg-success"
+                  />
+                )}
+                {room.unread_count > 0 && (
+                  <span
+                    aria-label={`${room.unread_count} 条未读`}
+                    title="未读消息"
+                    className="rounded-full bg-primary px-1.5 text-[10px] text-primary-foreground"
+                  >
+                    {room.unread_count}
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+        )}
         {!collapsed && (
           <SessionHistoryList
             sessions={projectSessions}

@@ -14,23 +14,34 @@ export function ChatRoomCreateDialog({
   open,
   onClose,
   onCreated,
+  lockedProjectId,
 }: {
   open: boolean;
   onClose: () => void;
   onCreated: (roomId: string) => void;
+  /** When opened from a project menu, preselect and lock the project link. */
+  lockedProjectId?: string;
 }) {
   // Keep workspace-dependent hooks out of the tree until the dialog is opened,
   // so the always-mounted entry in ChatPage does not require a workspace provider.
   if (!open) return null;
-  return <ChatRoomCreateDialogContent onClose={onClose} onCreated={onCreated} />;
+  return (
+    <ChatRoomCreateDialogContent
+      onClose={onClose}
+      onCreated={onCreated}
+      lockedProjectId={lockedProjectId}
+    />
+  );
 }
 
 function ChatRoomCreateDialogContent({
   onClose,
   onCreated,
+  lockedProjectId,
 }: {
   onClose: () => void;
   onCreated: (roomId: string) => void;
+  lockedProjectId?: string;
 }) {
   const wsId = useWorkspaceId();
   const { data: squads = [], isLoading: squadsLoading } = useQuery({
@@ -44,13 +55,13 @@ function ChatRoomCreateDialogContent({
   const createRoom = useCreateChatRoom();
   const [squadId, setSquadId] = useState("");
   const [title, setTitle] = useState("");
-  const [projectId, setProjectId] = useState("");
+  const [projectId, setProjectId] = useState(lockedProjectId ?? "");
   const [error, setError] = useState<string | null>(null);
 
   const resetForm = () => {
     setSquadId("");
     setTitle("");
-    setProjectId("");
+    setProjectId(lockedProjectId ?? "");
     setError(null);
   };
 
@@ -70,6 +81,10 @@ function ChatRoomCreateDialogContent({
   }, [createRoom.isPending]);
 
   const activeSquads = squads.filter((s) => !s.archived_at);
+  const projectOptions =
+    lockedProjectId && !projects.some((p) => p.id === lockedProjectId)
+      ? [...projects, { id: lockedProjectId, title: "当前项目" }]
+      : projects;
 
   const submit = async () => {
     setError(null);
@@ -152,21 +167,29 @@ function ChatRoomCreateDialogContent({
               />
             </label>
             <label className="block text-caption font-medium">
-              关联项目（可选，继承项目描述与资源）
+              {lockedProjectId
+                ? "关联项目（已锁定当前项目）"
+                : "关联项目（可选，继承项目描述与资源）"}
               <select
                 aria-label="选择项目"
-                className="mt-1 w-full rounded-md border bg-background px-2 py-1.5 text-body"
+                className="mt-1 w-full rounded-md border bg-background px-2 py-1.5 text-body disabled:cursor-not-allowed disabled:opacity-70"
                 value={projectId}
+                disabled={!!lockedProjectId}
                 onChange={(e) => setProjectId(e.target.value)}
               >
-                <option value="">不关联项目</option>
-                {projects.map((p) => (
+                {!lockedProjectId && <option value="">不关联项目</option>}
+                {projectOptions.map((p) => (
                   <option key={p.id} value={p.id}>
                     {p.title}
                   </option>
                 ))}
               </select>
             </label>
+            {lockedProjectId && (
+              <p className="text-caption text-muted-foreground">
+                已关联当前项目，创建后群聊将继承该项目描述与资源。
+              </p>
+            )}
             {error && (
               <p role="alert" className="text-caption text-destructive">
                 {error}

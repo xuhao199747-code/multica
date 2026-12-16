@@ -127,6 +127,7 @@ export function ChatPage() {
   const [composingNew, setComposingNew] = useState(false);
   const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
   const [roomDialogOpen, setRoomDialogOpen] = useState(false);
+  const [roomDialogProjectId, setRoomDialogProjectId] = useState<string | null>(null);
   const { data: chatRooms = [] } = useQuery({
     ...chatRoomsOptions(c.wsId ?? ""),
     enabled: !!c.wsId && isSurfaceActive,
@@ -331,12 +332,20 @@ export function ChatPage() {
     setComposingNew(false);
     c.setActiveSession(null);
   };
+  const openRoomDialog = (projectId: string | null) => {
+    setRoomDialogProjectId(projectId);
+    setRoomDialogOpen(true);
+  };
+  const closeRoomDialog = () => {
+    setRoomDialogOpen(false);
+    setRoomDialogProjectId(null);
+  };
   const newChatButton = (
     <ChatCreateMenu
       agents={c.availableAgents}
       userId={c.user?.id}
       onStart={startNewChat}
-      onStartGroupChat={() => setRoomDialogOpen(true)}
+      onStartGroupChat={() => openRoomDialog(null)}
       side="bottom"
     />
   );
@@ -351,11 +360,15 @@ export function ChatPage() {
     </PanelHeader>
   );
 
-  const roomList = chatRooms.length > 0 && (
+  const projectIds = new Set(projects.map((project) => project.id));
+  const ungroupedRooms = chatRooms.filter(
+    (room) => !room.project_id || !projectIds.has(room.project_id),
+  );
+  const roomList = ungroupedRooms.length > 0 && (
     <div className="shrink-0 space-y-0.5 border-b px-2 pb-2">
       {/* eslint-disable-next-line i18next/no-literal-string -- DAWE-70 v1 group chat copy */}
       <div className="px-2 py-1 text-[11px] font-medium text-muted-foreground">群聊</div>
-      {chatRooms.map((room) => (
+      {ungroupedRooms.map((room) => (
         <button
           key={room.id}
           type="button"
@@ -410,8 +423,14 @@ export function ChatPage() {
           onArchive={handleArchive}
           onPrefetchSession={prefetchSession}
           projects={projects}
+          rooms={chatRooms}
+          activeRoomId={activeRoomId}
+          onSelectRoom={selectChatRoom}
           onNewProjectChat={(projectId, agent) => {
             startNewChat(agent, projectId);
+          }}
+          onNewProjectGroupChat={(projectId) => {
+            openRoomDialog(projectId);
           }}
         />
       </div>
@@ -642,7 +661,8 @@ export function ChatPage() {
   const roomCreateDialog = (
     <ChatRoomCreateDialog
       open={roomDialogOpen}
-      onClose={() => setRoomDialogOpen(false)}
+      lockedProjectId={roomDialogProjectId ?? undefined}
+      onClose={closeRoomDialog}
       onCreated={(roomId) => selectChatRoom(roomId)}
     />
   );
