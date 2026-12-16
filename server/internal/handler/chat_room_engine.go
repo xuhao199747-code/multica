@@ -418,10 +418,17 @@ func (h *Handler) StopChatRoomTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (h *Handler) stopRoomTask(ctx context.Context, room db.ChatRoom, rt db.ChatRoomTask, notice string) {
-	if err := h.Queries.ResolveChatRoomApprovalsByTask(ctx, room.ID, rt.ID, "rejected"); err != nil {
-		slog.Warn("chat room: resolve approvals for stopped task failed", "room_id", uuidToString(room.ID), "task_id", uuidToString(rt.ID), "error", err)
+func (h *Handler) closeRoomApprovalsForTaskTree(ctx context.Context, roomID, taskID pgtype.UUID, action string) {
+	if err := h.Queries.ResolveChatRoomApprovalsByTask(ctx, roomID, taskID, "rejected"); err != nil {
+		slog.Warn("chat room: resolve approvals failed", "room_id", uuidToString(roomID), "task_id", uuidToString(taskID), "action", action, "error", err)
 	}
+	if err := h.Queries.CancelPausedChatRoomTasksByTree(ctx, roomID, taskID); err != nil {
+		slog.Warn("chat room: cancel paused descendant tasks failed", "room_id", uuidToString(roomID), "task_id", uuidToString(taskID), "action", action, "error", err)
+	}
+}
+
+func (h *Handler) stopRoomTask(ctx context.Context, room db.ChatRoom, rt db.ChatRoomTask, notice string) {
+	h.closeRoomApprovalsForTaskTree(ctx, room.ID, rt.ID, "stop")
 	if rt.AgentTaskID.Valid {
 		if _, err := h.TaskService.CancelTask(ctx, rt.AgentTaskID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			slog.Warn("chat room: cancel agent task failed", "task_id", uuidToString(rt.AgentTaskID), "error", err)
@@ -505,9 +512,7 @@ func (h *Handler) ReassignChatRoomTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "target agent is not a room member")
 		return
 	}
-	if err := h.Queries.ResolveChatRoomApprovalsByTask(r.Context(), room.ID, rt.ID, "rejected"); err != nil {
-		slog.Warn("chat room: resolve approvals for reassigned task failed", "room_id", uuidToString(room.ID), "task_id", uuidToString(rt.ID), "error", err)
-	}
+	h.closeRoomApprovalsForTaskTree(r.Context(), room.ID, rt.ID, "reassign")
 	if rt.AgentTaskID.Valid {
 		_, _ = h.TaskService.CancelTask(r.Context(), rt.AgentTaskID)
 	}

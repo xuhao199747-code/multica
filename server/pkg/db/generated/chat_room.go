@@ -667,12 +667,38 @@ func (q *Queries) ListChatRoomApprovals(ctx context.Context, roomID pgtype.UUID,
 }
 
 // ResolveChatRoomApprovalsByTask closes any pending approvals attached to a
-// room task that was cancelled/stopped/reassigned, so no stale confirmation
-// card remains actionable in the room.
+// room task or its descendant tasks when the task is cancelled/stopped/
+// reassigned, so no stale confirmation card remains actionable in the room.
 func (q *Queries) ResolveChatRoomApprovalsByTask(ctx context.Context, roomID, taskID pgtype.UUID, status string) error {
 	_, err := q.db.Exec(ctx, `
+		WITH RECURSIVE subtree AS (
+			SELECT id FROM chat_room_task WHERE room_id = $1 AND id = $2
+			UNION ALL
+			SELECT child.id FROM chat_room_task child
+			JOIN subtree ON child.parent_task_id = subtree.id
+			WHERE child.room_id = $1
+		)
 		UPDATE chat_room_approval SET status = $3, resolved_at = now()
-		WHERE room_id = $1 AND task_id = $2 AND status = 'pending'`, roomID, taskID, status)
+		WHERE room_id = $1 AND status = 'pending' AND task_id IN (SELECT id FROM subtree)`,
+		roomID, taskID, status)
+	return err
+}
+
+// CancelPausedChatRoomTasksByTree cancels paused descendant tasks (whose
+// approvals were just closed) so they do not linger as "waiting for approval".
+func (q *Queries) CancelPausedChatRoomTasksByTree(ctx context.Context, roomID, taskID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, `
+		WITH RECURSIVE subtree AS (
+			SELECT id FROM chat_room_task WHERE room_id = $1 AND id = $2
+			UNION ALL
+			SELECT child.id FROM chat_room_task child
+			JOIN subtree ON child.parent_task_id = subtree.id
+			WHERE child.room_id = $1
+		)
+		UPDATE chat_room_task
+		SET state = 'cancelled', completed_at = COALESCE(completed_at, now()), updated_at = now()
+		WHERE room_id = $1 AND state = 'paused' AND id IN (SELECT id FROM subtree)`,
+		roomID, taskID)
 	return err
 }
 

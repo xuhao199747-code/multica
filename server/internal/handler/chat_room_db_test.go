@@ -806,6 +806,7 @@ func TestChatRoomDB_StopStopAllReassign(t *testing.T) {
 	if got := roomTaskByID(t, paused.Approval.TaskID).State; got != "cancelled" {
 		t.Fatalf("paused task after stop-all = %s, want cancelled", got)
 	}
+	assertNoPendingRoomApprovals(t, fx.RoomID)
 	// Approving after stop-all must be refused (no stale action card).
 	w = callChatRoomHandler(t, testHandler.ApproveChatRoomApproval, http.MethodPost,
 		"/api/chat/rooms/"+fx.RoomID+"/approvals/"+paused.Approval.ID+"/approve", nil,
@@ -831,6 +832,158 @@ func TestChatRoomDB_StopStopAllReassign(t *testing.T) {
 	if got := roomTaskByID(t, oldTaskID).State; got != "cancelled" {
 		t.Fatalf("old task after reassign = %s, want cancelled", got)
 	}
+}
+
+func assertNoPendingRoomApprovals(t *testing.T, roomID string) {
+	t.Helper()
+	w := callChatRoomHandler(t, testHandler.ListChatRoomApprovals, http.MethodGet,
+		"/api/chat/rooms/"+roomID+"/approvals?pending=true", nil, map[string]string{"roomId": roomID})
+	if w.Code != http.StatusOK {
+		t.Fatalf("ListChatRoomApprovals pending: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var pending struct {
+		Approvals []ChatRoomApprovalResponse `json:"approvals"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &pending); err != nil {
+		t.Fatalf("decode pending approvals: %v", err)
+	}
+	if len(pending.Approvals) != 0 {
+		t.Fatalf("pending approvals list not empty: %+v", pending.Approvals)
+	}
+	room := getChatRoomDetail(t, roomID)
+	if room.PendingApprovals != 0 {
+		t.Fatalf("room detail pending_approvals = %d, want 0", room.PendingApprovals)
+	}
+	for _, a := range room.Approvals {
+		if a.Status == "pending" {
+			t.Fatalf("room detail still exposes pending approval: %+v", a)
+		}
+	}
+	var dbPending int
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT count(*) FROM chat_room_approval WHERE room_id = $1 AND status = 'pending'`, roomID).Scan(&dbPending); err != nil {
+		t.Fatalf("count pending approvals: %v", err)
+	}
+	if dbPending != 0 {
+		t.Fatalf("DB still has %d pending approval(s)", dbPending)
+	}
+}
+
+func TestChatRoomDB_StopReassignClearsPendingApprovals(t *testing.T) {
+	requireDB(t)
+	runtimeID := handlerTestRuntimeID(t)
+	type approvalFixture struct {
+		fx            chatRoomTestFixture
+		leadRoomTask  string
+		leadAgentTask string
+		approval      ChatRoomApprovalResponse
+		targetAgentID string
+	}
+	setup := func(t *testing.T) approvalFixture {
+		fx := newChatRoomTestFixture(t, "", 2)
+		a1, a2 := fx.Members[1], fx.Members[2]
+		_, tasks := sendRoomMessage(t, fx.RoomID, "开始一个请求")
+		if len(tasks) != 1 {
+			t.Fatalf("send tasks = %d", len(tasks))
+		}
+		leadTask := claimNextRoomTask(t, runtimeID)
+		startRoomAgentTask(t, leadTask.ID)
+		// First assignment is allowed; second assignment to the same member hits
+		// the per-agent limit and becomes a paused task with an approval card.
+		w := callAgentRoomHandler(t, testHandler.AgentRoomAssign, http.MethodPost, "/api/room/assign",
+			map[string]any{"agent_name": fx.Names[a1], "instruction": "子任务"}, leadTask.ID)
+		if w.Code != http.StatusCreated {
+			t.Fatalf("first assign: %d %s", w.Code, w.Body.String())
+		}
+		w = callAgentRoomHandler(t, testHandler.AgentRoomAssign, http.MethodPost, "/api/room/assign",
+			map[string]any{"agent_name": fx.Names[a1], "instruction": "另一个子任务"}, leadTask.ID)
+		if w.Code != http.StatusAccepted {
+			t.Fatalf("second assign: expected 202, got %d: %s", w.Code, w.Body.String())
+		}
+		var paused struct {
+			Approval ChatRoomApprovalResponse `json:"approval"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &paused)
+		if paused.Approval.Status != "pending" || paused.Approval.TaskID == "" {
+			t.Fatalf("expected pending approval, got %+v", paused.Approval)
+		}
+		return approvalFixture{
+			fx: fx, leadRoomTask: tasks[0].ID, leadAgentTask: leadTask.ID,
+			approval: paused.Approval, targetAgentID: a2,
+		}
+	}
+	stopTask := func(t *testing.T, roomID, taskID string) {
+		t.Helper()
+		w := callChatRoomHandler(t, testHandler.StopChatRoomTask, http.MethodPost,
+			"/api/chat/rooms/"+roomID+"/tasks/"+taskID+"/stop", nil,
+			map[string]string{"roomId": roomID, "taskId": taskID})
+		if w.Code != http.StatusOK {
+			t.Fatalf("StopChatRoomTask(%s): expected 200, got %d: %s", taskID, w.Code, w.Body.String())
+		}
+	}
+
+	t.Run("stop actor task clears descendant approval", func(t *testing.T) {
+		f := setup(t)
+		stopTask(t, f.fx.RoomID, f.leadRoomTask)
+		assertNoPendingRoomApprovals(t, f.fx.RoomID)
+		approval, err := testHandler.Queries.GetChatRoomApproval(context.Background(), parseUUID(f.approval.ID), parseUUID(f.fx.RoomID))
+		if err != nil {
+			t.Fatalf("load approval: %v", err)
+		}
+		if approval.Status != "rejected" {
+			t.Fatalf("approval status = %s, want rejected", approval.Status)
+		}
+		if got := roomTaskByID(t, f.approval.TaskID).State; got != "cancelled" {
+			t.Fatalf("paused descendant task state = %s, want cancelled", got)
+		}
+		w := callChatRoomHandler(t, testHandler.ApproveChatRoomApproval, http.MethodPost,
+			"/api/chat/rooms/"+f.fx.RoomID+"/approvals/"+f.approval.ID+"/approve", nil,
+			map[string]string{"roomId": f.fx.RoomID, "approvalId": f.approval.ID})
+		if w.Code != http.StatusNotFound && w.Code != http.StatusConflict {
+			t.Fatalf("approve cleared approval: expected 404/409, got %d", w.Code)
+		}
+	})
+
+	t.Run("stop paused task clears its approval", func(t *testing.T) {
+		f := setup(t)
+		stopTask(t, f.fx.RoomID, f.approval.TaskID)
+		assertNoPendingRoomApprovals(t, f.fx.RoomID)
+		if got := roomTaskByID(t, f.approval.TaskID).State; got != "cancelled" {
+			t.Fatalf("paused task state = %s, want cancelled", got)
+		}
+	})
+
+	t.Run("reassign task clears pending approval and paused children", func(t *testing.T) {
+		f := setup(t)
+		w := callChatRoomHandler(t, testHandler.ReassignChatRoomTask, http.MethodPost,
+			"/api/chat/rooms/"+f.fx.RoomID+"/tasks/"+f.leadRoomTask+"/reassign",
+			map[string]any{"agent_id": f.targetAgentID},
+			map[string]string{"roomId": f.fx.RoomID, "taskId": f.leadRoomTask})
+		if w.Code != http.StatusCreated {
+			t.Fatalf("ReassignChatRoomTask: expected 201, got %d: %s", w.Code, w.Body.String())
+		}
+		assertNoPendingRoomApprovals(t, f.fx.RoomID)
+		if got := roomTaskByID(t, f.approval.TaskID).State; got != "cancelled" {
+			t.Fatalf("paused descendant after reassign = %s, want cancelled", got)
+		}
+		if got := roomTaskByID(t, f.leadRoomTask).State; got != "cancelled" {
+			t.Fatalf("reassigned task state = %s, want cancelled", got)
+		}
+	})
+
+	t.Run("stop all clears pending approvals", func(t *testing.T) {
+		f := setup(t)
+		w := callChatRoomHandler(t, testHandler.StopAllChatRoomTasks, http.MethodPost,
+			"/api/chat/rooms/"+f.fx.RoomID+"/stop-all", nil,
+			map[string]string{"roomId": f.fx.RoomID})
+		if w.Code != http.StatusOK {
+			t.Fatalf("StopAllChatRoomTasks: expected 200, got %d: %s", w.Code, w.Body.String())
+		}
+		assertNoPendingRoomApprovals(t, f.fx.RoomID)
+		if got := roomTaskByID(t, f.approval.TaskID).State; got != "cancelled" {
+			t.Fatalf("paused task after stop-all = %s, want cancelled", got)
+		}
+	})
 }
 
 func taskAgentIDs(t *testing.T, roomTaskID string) (string, string) {
