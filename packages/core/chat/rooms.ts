@@ -22,6 +22,7 @@ export function chatRoomsOptions(wsId: string) {
     queryKey: chatRoomKeys.rooms(wsId),
     queryFn: () => api.listChatRooms(),
     enabled: !!wsId,
+    refetchInterval: 5000,
   });
 }
 
@@ -127,6 +128,19 @@ export function useChatRoomMemoryMutations(roomId: string) {
   const remove = useMutation({ mutationFn: (id: string) => api.deleteChatRoomMemory(roomId, id), onSettled: invalidate });
   const clear = useMutation({ mutationFn: () => api.clearChatRoomMemories(roomId), onSettled: invalidate });
   return { create, update, remove, clear };
+}
+
+export function useMarkChatRoomRead(roomId: string) {
+  const qc = useQueryClient();
+  const wsId = useWorkspaceId();
+  return useMutation({
+    mutationFn: (sequence?: number) => api.markChatRoomRead(roomId, sequence),
+    onSettled: () => {
+      if (!wsId) return;
+      qc.invalidateQueries({ queryKey: chatRoomKeys.rooms(wsId) });
+      qc.invalidateQueries({ queryKey: chatRoomKeys.room(wsId, roomId) });
+    },
+  });
 }
 
 export function useChatRoomTaskControls(roomId: string) {

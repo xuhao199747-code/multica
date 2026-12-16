@@ -352,28 +352,45 @@ export function ChatPage() {
   );
 
   const roomList = chatRooms.length > 0 && (
-    <div className="mb-2 space-y-0.5 border-b pb-2">
+    <div className="shrink-0 space-y-0.5 border-b px-2 pb-2">
       {/* eslint-disable-next-line i18next/no-literal-string -- DAWE-70 v1 group chat copy */}
       <div className="px-2 py-1 text-[11px] font-medium text-muted-foreground">群聊</div>
       {chatRooms.map((room) => (
         <button
           key={room.id}
+          type="button"
+          aria-current={activeRoomId === room.id ? "true" : undefined}
           className={cn(
-            "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-muted",
+            "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-body hover:bg-muted",
             activeRoomId === room.id && "bg-muted",
           )}
           onClick={() => selectChatRoom(room.id)}
         >
           <Users className="size-3.5 shrink-0 text-muted-foreground" />
           <span className="min-w-0 flex-1 truncate">{room.title}</span>
-          {room.active_tasks > 0 && <span className="size-1.5 rounded-full bg-emerald-500" />}
+          {room.active_tasks > 0 && (
+            <span
+              role="img"
+              aria-label="任务运行中"
+              title="任务运行中"
+              className="size-1.5 shrink-0 rounded-full bg-success"
+            />
+          )}
           {room.pending_approvals > 0 && (
-            <span className="rounded-full bg-amber-500 px-1.5 text-[10px] text-white">
+            <span
+              aria-label={`${room.pending_approvals} 项待审批`}
+              title="有待审批事项"
+              className="rounded-full bg-warning px-1.5 text-[10px] text-white"
+            >
               {room.pending_approvals}
             </span>
           )}
           {room.unread_count > 0 && (
-            <span className="rounded-full bg-primary px-1.5 text-[10px] text-primary-foreground">
+            <span
+              aria-label={`${room.unread_count} 条未读`}
+              title="未读消息"
+              className="rounded-full bg-primary px-1.5 text-[10px] text-primary-foreground"
+            >
               {room.unread_count}
             </span>
           )}
@@ -382,20 +399,22 @@ export function ChatPage() {
     </div>
   );
   const listBody = (
-    <div className="min-h-0 flex-1 overflow-y-auto px-2 py-1">
+    <div className="flex min-h-0 flex-1 flex-col px-2 py-1">
       {roomList}
-      <ChatThreadList
-        sessions={c.sessions}
-        agents={c.agents}
-        activeSessionId={c.activeSessionId}
-        onSelectSession={handleSelect}
-        onArchive={handleArchive}
-        onPrefetchSession={prefetchSession}
-        projects={projects}
-        onNewProjectChat={(projectId, agent) => {
-          startNewChat(agent, projectId);
-        }}
-      />
+      <div className="min-h-0 flex-1">
+        <ChatThreadList
+          sessions={c.sessions}
+          agents={c.agents}
+          activeSessionId={c.activeSessionId}
+          onSelectSession={handleSelect}
+          onArchive={handleArchive}
+          onPrefetchSession={prefetchSession}
+          projects={projects}
+          onNewProjectChat={(projectId, agent) => {
+            startNewChat(agent, projectId);
+          }}
+        />
+      </div>
     </div>
   );
 

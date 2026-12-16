@@ -1,0 +1,462 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { Agent, ChatRoom, ChatRoomMessage, Project } from "@multica/core/types";
+
+const toastError = vi.hoisted(() => vi.fn());
+const toastSuccess = vi.hoisted(() => vi.fn());
+const markRead = vi.hoisted(() => vi.fn());
+const state = vi.hoisted(() => ({
+  room: null as ChatRoom | null,
+  messages: [] as ChatRoomMessage[],
+  memories: [] as { id: string; room_id: string; text: string; origin: string; protected: boolean; version: number; created_at: string; updated_at: string }[],
+  limit: 32,
+  maxChars: 500,
+}));
+
+const mocks = vi.hoisted(() => ({
+  send: vi.fn(),
+  updateRoom: vi.fn(),
+  deleteRoom: vi.fn(),
+  addMember: vi.fn(),
+  removeMember: vi.fn(),
+  syncMembers: vi.fn(),
+  createMemory: vi.fn(),
+  updateMemory: vi.fn(),
+  removeMemory: vi.fn(),
+  clearMemories: vi.fn(),
+  stop: vi.fn(),
+  stopAll: vi.fn(),
+  reassign: vi.fn(),
+  approve: vi.fn(),
+  reject: vi.fn(),
+}));
+
+function mutation(fn: ReturnType<typeof vi.fn>) {
+  return { mutateAsync: fn, isPending: false };
+}
+
+vi.mock("sonner", () => ({
+  toast: { error: toastError, success: toastSuccess },
+}));
+
+vi.mock("@multica/core/chat/rooms", () => ({
+  chatRoomDetailOptions: () => ({ queryKey: ["test-room"], queryFn: async () => state.room }),
+  chatRoomMessagesOptions: () => ({
+    queryKey: ["test-messages"],
+    queryFn: async () => ({ messages: state.messages, next_sequence: 10 }),
+  }),
+  chatRoomMemoriesOptions: () => ({
+    queryKey: ["test-memories"],
+    queryFn: async () => ({
+      memories: state.memories,
+      limit: state.limit,
+      max_chars: state.maxChars,
+    }),
+  }),
+  useSendChatRoomMessage: () => mutation(mocks.send),
+  useUpdateChatRoom: () => mutation(mocks.updateRoom),
+  useDeleteChatRoom: () => mutation(mocks.deleteRoom),
+  useChatRoomMemberMutations: () => ({
+    add: mutation(mocks.addMember),
+    remove: mutation(mocks.removeMember),
+    sync: mutation(mocks.syncMembers),
+  }),
+  useChatRoomMemoryMutations: () => ({
+    create: mutation(mocks.createMemory),
+    update: mutation(mocks.updateMemory),
+    remove: mutation(mocks.removeMemory),
+    clear: mutation(mocks.clearMemories),
+  }),
+  useChatRoomTaskControls: () => ({
+    stop: mutation(mocks.stop),
+    stopAll: mutation(mocks.stopAll),
+    reassign: mutation(mocks.reassign),
+    approve: mutation(mocks.approve),
+    reject: mutation(mocks.reject),
+  }),
+  useMarkChatRoomRead: () => ({ mutate: markRead }),
+}));
+
+import { ChatRoomView } from "./chat-room-view";
+
+const NOW = "2026-12-16T10:00:00Z";
+
+function makeRoom(overrides: Partial<ChatRoom> = {}): ChatRoom {
+  return {
+    id: "room-1",
+    workspace_id: "ws-1",
+    squad_id: "squad-1",
+    project_id: null,
+    creator_id: "user-1",
+    lead_agent_id: "agent-lead",
+    title: "产品小队",
+    instructions: "",
+    status: "active",
+    next_sequence: 10,
+    last_read_sequence: 10,
+    unread_count: 0,
+    pending_approvals: 0,
+    active_tasks: 0,
+    members: [
+      { agent_id: "agent-lead", name: "队长甲", role: "leader" },
+      { agent_id: "agent-2", name: "成员乙", role: "member" },
+    ],
+    approvals: [],
+    tasks: [],
+    created_at: NOW,
+    updated_at: NOW,
+    ...overrides,
+  };
+}
+
+const agents = [
+  { id: "agent-lead", name: "队长甲" },
+  { id: "agent-2", name: "成员乙" },
+  { id: "agent-3", name: "成员丙" },
+] as unknown as Agent[];
+
+const projects = [{ id: "project-1", title: "企业官网" }] as unknown as Project[];
+
+function renderRoom(props: Partial<React.ComponentProps<typeof ChatRoomView>> = {}) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={client}>
+      <ChatRoomView wsId="ws-1" roomId="room-1" agents={agents} projects={projects} {...props} />
+    </QueryClientProvider>,
+  );
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  state.room = makeRoom();
+  state.messages = [];
+  state.memories = [];
+  state.limit = 32;
+  state.maxChars = 500;
+  for (const fn of Object.values(mocks)) fn.mockResolvedValue(undefined);
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+});
+
+describe("ChatRoomView", () => {
+  it("renders the room header, agent identities, approval card and task strip", async () => {
+    state.room = makeRoom({
+      active_tasks: 2,
+      pending_approvals: 1,
+      project_id: "project-1",
+      approvals: [
+        {
+          id: "approval-1",
+          room_id: "room-1",
+          kind: "dispatch_limit",
+          status: "pending",
+          summary: "派发次数已达上限，是否继续？",
+          created_at: NOW,
+        },
+      ],
+      tasks: [
+        {
+          id: "task-1",
+          room_id: "room-1",
+          root_task_id: "task-1",
+          owner_agent_id: "agent-2",
+          kind: "root",
+          state: "running",
+          instruction: "整理需求",
+          requested_by_type: "member",
+          assignment_count: 0,
+          reply_count: 0,
+          created_at: NOW,
+          updated_at: NOW,
+        },
+        {
+          id: "task-2",
+          room_id: "room-1",
+          root_task_id: "task-2",
+          owner_agent_id: "agent-lead",
+          kind: "root",
+          state: "paused",
+          instruction: "等待确认",
+          requested_by_type: "member",
+          assignment_count: 0,
+          reply_count: 0,
+          created_at: NOW,
+          updated_at: NOW,
+        },
+      ],
+    });
+    state.messages = [
+      {
+        id: "m1",
+        room_id: "room-1",
+        sequence: 1,
+        sender_type: "member",
+        sender_id: "user-1",
+        content: "帮我看看这个需求",
+        message_kind: "message",
+        created_at: NOW,
+      },
+      {
+        id: "m2",
+        room_id: "room-1",
+        sequence: 2,
+        sender_type: "agent",
+        sender_id: "agent-lead",
+        content: "我来安排",
+        message_kind: "message",
+        created_at: NOW,
+      },
+      {
+        id: "m3",
+        room_id: "room-1",
+        sequence: 3,
+        sender_type: "agent",
+        sender_id: "agent-lead",
+        content: "派给 @成员乙：整理需求",
+        message_kind: "assignment",
+        created_at: NOW,
+      },
+      {
+        id: "m4",
+        room_id: "room-1",
+        sequence: 4,
+        sender_type: "system",
+        content: "派发次数已达上限，是否继续？",
+        message_kind: "approval",
+        metadata: { approval_id: "approval-1" },
+        created_at: NOW,
+      },
+    ];
+
+    renderRoom();
+
+    expect(await screen.findByText("产品小队")).toBeInTheDocument();
+    expect(screen.getByText(/项目：企业官网/)).toBeInTheDocument();
+    expect(screen.getByText("大王")).toBeInTheDocument();
+    expect(screen.getAllByText("队长甲").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("队长").length).toBeGreaterThan(0);
+    expect(screen.getByText("派活")).toBeInTheDocument();
+    expect(screen.getByText("需要确认")).toBeInTheDocument();
+    expect(screen.getAllByText("派发次数已达上限，是否继续？").length).toBeGreaterThan(0);
+    expect(screen.getByTitle("整理需求")).toBeInTheDocument();
+    expect(screen.getByText("等待确认")).toBeInTheDocument();
+    expect(screen.getByLabelText("全部停止")).toBeInTheDocument();
+
+    // Approval card inside the stream
+    const approveButtons = screen.getAllByRole("button", { name: /批准/ });
+    fireEvent.click(approveButtons[approveButtons.length - 1]!);
+    await waitFor(() => expect(mocks.approve).toHaveBeenCalledWith("approval-1"));
+
+    // Header stop-all
+    fireEvent.click(screen.getByLabelText("全部停止"));
+    await waitFor(() => expect(mocks.stopAll).toHaveBeenCalled());
+
+    // Task stop + reassign
+    fireEvent.click(screen.getAllByLabelText("停止该任务")[0]!);
+    await waitFor(() => expect(mocks.stop).toHaveBeenCalledWith("task-1"));
+
+    const reassign = screen.getAllByLabelText("重新指派")[0]!;
+    fireEvent.change(reassign, { target: { value: "agent-lead" } });
+    await waitFor(() => expect(mocks.reassign).toHaveBeenCalledWith({ taskId: "task-1", agentId: "agent-lead" }));
+  });
+
+  it("advances the read cursor when the room has unread messages", async () => {
+    state.room = makeRoom({ unread_count: 2, next_sequence: 12 });
+    renderRoom();
+    await screen.findByText("产品小队");
+    await waitFor(() => expect(markRead).toHaveBeenCalledWith(12));
+  });
+
+  it("inserts @mentions from the picker including @all and sends the draft", async () => {
+    renderRoom();
+    await screen.findByText("产品小队");
+
+    fireEvent.click(screen.getByRole("button", { name: /@ 成员/ }));
+    const picker = screen.getByRole("listbox", { name: "@成员选择器" });
+    expect(picker).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: /@all/ })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("option", { name: /成员乙/ }));
+
+    const textarea = screen.getByLabelText("群聊消息输入框") as HTMLTextAreaElement;
+    expect(textarea.value).toBe("@成员乙 ");
+    expect(screen.queryByRole("listbox", { name: "@成员选择器" })).not.toBeInTheDocument();
+
+    fireEvent.change(textarea, { target: { value: "@成员乙 请看下接口" } });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledWith("@成员乙 请看下接口"));
+
+    // Typing "@" opens the picker and Escape closes it.
+    fireEvent.change(textarea, { target: { value: "hello @" } });
+    expect(screen.getByRole("listbox", { name: "@成员选择器" })).toBeInTheDocument();
+    fireEvent.keyDown(textarea, { key: "Escape" });
+    expect(screen.queryByRole("listbox", { name: "@成员选择器" })).not.toBeInTheDocument();
+  });
+
+  it("restores the draft and shows a toast when sending fails", async () => {
+    mocks.send.mockRejectedValueOnce(new Error("网络异常"));
+    renderRoom();
+    await screen.findByText("产品小队");
+    const textarea = screen.getByLabelText("群聊消息输入框") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "在吗" } });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("发送失败"));
+    expect(textarea.value).toBe("在吗");
+  });
+
+  it("supports viewing, adding, editing and clearing room memories with guards", async () => {
+    state.memories = [
+      {
+        id: "mem-1",
+        room_id: "room-1",
+        text: "客户叫老王，偏好中文",
+        origin: "manual",
+        protected: true,
+        version: 1,
+        created_at: NOW,
+        updated_at: NOW,
+      },
+      {
+        id: "mem-2",
+        room_id: "room-1",
+        text: "官网配色以蓝色为主",
+        origin: "automatic",
+        protected: false,
+        version: 1,
+        created_at: NOW,
+        updated_at: NOW,
+      },
+    ];
+    mocks.createMemory.mockResolvedValue({});
+    mocks.updateMemory.mockResolvedValue({});
+    renderRoom();
+    await screen.findByText("产品小队");
+
+    fireEvent.click(screen.getByLabelText("群共享记忆"));
+    expect(await screen.findByText("客户叫老王，偏好中文")).toBeInTheDocument();
+    expect(screen.getByText("人工内容（自动整理不会覆盖）")).toBeInTheDocument();
+    expect(screen.getByText("自动整理")).toBeInTheDocument();
+    expect(screen.getByText("共 2/32 条，每条最多 500 字")).toBeInTheDocument();
+
+    // Add memory
+    const addInput = screen.getByLabelText("新增群记忆");
+    expect(screen.getByRole("button", { name: "添加" })).toBeDisabled();
+    fireEvent.change(addInput, { target: { value: "新的群事实" } });
+    fireEvent.click(screen.getByRole("button", { name: "添加" }));
+    await waitFor(() => expect(mocks.createMemory).toHaveBeenCalledWith("新的群事实"));
+
+    // Edit memory
+    fireEvent.click(screen.getAllByLabelText("编辑记忆")[0]!);
+    const editInput = screen.getByLabelText("编辑群记忆");
+    fireEvent.change(editInput, { target: { value: "客户叫王先生" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(mocks.updateMemory).toHaveBeenCalledWith({ id: "mem-1", text: "客户叫王先生" }));
+
+    // Delete memory
+    fireEvent.click(screen.getAllByLabelText("删除记忆")[1]!);
+    await waitFor(() => expect(mocks.removeMemory).toHaveBeenCalledWith("mem-2"));
+
+    // Clear requires confirmation
+    fireEvent.click(screen.getByRole("button", { name: "清空" }));
+    await waitFor(() => expect(mocks.clearMemories).toHaveBeenCalled());
+    expect(window.confirm).toHaveBeenCalled();
+  });
+
+  it("does not clear memories when the confirmation is cancelled", async () => {
+    state.memories = [
+      {
+        id: "mem-1",
+        room_id: "room-1",
+        text: "一条记忆",
+        origin: "manual",
+        protected: true,
+        version: 1,
+        created_at: NOW,
+        updated_at: NOW,
+      },
+    ];
+    vi.spyOn(window, "confirm").mockReturnValue(false);
+    renderRoom();
+    await screen.findByText("产品小队");
+    fireEvent.click(screen.getByLabelText("群共享记忆"));
+    fireEvent.click(await screen.findByRole("button", { name: "清空" }));
+    expect(mocks.clearMemories).not.toHaveBeenCalled();
+  });
+
+  it("adds, removes and syncs members with confirm and error toasts", async () => {
+    mocks.addMember.mockResolvedValue({});
+    mocks.removeMember.mockResolvedValue({});
+    mocks.syncMembers.mockResolvedValue({});
+    renderRoom();
+    await screen.findByText("产品小队");
+
+    fireEvent.click(screen.getByLabelText("群成员"));
+    // Leader cannot be removed
+    const removeButtons = screen.getAllByRole("button", { name: "移除" });
+    expect(removeButtons).toHaveLength(1);
+
+    fireEvent.click(removeButtons[0]!);
+    await waitFor(() => expect(mocks.removeMember).toHaveBeenCalledWith("agent-2"));
+
+    const addSelect = screen.getByLabelText("添加成员") as HTMLSelectElement;
+    expect(Array.from(addSelect.options).map((o) => o.text)).toContain("成员丙");
+    fireEvent.change(addSelect, { target: { value: "agent-3" } });
+    fireEvent.click(screen.getByRole("button", { name: "加入群聊" }));
+    await waitFor(() => expect(mocks.addMember).toHaveBeenCalledWith("agent-3"));
+
+    fireEvent.click(screen.getByRole("button", { name: /同步小队成员/ }));
+    await waitFor(() => expect(mocks.syncMembers).toHaveBeenCalled());
+    expect(toastSuccess).toHaveBeenCalledWith("已同步小队成员");
+  });
+
+  it("validates and saves room settings, then deletes the room after confirm", async () => {
+    const onDeleted = vi.fn();
+    mocks.updateRoom.mockResolvedValue({});
+    mocks.deleteRoom.mockResolvedValue(undefined);
+    renderRoom({ onDeleted });
+    await screen.findByText("产品小队");
+
+    fireEvent.click(screen.getByLabelText("群聊设置"));
+    const titleInput = screen.getByLabelText("群聊名称");
+    fireEvent.change(titleInput, { target: { value: "   " } });
+    expect(screen.getByRole("button", { name: "保存设置" })).toBeDisabled();
+
+    fireEvent.change(titleInput, { target: { value: "新标题" } });
+    fireEvent.change(screen.getByLabelText("群聊说明"), { target: { value: "额外规则" } });
+    fireEvent.change(screen.getByLabelText("关联项目"), { target: { value: "project-1" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存设置" }));
+    await waitFor(() =>
+      expect(mocks.updateRoom).toHaveBeenCalledWith({
+        title: "新标题",
+        instructions: "额外规则",
+        project_id: "project-1",
+        clear_project: false,
+      }),
+    );
+    expect(toastSuccess).toHaveBeenCalledWith("已保存群聊设置");
+
+    // Clearing the project sends clear_project so the backend detaches it.
+    fireEvent.change(screen.getByLabelText("关联项目"), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存设置" }));
+    await waitFor(() =>
+      expect(mocks.updateRoom).toHaveBeenLastCalledWith({
+        title: "新标题",
+        instructions: "额外规则",
+        project_id: null,
+        clear_project: true,
+      }),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /删除群聊/ }));
+    await waitFor(() => expect(mocks.deleteRoom).toHaveBeenCalledWith("room-1"));
+    await waitFor(() => expect(onDeleted).toHaveBeenCalled());
+  });
+
+  it("shows a toast when a member mutation fails", async () => {
+    mocks.syncMembers.mockRejectedValueOnce(new Error("squad not found"));
+    renderRoom();
+    await screen.findByText("产品小队");
+    fireEvent.click(screen.getByLabelText("群成员"));
+    fireEvent.click(screen.getByRole("button", { name: /同步小队成员/ }));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("同步小队成员失败"));
+  });
+});

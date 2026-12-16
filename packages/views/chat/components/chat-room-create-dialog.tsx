@@ -2,7 +2,7 @@
 
 /* eslint-disable i18next/no-literal-string -- DAWE-70 v1 group chat UI ships in Chinese pending locale extraction */
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "@multica/ui/components/ui/button";
 import { useWorkspaceId } from "@multica/core/hooks";
@@ -19,14 +19,27 @@ export function ChatRoomCreateDialog({
   onClose: () => void;
   onCreated: (roomId: string) => void;
 }) {
+  // Keep workspace-dependent hooks out of the tree until the dialog is opened,
+  // so the always-mounted entry in ChatPage does not require a workspace provider.
+  if (!open) return null;
+  return <ChatRoomCreateDialogContent onClose={onClose} onCreated={onCreated} />;
+}
+
+function ChatRoomCreateDialogContent({
+  onClose,
+  onCreated,
+}: {
+  onClose: () => void;
+  onCreated: (roomId: string) => void;
+}) {
   const wsId = useWorkspaceId();
-  const { data: squads = [] } = useQuery({
+  const { data: squads = [], isLoading: squadsLoading } = useQuery({
     ...squadListOptions(wsId ?? ""),
-    enabled: !!wsId && open,
+    enabled: !!wsId,
   });
   const { data: projects = [] } = useQuery({
     ...projectListOptions(wsId ?? ""),
-    enabled: !!wsId && open,
+    enabled: !!wsId,
   });
   const createRoom = useCreateChatRoom();
   const [squadId, setSquadId] = useState("");
@@ -34,7 +47,29 @@ export function ChatRoomCreateDialog({
   const [projectId, setProjectId] = useState("");
   const [error, setError] = useState<string | null>(null);
 
-  if (!open) return null;
+  const resetForm = () => {
+    setSquadId("");
+    setTitle("");
+    setProjectId("");
+    setError(null);
+  };
+
+  const handleClose = () => {
+    if (createRoom.isPending) return;
+    resetForm();
+    onClose();
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") handleClose();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- close only depends on pending state
+  }, [createRoom.isPending]);
+
+  const activeSquads = squads.filter((s) => !s.archived_at);
 
   const submit = async () => {
     setError(null);
@@ -48,82 +83,105 @@ export function ChatRoomCreateDialog({
         title: title.trim() || undefined,
         project_id: projectId || null,
       });
-      setSquadId("");
-      setTitle("");
-      setProjectId("");
+      resetForm();
       onCreated(room.id);
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "创建群聊失败");
+      setError(err instanceof Error && err.message.trim() ? err.message : "创建群聊失败");
     }
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) handleClose();
+      }}
+    >
       <div
         role="dialog"
+        aria-modal="true"
         aria-label="新建群聊"
-        className="w-full max-w-md rounded-xl border bg-background p-5 shadow-xl"
+        className="w-full max-w-md rounded-xl border bg-background p-5 shadow-floating"
       >
-        <div className="mb-1 text-base font-semibold">新建群聊</div>
-        <p className="mb-4 text-xs text-muted-foreground">
-          群聊绑定一个小队，自动带入队长与 Agent 成员；群里只有你一个真人。
-        </p>
-        <div className="space-y-3">
-          <label className="block text-xs font-medium">
-            绑定小队
-            <select
-              aria-label="选择小队"
-              className="mt-1 w-full rounded-md border bg-background px-2 py-1.5 text-sm"
-              value={squadId}
-              onChange={(e) => setSquadId(e.target.value)}
-            >
-              <option value="">选择小队…</option>
-              {squads
-                .filter((s) => !s.archived_at)
-                .map((s) => (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void submit();
+          }}
+        >
+          <div className="mb-1 text-base font-semibold">新建群聊</div>
+          <p className="mb-4 text-caption text-muted-foreground">
+            群聊绑定一个小队，自动带入队长与 Agent 成员；群里只有你一个真人。
+          </p>
+          <div className="space-y-3">
+            <label className="block text-caption font-medium">
+              绑定小队 <span className="text-destructive">*</span>
+              <select
+                aria-label="选择小队"
+                aria-invalid={!!error && !squadId}
+                autoFocus
+                className="mt-1 w-full rounded-md border bg-background px-2 py-1.5 text-body"
+                value={squadId}
+                onChange={(e) => {
+                  setSquadId(e.target.value);
+                  if (error) setError(null);
+                }}
+              >
+                <option value="">{squadsLoading ? "加载小队中…" : "选择小队…"}</option>
+                {activeSquads.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.name}
                   </option>
                 ))}
-            </select>
-          </label>
-          <label className="block text-xs font-medium">
-            群聊名称（可选）
-            <input
-              aria-label="群聊名称"
-              className="mt-1 w-full rounded-md border bg-background px-2 py-1.5 text-sm"
-              value={title}
-              placeholder="默认使用小队名称"
-              onChange={(e) => setTitle(e.target.value)}
-            />
-          </label>
-          <label className="block text-xs font-medium">
-            关联项目（可选，继承项目描述与资源）
-            <select
-              aria-label="选择项目"
-              className="mt-1 w-full rounded-md border bg-background px-2 py-1.5 text-sm"
-              value={projectId}
-              onChange={(e) => setProjectId(e.target.value)}
-            >
-              <option value="">不关联项目</option>
-              {projects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.title}
-                </option>
-              ))}
-            </select>
-          </label>
-          {error && <p className="text-xs text-destructive">{error}</p>}
-        </div>
-        <div className="mt-5 flex justify-end gap-2">
-          <Button variant="ghost" size="sm" onClick={onClose}>
-            取消
-          </Button>
-          <Button size="sm" disabled={createRoom.isPending} onClick={() => void submit()}>
-            {createRoom.isPending ? "创建中…" : "创建群聊"}
-          </Button>
-        </div>
+              </select>
+            </label>
+            {!squadsLoading && activeSquads.length === 0 && (
+              <p className="text-caption text-muted-foreground">
+                暂无可用小队，请先在小队页面创建一个小队。
+              </p>
+            )}
+            <label className="block text-caption font-medium">
+              群聊名称（可选）
+              <input
+                aria-label="群聊名称"
+                className="mt-1 w-full rounded-md border bg-background px-2 py-1.5 text-body"
+                value={title}
+                placeholder="默认使用小队名称"
+                onChange={(e) => setTitle(e.target.value)}
+              />
+            </label>
+            <label className="block text-caption font-medium">
+              关联项目（可选，继承项目描述与资源）
+              <select
+                aria-label="选择项目"
+                className="mt-1 w-full rounded-md border bg-background px-2 py-1.5 text-body"
+                value={projectId}
+                onChange={(e) => setProjectId(e.target.value)}
+              >
+                <option value="">不关联项目</option>
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.title}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {error && (
+              <p role="alert" className="text-caption text-destructive">
+                {error}
+              </p>
+            )}
+          </div>
+          <div className="mt-5 flex justify-end gap-2">
+            <Button type="button" variant="ghost" size="sm" onClick={handleClose}>
+              取消
+            </Button>
+            <Button type="submit" size="sm" disabled={createRoom.isPending || squadsLoading}>
+              {createRoom.isPending ? "创建中…" : "创建群聊"}
+            </Button>
+          </div>
+        </form>
       </div>
     </div>
   );
