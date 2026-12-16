@@ -222,6 +222,16 @@ export type {
   ChatWakeupTiming,
   ChatWakeupStatus,
 } from "./chat";
+export type {
+  ChatRoom,
+  ChatRoomMember,
+  ChatRoomLastMessage,
+  ChatRoomSummary,
+  ChatRoomTask,
+  ChatRoomApproval,
+  ChatRoomMessage,
+  ChatRoomMemory,
+} from "./chat-room";
 export type { StorageAdapter } from "./storage";
 export type {
   Project,

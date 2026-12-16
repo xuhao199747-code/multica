@@ -91,3 +91,22 @@ describe("ChatCreateMenu", () => {
     expect(onStart).toHaveBeenCalledWith(choices[1]);
   });
 });
+
+describe("ChatCreateMenu group chat entry", () => {
+  it("offers creating a group chat when the callback is provided", () => {
+    const onStartGroupChat = vi.fn();
+    render(
+      <I18nProvider locale="en" resources={resources}>
+        <ChatCreateMenu
+          agents={[]}
+          userId="user-1"
+          onStart={vi.fn()}
+          onStartGroupChat={onStartGroupChat}
+        />
+      </I18nProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: enChat.window.new_chat_tooltip }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "新建群聊" }));
+    expect(onStartGroupChat).toHaveBeenCalledTimes(1);
+  });
+});

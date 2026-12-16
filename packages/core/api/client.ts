@@ -144,6 +144,11 @@ import type {
   RuntimeRateLimitsResponse,
   Attachment,
   ChatSession,
+  ChatRoom,
+  ChatRoomMessage,
+  ChatRoomMemory,
+  ChatRoomApproval,
+  ChatRoomTask,
   ChatPinnedAgent,
   ChatMessage,
   ChatMessagesPage,
@@ -4839,6 +4844,139 @@ export class ApiClient {
     return parseWithFallback(raw, ChatSessionListSchema, EMPTY_CHAT_SESSION_LIST, {
       endpoint: "GET /api/chat/sessions",
     });
+  }
+
+  // ---- Group chat rooms (DAWE-70) ----
+  async listChatRooms(): Promise<ChatRoom[]> {
+    const raw = await this.fetch<unknown>(`/api/chat/rooms`);
+    return Array.isArray(raw) ? (raw as ChatRoom[]) : [];
+  }
+
+  async createChatRoom(
+    data: { squad_id: string; title?: string; project_id?: string | null; instructions?: string },
+    workspaceSlug?: string,
+  ): Promise<ChatRoom> {
+    return this.fetch("/api/chat/rooms", {
+      method: "POST",
+      headers: workspaceHeader(workspaceSlug),
+      body: JSON.stringify(data),
+    });
+  }
+
+  async getChatRoom(id: string): Promise<ChatRoom> {
+    return this.fetch(`/api/chat/rooms/${id}`);
+  }
+
+  async updateChatRoom(
+    id: string,
+    data: { title?: string; instructions?: string; project_id?: string | null; clear_project?: boolean },
+  ): Promise<ChatRoom> {
+    return this.fetch(`/api/chat/rooms/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(data),
+    });
+  }
+
+  async deleteChatRoom(id: string): Promise<void> {
+    await this.fetch(`/api/chat/rooms/${id}`, { method: "DELETE" });
+  }
+
+  async listChatRoomMessages(
+    id: string,
+    params: { after_sequence?: number; limit?: number } = {},
+  ): Promise<{ messages: ChatRoomMessage[]; next_sequence: number }> {
+    const q = new URLSearchParams();
+    if (params.after_sequence) q.set("after_sequence", String(params.after_sequence));
+    if (params.limit) q.set("limit", String(params.limit));
+    const suffix = q.toString() ? `?${q.toString()}` : "";
+    const raw = await this.fetch<{ messages?: ChatRoomMessage[]; next_sequence?: number }>(
+      `/api/chat/rooms/${id}/messages${suffix}`,
+    );
+    return { messages: raw?.messages ?? [], next_sequence: raw?.next_sequence ?? 0 };
+  }
+
+  async sendChatRoomMessage(
+    id: string,
+    content: string,
+  ): Promise<{ message: ChatRoomMessage; tasks: ChatRoomTask[] }> {
+    return this.fetch(`/api/chat/rooms/${id}/messages`, {
+      method: "POST",
+      body: JSON.stringify({ content }),
+    });
+  }
+
+  async markChatRoomRead(id: string, sequence?: number): Promise<void> {
+    await this.fetch(`/api/chat/rooms/${id}/read`, {
+      method: "POST",
+      body: JSON.stringify(sequence ? { sequence } : {}),
+    });
+  }
+
+  async listChatRoomMemories(id: string): Promise<{ memories: ChatRoomMemory[]; limit: number; max_chars: number }> {
+    const raw = await this.fetch<{ memories?: ChatRoomMemory[]; limit?: number; max_chars?: number }>(
+      `/api/chat/rooms/${id}/memories`,
+    );
+    return { memories: raw?.memories ?? [], limit: raw?.limit ?? 32, max_chars: raw?.max_chars ?? 500 };
+  }
+
+  async createChatRoomMemory(id: string, text: string): Promise<ChatRoomMemory> {
+    return this.fetch(`/api/chat/rooms/${id}/memories`, {
+      method: "POST",
+      body: JSON.stringify({ text }),
+    });
+  }
+
+  async updateChatRoomMemory(id: string, memoryId: string, text: string): Promise<ChatRoomMemory> {
+    return this.fetch(`/api/chat/rooms/${id}/memories/${memoryId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ text }),
+    });
+  }
+
+  async deleteChatRoomMemory(id: string, memoryId: string): Promise<void> {
+    await this.fetch(`/api/chat/rooms/${id}/memories/${memoryId}`, { method: "DELETE" });
+  }
+
+  async clearChatRoomMemories(id: string): Promise<void> {
+    await this.fetch(`/api/chat/rooms/${id}/memories`, { method: "DELETE" });
+  }
+
+  async stopChatRoomTask(id: string, taskId: string): Promise<ChatRoom> {
+    return this.fetch(`/api/chat/rooms/${id}/tasks/${taskId}/stop`, { method: "POST" });
+  }
+
+  async stopAllChatRoomTasks(id: string): Promise<{ stopped: number; room: ChatRoom }> {
+    return this.fetch(`/api/chat/rooms/${id}/stop-all`, { method: "POST" });
+  }
+
+  async reassignChatRoomTask(id: string, taskId: string, agentId: string): Promise<ChatRoomTask> {
+    return this.fetch(`/api/chat/rooms/${id}/tasks/${taskId}/reassign`, {
+      method: "POST",
+      body: JSON.stringify({ agent_id: agentId }),
+    });
+  }
+
+  async approveChatRoomApproval(id: string, approvalId: string): Promise<ChatRoomApproval> {
+    return this.fetch(`/api/chat/rooms/${id}/approvals/${approvalId}/approve`, { method: "POST" });
+  }
+
+  async rejectChatRoomApproval(id: string, approvalId: string): Promise<ChatRoomApproval> {
+    return this.fetch(`/api/chat/rooms/${id}/approvals/${approvalId}/reject`, { method: "POST" });
+  }
+
+  async addChatRoomMember(id: string, agentId: string): Promise<ChatRoom> {
+    return this.fetch(`/api/chat/rooms/${id}/members`, {
+      method: "POST",
+      body: JSON.stringify({ agent_id: agentId }),
+    });
+  }
+
+  async removeChatRoomMember(id: string, agentId: string): Promise<ChatRoom> {
+    return this.fetch(`/api/chat/rooms/${id}/members/${agentId}`, { method: "DELETE" });
+  }
+
+  async syncChatRoomMembers(id: string): Promise<ChatRoom> {
+    return this.fetch(`/api/chat/rooms/${id}/sync-squad`, { method: "POST" });
   }
 
   async createChatSession(

@@ -79,7 +79,7 @@ func projectOutbound(eventType string, payload any) any {
 // workload views depend on them; they carry ids and status, and task:failed
 // has its error text stripped by projectOutbound.
 func isChatPrivateEvent(e events.Event) bool {
-	if strings.HasPrefix(e.Type, "chat:") {
+	if strings.HasPrefix(e.Type, "chat:") || strings.HasPrefix(e.Type, "chat_room:") {
 		return true
 	}
 	return e.Type == protocol.EventTaskMessage && e.ChatSessionID != ""

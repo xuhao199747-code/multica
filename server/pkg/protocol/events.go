@@ -109,6 +109,14 @@ const (
 	EventChatSessionUpdated  = "chat:session_updated"
 	EventChatWakeupChanged   = "chat:wakeup_changed"
 
+	// Group chat room events. Delivered only to the room creator (same
+	// private routing as chat:*), because v1 rooms have a single human member.
+	EventChatRoomMessage      = "chat_room:message"
+	EventChatRoomUpdated      = "chat_room:updated"
+	EventChatRoomListChanged  = "chat_room:list_changed"
+	EventChatRoomApproval     = "chat_room:approval"
+	EventChatRoomNotification = "chat_room:notification"
+
 	// Project events
 	EventProjectCreated         = "project:created"
 	EventProjectUpdated         = "project:updated"

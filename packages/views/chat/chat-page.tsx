@@ -37,6 +37,10 @@ import { ChatThreadList } from "./components/chat-thread-list";
 import { ChatSessionHeader } from "./components/chat-session-header";
 import { EmptyState } from "./components/chat-empty-state";
 import { ChatCreateMenu } from "./components/chat-create-menu";
+import { ChatRoomCreateDialog } from "./components/chat-room-create-dialog";
+import { ChatRoomView } from "./components/chat-room-view";
+import { chatRoomsOptions } from "@multica/core/chat/rooms";
+import { Users } from "@multica/ui/icons";
 import { useChatController } from "./components/use-chat-controller";
 import { useChatAnnotations } from "./components/use-chat-annotations";
 import { useChatSessionPrefetch } from "./components/use-chat-session-prefetch";
@@ -121,6 +125,12 @@ export function ChatPage() {
   // conversation pane is always mounted so it only needs to reset itself once a
   // real session takes over.
   const [composingNew, setComposingNew] = useState(false);
+  const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
+  const [roomDialogOpen, setRoomDialogOpen] = useState(false);
+  const { data: chatRooms = [] } = useQuery({
+    ...chatRoomsOptions(c.wsId ?? ""),
+    enabled: !!c.wsId && isSurfaceActive,
+  });
   useEffect(() => {
     // Read the LIVE store value for the same reason as the session sync
     // effects below: under StrictMode's double-invoke this effect replays
@@ -202,6 +212,7 @@ export function ChatPage() {
       : null;
 
   const handleSelect = (session: ChatSession) => {
+    setActiveRoomId(null);
     supersedeAgentIntent();
     if (session.id !== c.activeSessionId) {
       setSessionTransition({ sessionId: session.id, direction: "fade" });
@@ -242,6 +253,7 @@ export function ChatPage() {
     // A manual ⊕ pick outranks a pending deep link; when called FROM the
     // intent effect the ref is already set to this param, so this is a no-op.
     supersedeAgentIntent();
+    setActiveRoomId(null);
     setSessionTransition(null);
     if (agent) c.handleStartNewChat(agent, projectId);
     else c.handleNewChat();
@@ -313,11 +325,18 @@ export function ChatPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- consume when the URL param or the resolving agent list changes
   }, [isCurrentChatRoute, workspaceSlug, urlAgent, c.availableAgents, c.agentsSettled]);
 
+  const selectChatRoom = (roomId: string) => {
+    supersedeAgentIntent();
+    setActiveRoomId(roomId);
+    setComposingNew(false);
+    c.setActiveSession(null);
+  };
   const newChatButton = (
     <ChatCreateMenu
       agents={c.availableAgents}
       userId={c.user?.id}
       onStart={startNewChat}
+      onStartGroupChat={() => setRoomDialogOpen(true)}
       side="bottom"
     />
   );
@@ -332,8 +351,39 @@ export function ChatPage() {
     </PanelHeader>
   );
 
+  const roomList = chatRooms.length > 0 && (
+    <div className="mb-2 space-y-0.5 border-b pb-2">
+      {/* eslint-disable-next-line i18next/no-literal-string -- DAWE-70 v1 group chat copy */}
+      <div className="px-2 py-1 text-[11px] font-medium text-muted-foreground">群聊</div>
+      {chatRooms.map((room) => (
+        <button
+          key={room.id}
+          className={cn(
+            "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-muted",
+            activeRoomId === room.id && "bg-muted",
+          )}
+          onClick={() => selectChatRoom(room.id)}
+        >
+          <Users className="size-3.5 shrink-0 text-muted-foreground" />
+          <span className="min-w-0 flex-1 truncate">{room.title}</span>
+          {room.active_tasks > 0 && <span className="size-1.5 rounded-full bg-emerald-500" />}
+          {room.pending_approvals > 0 && (
+            <span className="rounded-full bg-amber-500 px-1.5 text-[10px] text-white">
+              {room.pending_approvals}
+            </span>
+          )}
+          {room.unread_count > 0 && (
+            <span className="rounded-full bg-primary px-1.5 text-[10px] text-primary-foreground">
+              {room.unread_count}
+            </span>
+          )}
+        </button>
+      ))}
+    </div>
+  );
   const listBody = (
-    <div className="min-h-0 flex-1 px-2 py-1">
+    <div className="min-h-0 flex-1 overflow-y-auto px-2 py-1">
+      {roomList}
       <ChatThreadList
         sessions={c.sessions}
         agents={c.agents}
@@ -349,7 +399,7 @@ export function ChatPage() {
     </div>
   );
 
-  const compactConversation = isCompact && (!!c.activeSessionId || composingNew);
+  const compactConversation = isCompact && (!!c.activeSessionId || composingNew || !!activeRoomId);
   // Nothing to talk to and nothing to reread: the composer would only be a
   // disabled box, so the page explains the prerequisite instead.
   const noAgentPage = c.noAgent && c.sessions.length === 0;
@@ -555,9 +605,40 @@ export function ChatPage() {
     </IssuePeekHost>
   );
 
+  const roomConversation = activeRoomId ? (
+    <ChatRoomView
+      key={activeRoomId}
+      wsId={c.wsId ?? ""}
+      roomId={activeRoomId}
+      agents={c.availableAgents}
+      projects={projects}
+      onBack={isCompact ? backToList : undefined}
+      onDeleted={() => {
+        setActiveRoomId(null);
+        if (isCompact) backToList();
+      }}
+    />
+  ) : null;
+
+  const roomCreateDialog = (
+    <ChatRoomCreateDialog
+      open={roomDialogOpen}
+      onClose={() => setRoomDialogOpen(false)}
+      onCreated={(roomId) => selectChatRoom(roomId)}
+    />
+  );
+
   // -- Compact: list / conversation toggle -----------------------------------
   if (isCompact) {
     if (compactConversation) {
+      if (activeRoomId) {
+        return (
+          <>
+            <div className="flex flex-1 flex-col min-h-0">{roomConversation}</div>
+            {roomCreateDialog}
+          </>
+        );
+      }
       // An open session carries the way back in its own header; a new chat
       // has no session header yet, so it gets a bar of its own.
       return (
@@ -587,6 +668,7 @@ export function ChatPage() {
         ) : (
           <div className="flex min-h-0 flex-1 flex-col">{listBody}</div>
         )}
+        {roomCreateDialog}
       </div>
     );
   }
@@ -595,7 +677,7 @@ export function ChatPage() {
   // there is a chat target — an open thread or a new chat whose agent was just
   // picked via ⊕. With nothing selected there is no agent, so we show a neutral
   // prompt instead of an orphaned compose box. -------------------------------
-  const hasTarget = !!c.activeSessionId || composingNew;
+  const hasTarget = !!c.activeSessionId || composingNew || !!activeRoomId;
   return (
     <div className="flex min-h-0 flex-1">
       <ListColumn collapsed={listCollapsed} width="list">
@@ -605,7 +687,7 @@ export function ChatPage() {
       <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
         {listCollapsed && !c.currentSession && <PageHeader>{newChatButton}</PageHeader>}
         {hasTarget ? (
-          conversationWithPeek
+          activeRoomId ? roomConversation : conversationWithPeek
         ) : noAgentPage ? (
           noAgentState
         ) : (
@@ -620,6 +702,7 @@ export function ChatPage() {
           </div>
         )}
       </div>
+      {roomCreateDialog}
     </div>
   );
 }

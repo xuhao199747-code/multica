@@ -76,6 +76,11 @@ export type WSEventType =
   | "chat:session_read"
   | "chat:session_deleted"
   | "chat:session_updated"
+  | "chat_room:message"
+  | "chat_room:updated"
+  | "chat_room:list_changed"
+  | "chat_room:approval"
+  | "chat_room:notification"
   | "project:created"
   | "project:updated"
   | "project:deleted"
@@ -784,6 +789,11 @@ export interface WSEventPayloadMap {
   "chat:session_read": ChatSessionReadPayload;
   "chat:session_deleted": ChatSessionDeletedPayload;
   "chat:session_updated": unknown;
+  "chat_room:message": Record<string, unknown>;
+  "chat_room:updated": Record<string, unknown>;
+  "chat_room:list_changed": Record<string, unknown>;
+  "chat_room:approval": Record<string, unknown>;
+  "chat_room:notification": Record<string, unknown>;
   "project:created": ProjectCreatedPayload;
   "project:updated": ProjectUpdatedPayload;
   "project:deleted": ProjectDeletedPayload;

@@ -93,6 +93,7 @@
     "./chat": "./chat/index.ts",
     "./chat/order-store": "./chat/order-store.ts",
     "./chat/queries": "./chat/queries.ts",
+    "./chat/rooms": "./chat/rooms.ts",
     "./chat/mutations": "./chat/mutations.ts",
     "./chat/pending": "./chat/pending.ts",
     "./chat/session-list": "./chat/session-list.ts",

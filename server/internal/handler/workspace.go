@@ -1785,6 +1785,25 @@ func (h *Handler) deleteWorkspaceDataTimed(ctx context.Context, wsID pgtype.UUID
 			},
 		},
 		{
+			name: "delete chat room data",
+			run: func() error {
+				for _, stmt := range []string{
+					`DELETE FROM chat_room_approval WHERE room_id IN (SELECT id FROM chat_room WHERE workspace_id = $1)`,
+					`DELETE FROM chat_room_summary WHERE room_id IN (SELECT id FROM chat_room WHERE workspace_id = $1)`,
+					`DELETE FROM chat_room_memory WHERE room_id IN (SELECT id FROM chat_room WHERE workspace_id = $1)`,
+					`DELETE FROM chat_room_message WHERE room_id IN (SELECT id FROM chat_room WHERE workspace_id = $1)`,
+					`DELETE FROM chat_room_task WHERE room_id IN (SELECT id FROM chat_room WHERE workspace_id = $1)`,
+					`DELETE FROM chat_room_member WHERE room_id IN (SELECT id FROM chat_room WHERE workspace_id = $1)`,
+					`DELETE FROM chat_room WHERE workspace_id = $1`,
+				} {
+					if _, err := tx.Exec(ctx, stmt, wsID); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+		},
+		{
 			name: "delete leaf data",
 			run:  func() error { return qtx.DeleteWorkspaceLeafData(ctx, wsID) },
 		},

@@ -1,0 +1,691 @@
+package db
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+)
+
+// Hand-written data access for group chat rooms. New tables were added without
+// running sqlc (no network in this environment); the queries live here in the
+// db package so both handlers and services can use them through *Queries and
+// *Queries.WithTx.
+
+const chatRoomColumns = `
+	id, workspace_id, project_id, squad_id, creator_id, lead_agent_id,
+	title, instructions, status, next_sequence, last_read_sequence,
+	created_at, updated_at`
+
+func scanChatRoom(row pgx.Row) (ChatRoom, error) {
+	var r ChatRoom
+	err := row.Scan(
+		&r.ID, &r.WorkspaceID, &r.ProjectID, &r.SquadID, &r.CreatorID, &r.LeadAgentID,
+		&r.Title, &r.Instructions, &r.Status, &r.NextSequence, &r.LastReadSequence,
+		&r.CreatedAt, &r.UpdatedAt,
+	)
+	return r, err
+}
+
+type CreateChatRoomParams struct {
+	ID           pgtype.UUID
+	WorkspaceID  pgtype.UUID
+	ProjectID    pgtype.UUID
+	SquadID      pgtype.UUID
+	CreatorID    pgtype.UUID
+	LeadAgentID  pgtype.UUID
+	Title        string
+	Instructions string
+}
+
+func (q *Queries) CreateChatRoom(ctx context.Context, arg CreateChatRoomParams) (ChatRoom, error) {
+	row := q.db.QueryRow(ctx, `
+		INSERT INTO chat_room (id, workspace_id, project_id, squad_id, creator_id, lead_agent_id, title, instructions)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		RETURNING `+chatRoomColumns,
+		arg.ID, arg.WorkspaceID, arg.ProjectID, arg.SquadID, arg.CreatorID, arg.LeadAgentID, arg.Title, arg.Instructions)
+	return scanChatRoom(row)
+}
+
+func (q *Queries) GetChatRoom(ctx context.Context, id pgtype.UUID) (ChatRoom, error) {
+	return scanChatRoom(q.db.QueryRow(ctx, `SELECT `+chatRoomColumns+` FROM chat_room WHERE id = $1`, id))
+}
+
+func (q *Queries) GetChatRoomInWorkspace(ctx context.Context, id, workspaceID pgtype.UUID) (ChatRoom, error) {
+	return scanChatRoom(q.db.QueryRow(ctx, `SELECT `+chatRoomColumns+` FROM chat_room WHERE id = $1 AND workspace_id = $2`, id, workspaceID))
+}
+
+type ChatRoomListRow struct {
+	ChatRoom
+	LastMessageContent    string
+	LastMessageSenderType string
+	LastMessageSenderID   pgtype.UUID
+	LastMessageAt         pgtype.Timestamptz
+	MemberCount           int32
+	PendingApprovalCount  int32
+	ActiveTaskCount       int32
+}
+
+func (q *Queries) ListChatRoomsByCreator(ctx context.Context, workspaceID, creatorID pgtype.UUID) ([]ChatRoomListRow, error) {
+	rows, err := q.db.Query(ctx, `
+		SELECT chat_room.id, chat_room.workspace_id, chat_room.project_id, chat_room.squad_id,
+		       chat_room.creator_id, chat_room.lead_agent_id, chat_room.title, chat_room.instructions,
+		       chat_room.status, chat_room.next_sequence, chat_room.last_read_sequence,
+		       chat_room.created_at, chat_room.updated_at,
+		       COALESCE(lm.content, ''),
+		       COALESCE(lm.sender_type, ''),
+		       lm.sender_id,
+		       lm.created_at,
+		       (SELECT count(*)::int FROM chat_room_member m WHERE m.room_id = chat_room.id),
+		       (SELECT count(*)::int FROM chat_room_approval a WHERE a.room_id = chat_room.id AND a.status = 'pending'),
+		       (SELECT count(*)::int FROM chat_room_task rt JOIN agent_task_queue t ON t.id = rt.agent_task_id
+		          WHERE rt.room_id = chat_room.id AND t.status IN ('queued','dispatched','running'))
+		FROM chat_room
+		LEFT JOIN LATERAL (
+			SELECT content, sender_type, sender_id, created_at
+			FROM chat_room_message m
+			WHERE m.room_id = chat_room.id
+			ORDER BY m.sequence DESC
+			LIMIT 1
+		) lm ON true
+		WHERE chat_room.workspace_id = $1 AND chat_room.creator_id = $2 AND chat_room.status = 'active'
+		ORDER BY COALESCE(lm.created_at, chat_room.updated_at) DESC, chat_room.id DESC
+	`, workspaceID, creatorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ChatRoomListRow
+	for rows.Next() {
+		var r ChatRoomListRow
+		if err := rows.Scan(
+			&r.ID, &r.WorkspaceID, &r.ProjectID, &r.SquadID, &r.CreatorID, &r.LeadAgentID,
+			&r.Title, &r.Instructions, &r.Status, &r.NextSequence, &r.LastReadSequence,
+			&r.CreatedAt, &r.UpdatedAt,
+			&r.LastMessageContent, &r.LastMessageSenderType, &r.LastMessageSenderID, &r.LastMessageAt,
+			&r.MemberCount, &r.PendingApprovalCount, &r.ActiveTaskCount,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+type UpdateChatRoomParams struct {
+	ID           pgtype.UUID
+	WorkspaceID  pgtype.UUID
+	Title        string
+	Instructions string
+	ProjectID    pgtype.UUID
+}
+
+func (q *Queries) UpdateChatRoom(ctx context.Context, arg UpdateChatRoomParams) (ChatRoom, error) {
+	return scanChatRoom(q.db.QueryRow(ctx, `
+		UPDATE chat_room
+		SET title = $3, instructions = $4, project_id = $5, updated_at = now()
+		WHERE id = $1 AND workspace_id = $2
+		RETURNING `+chatRoomColumns,
+		arg.ID, arg.WorkspaceID, arg.Title, arg.Instructions, arg.ProjectID))
+}
+
+func (q *Queries) TouchChatRoom(ctx context.Context, id pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, `UPDATE chat_room SET updated_at = now() WHERE id = $1`, id)
+	return err
+}
+
+func (q *Queries) MarkChatRoomRead(ctx context.Context, id pgtype.UUID, sequence int64) error {
+	_, err := q.db.Exec(ctx, `
+		UPDATE chat_room SET last_read_sequence = GREATEST(last_read_sequence, $2)
+		WHERE id = $1`, id, sequence)
+	return err
+}
+
+func (q *Queries) NextChatRoomSequence(ctx context.Context, roomID pgtype.UUID) (int64, error) {
+	var seq int64
+	err := q.db.QueryRow(ctx, `
+		UPDATE chat_room SET next_sequence = next_sequence + 1, updated_at = now()
+		WHERE id = $1 RETURNING next_sequence`, roomID).Scan(&seq)
+	return seq, err
+}
+
+func (q *Queries) DeleteChatRoom(ctx context.Context, id, workspaceID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, `DELETE FROM chat_room WHERE id = $1 AND workspace_id = $2`, id, workspaceID)
+	return err
+}
+
+func (q *Queries) DeleteChatRoomRows(ctx context.Context, roomID pgtype.UUID, tables ...string) error {
+	allowed := map[string]bool{
+		"chat_room_member": true, "chat_room_message": true, "chat_room_task": true,
+		"chat_room_memory": true, "chat_room_summary": true, "chat_room_approval": true,
+	}
+	for _, table := range tables {
+		if !allowed[table] {
+			return fmt.Errorf("chat room cleanup: unexpected table %q", table)
+		}
+		if _, err := q.db.Exec(ctx, `DELETE FROM `+table+` WHERE room_id = $1`, roomID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ---- Members ----
+
+const chatRoomMemberColumns = `
+	id, room_id, agent_id, role, session_id, work_dir, runtime_id,
+	last_read_sequence, joined_at, updated_at`
+
+func scanChatRoomMember(row pgx.Row) (ChatRoomMember, error) {
+	var m ChatRoomMember
+	err := row.Scan(
+		&m.ID, &m.RoomID, &m.AgentID, &m.Role, &m.SessionID, &m.WorkDir, &m.RuntimeID,
+		&m.LastReadSequence, &m.JoinedAt, &m.UpdatedAt,
+	)
+	return m, err
+}
+
+func (q *Queries) AddChatRoomMember(ctx context.Context, id, roomID, agentID pgtype.UUID, role string) (ChatRoomMember, error) {
+	row := q.db.QueryRow(ctx, `
+		INSERT INTO chat_room_member (id, room_id, agent_id, role)
+		VALUES ($1, $2, $3, $4)
+		ON CONFLICT (room_id, agent_id) DO UPDATE SET role = EXCLUDED.role, updated_at = now()
+		RETURNING `+chatRoomMemberColumns, id, roomID, agentID, role)
+	return scanChatRoomMember(row)
+}
+
+func (q *Queries) GetChatRoomMember(ctx context.Context, roomID, agentID pgtype.UUID) (ChatRoomMember, error) {
+	return scanChatRoomMember(q.db.QueryRow(ctx,
+		`SELECT `+chatRoomMemberColumns+` FROM chat_room_member WHERE room_id = $1 AND agent_id = $2`, roomID, agentID))
+}
+
+func (q *Queries) ListChatRoomMembers(ctx context.Context, roomID pgtype.UUID) ([]ChatRoomMember, error) {
+	rows, err := q.db.Query(ctx,
+		`SELECT `+chatRoomMemberColumns+` FROM chat_room_member WHERE room_id = $1 ORDER BY (role = 'leader') DESC, joined_at ASC`, roomID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ChatRoomMember
+	for rows.Next() {
+		m, err := scanChatRoomMember(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (q *Queries) RemoveChatRoomMember(ctx context.Context, roomID, agentID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, `DELETE FROM chat_room_member WHERE room_id = $1 AND agent_id = $2`, roomID, agentID)
+	return err
+}
+
+func (q *Queries) UpdateChatRoomMemberSession(ctx context.Context, roomID, agentID pgtype.UUID, sessionID, workDir pgtype.Text, runtimeID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, `
+		UPDATE chat_room_member
+		SET session_id = COALESCE($3, session_id),
+		    work_dir = COALESCE($4, work_dir),
+		    runtime_id = COALESCE($5, runtime_id),
+		    updated_at = now()
+		WHERE room_id = $1 AND agent_id = $2`, roomID, agentID, sessionID, workDir, runtimeID)
+	return err
+}
+
+func (q *Queries) UpdateChatRoomMemberCursor(ctx context.Context, roomID, agentID pgtype.UUID, sequence int64) error {
+	_, err := q.db.Exec(ctx, `
+		UPDATE chat_room_member SET last_read_sequence = GREATEST(last_read_sequence, $3), updated_at = now()
+		WHERE room_id = $1 AND agent_id = $2`, roomID, agentID, sequence)
+	return err
+}
+
+// ---- Messages ----
+
+const chatRoomMessageColumns = `
+	id, room_id, sequence, sender_type, sender_id, content, reply_to_message_id,
+	task_id, message_kind, metadata, created_at`
+
+func scanChatRoomMessage(row pgx.Row) (ChatRoomMessage, error) {
+	var m ChatRoomMessage
+	err := row.Scan(
+		&m.ID, &m.RoomID, &m.Sequence, &m.SenderType, &m.SenderID, &m.Content,
+		&m.ReplyToMessageID, &m.TaskID, &m.MessageKind, &m.Metadata, &m.CreatedAt,
+	)
+	return m, err
+}
+
+type CreateChatRoomMessageParams struct {
+	ID               pgtype.UUID
+	RoomID           pgtype.UUID
+	Sequence         int64
+	SenderType       string
+	SenderID         pgtype.UUID
+	Content          string
+	ReplyToMessageID pgtype.UUID
+	TaskID           pgtype.UUID
+	MessageKind      string
+	Metadata         []byte
+}
+
+func (q *Queries) CreateChatRoomMessage(ctx context.Context, arg CreateChatRoomMessageParams) (ChatRoomMessage, error) {
+	kind := arg.MessageKind
+	if kind == "" {
+		kind = "message"
+	}
+	meta := arg.Metadata
+	if len(meta) == 0 {
+		meta = []byte("{}")
+	}
+	row := q.db.QueryRow(ctx, `
+		INSERT INTO chat_room_message (id, room_id, sequence, sender_type, sender_id, content,
+			reply_to_message_id, task_id, message_kind, metadata)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+		RETURNING `+chatRoomMessageColumns,
+		arg.ID, arg.RoomID, arg.Sequence, arg.SenderType, arg.SenderID, arg.Content,
+		arg.ReplyToMessageID, arg.TaskID, kind, meta)
+	return scanChatRoomMessage(row)
+}
+
+func (q *Queries) GetChatRoomMessage(ctx context.Context, id pgtype.UUID) (ChatRoomMessage, error) {
+	return scanChatRoomMessage(q.db.QueryRow(ctx, `SELECT `+chatRoomMessageColumns+` FROM chat_room_message WHERE id = $1`, id))
+}
+
+func (q *Queries) ListChatRoomMessagesAfter(ctx context.Context, roomID pgtype.UUID, afterSequence int64, limit int) ([]ChatRoomMessage, error) {
+	rows, err := q.db.Query(ctx, `
+		SELECT `+chatRoomMessageColumns+` FROM chat_room_message
+		WHERE room_id = $1 AND sequence > $2
+		ORDER BY sequence ASC LIMIT $3`, roomID, afterSequence, limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanChatRoomMessages(rows)
+}
+
+func (q *Queries) ListChatRoomMessagesRecent(ctx context.Context, roomID pgtype.UUID, limit int) ([]ChatRoomMessage, error) {
+	rows, err := q.db.Query(ctx, `
+		SELECT `+chatRoomMessageColumns+` FROM (
+			SELECT `+chatRoomMessageColumns+` FROM chat_room_message
+			WHERE room_id = $1 ORDER BY sequence DESC LIMIT $2
+		) recent ORDER BY sequence ASC`, roomID, limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanChatRoomMessages(rows)
+}
+
+func (q *Queries) ListChatRoomMessagesBefore(ctx context.Context, roomID pgtype.UUID, beforeSequence int64, limit int) ([]ChatRoomMessage, error) {
+	rows, err := q.db.Query(ctx, `
+		SELECT `+chatRoomMessageColumns+` FROM (
+			SELECT `+chatRoomMessageColumns+` FROM chat_room_message
+			WHERE room_id = $1 AND sequence < $2 ORDER BY sequence DESC LIMIT $3
+		) older ORDER BY sequence ASC`, roomID, beforeSequence, limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanChatRoomMessages(rows)
+}
+
+func scanChatRoomMessages(rows pgx.Rows) ([]ChatRoomMessage, error) {
+	defer rows.Close()
+	var out []ChatRoomMessage
+	for rows.Next() {
+		m, err := scanChatRoomMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// ---- Tasks ----
+
+const chatRoomTaskColumns = `
+	id, room_id, root_task_id, parent_task_id, owner_agent_id, agent_task_id, kind,
+	state, instruction, expected_result, trigger_message_id, reply_to_message_id,
+	requested_by_type, requested_by_id, assignment_count, reply_count, result_message_id,
+	pause_reason, result_notified, created_at, updated_at, completed_at`
+
+func scanChatRoomTask(row pgx.Row) (ChatRoomTask, error) {
+	var t ChatRoomTask
+	err := row.Scan(
+		&t.ID, &t.RoomID, &t.RootTaskID, &t.ParentTaskID, &t.OwnerAgentID, &t.AgentTaskID,
+		&t.Kind, &t.State, &t.Instruction, &t.ExpectedResult, &t.TriggerMessageID,
+		&t.ReplyToMessageID, &t.RequestedByType, &t.RequestedByID, &t.AssignmentCount,
+		&t.ReplyCount, &t.ResultMessageID, &t.PauseReason, &t.ResultNotified, &t.CreatedAt, &t.UpdatedAt,
+		&t.CompletedAt,
+	)
+	return t, err
+}
+
+type CreateChatRoomTaskParams struct {
+	ID               pgtype.UUID
+	RoomID           pgtype.UUID
+	RootTaskID       pgtype.UUID
+	ParentTaskID     pgtype.UUID
+	OwnerAgentID     pgtype.UUID
+	AgentTaskID      pgtype.UUID
+	Kind             string
+	State            string
+	Instruction      string
+	ExpectedResult   string
+	TriggerMessageID pgtype.UUID
+	ReplyToMessageID pgtype.UUID
+	RequestedByType  string
+	RequestedByID    pgtype.UUID
+}
+
+func (q *Queries) CreateChatRoomTask(ctx context.Context, arg CreateChatRoomTaskParams) (ChatRoomTask, error) {
+	if arg.Kind == "" {
+		arg.Kind = "assignment"
+	}
+	if arg.State == "" {
+		arg.State = "queued"
+	}
+	if arg.RequestedByType == "" {
+		arg.RequestedByType = "member"
+	}
+	rootID := arg.RootTaskID
+	if !rootID.Valid {
+		rootID = arg.ID
+	}
+	row := q.db.QueryRow(ctx, `
+		INSERT INTO chat_room_task (id, room_id, root_task_id, parent_task_id, owner_agent_id,
+			agent_task_id, kind, state, instruction, expected_result, trigger_message_id,
+			reply_to_message_id, requested_by_type, requested_by_id)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+		RETURNING `+chatRoomTaskColumns,
+		arg.ID, arg.RoomID, rootID, arg.ParentTaskID, arg.OwnerAgentID, arg.AgentTaskID,
+		arg.Kind, arg.State, arg.Instruction, arg.ExpectedResult, arg.TriggerMessageID,
+		arg.ReplyToMessageID, arg.RequestedByType, arg.RequestedByID)
+	return scanChatRoomTask(row)
+}
+
+func (q *Queries) GetChatRoomTask(ctx context.Context, id pgtype.UUID) (ChatRoomTask, error) {
+	return scanChatRoomTask(q.db.QueryRow(ctx, `SELECT `+chatRoomTaskColumns+` FROM chat_room_task WHERE id = $1`, id))
+}
+
+func (q *Queries) GetChatRoomTaskByAgentTaskID(ctx context.Context, agentTaskID pgtype.UUID) (ChatRoomTask, error) {
+	return scanChatRoomTask(q.db.QueryRow(ctx,
+		`SELECT `+chatRoomTaskColumns+` FROM chat_room_task WHERE agent_task_id = $1 ORDER BY created_at DESC LIMIT 1`, agentTaskID))
+}
+
+func (q *Queries) ListChatRoomTasks(ctx context.Context, roomID pgtype.UUID, limit int) ([]ChatRoomTask, error) {
+	rows, err := q.db.Query(ctx, `
+		SELECT `+chatRoomTaskColumns+` FROM chat_room_task
+		WHERE room_id = $1 ORDER BY created_at DESC LIMIT $2`, roomID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ChatRoomTask
+	for rows.Next() {
+		t, err := scanChatRoomTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (q *Queries) SetChatRoomTaskAgentTask(ctx context.Context, id, agentTaskID pgtype.UUID) (ChatRoomTask, error) {
+	return scanChatRoomTask(q.db.QueryRow(ctx, `
+		UPDATE chat_room_task SET agent_task_id = $2, updated_at = now()
+		WHERE id = $1 RETURNING `+chatRoomTaskColumns, id, agentTaskID))
+}
+
+func (q *Queries) UpdateChatRoomTaskState(ctx context.Context, id pgtype.UUID, state string, resultMessageID, agentTaskID pgtype.UUID) (ChatRoomTask, error) {
+	return scanChatRoomTask(q.db.QueryRow(ctx, `
+		UPDATE chat_room_task
+		SET state = $2,
+		    result_message_id = COALESCE($3, result_message_id),
+		    agent_task_id = COALESCE($4, agent_task_id),
+		    completed_at = CASE WHEN $2 IN ('completed','failed','cancelled') THEN now() ELSE completed_at END,
+		    updated_at = now()
+		WHERE id = $1 RETURNING `+chatRoomTaskColumns, id, state, resultMessageID, agentTaskID))
+}
+
+func (q *Queries) UpdateChatRoomTaskPaused(ctx context.Context, id pgtype.UUID, reason string) (ChatRoomTask, error) {
+	return scanChatRoomTask(q.db.QueryRow(ctx, `
+		UPDATE chat_room_task SET state = 'paused', pause_reason = $2, updated_at = now()
+		WHERE id = $1 RETURNING `+chatRoomTaskColumns, id, reason))
+}
+
+func (q *Queries) IncrementChatRoomTaskAssignments(ctx context.Context, rootTaskID pgtype.UUID) (int32, error) {
+	var n int32
+	err := q.db.QueryRow(ctx, `
+		UPDATE chat_room_task SET assignment_count = assignment_count + 1, updated_at = now()
+		WHERE id = $1 RETURNING assignment_count`, rootTaskID).Scan(&n)
+	return n, err
+}
+
+func (q *Queries) IncrementChatRoomTaskReplies(ctx context.Context, rootTaskID pgtype.UUID) (int32, error) {
+	var n int32
+	err := q.db.QueryRow(ctx, `
+		UPDATE chat_room_task SET reply_count = reply_count + 1, updated_at = now()
+		WHERE id = $1 RETURNING reply_count`, rootTaskID).Scan(&n)
+	return n, err
+}
+
+func (q *Queries) CountChatRoomActiveTasks(ctx context.Context, roomID pgtype.UUID) (int32, error) {
+	var n int32
+	err := q.db.QueryRow(ctx, `
+		SELECT count(*)::int FROM chat_room_task rt
+		JOIN agent_task_queue t ON t.id = rt.agent_task_id
+		WHERE rt.room_id = $1 AND t.status IN ('queued','dispatched','running')`, roomID).Scan(&n)
+	return n, err
+}
+
+func (q *Queries) CountChatRoomAgentActiveTasks(ctx context.Context, roomID, agentID pgtype.UUID) (int32, error) {
+	var n int32
+	err := q.db.QueryRow(ctx, `
+		SELECT count(*)::int FROM chat_room_task rt
+		JOIN agent_task_queue t ON t.id = rt.agent_task_id
+		WHERE rt.room_id = $1 AND rt.owner_agent_id = $2 AND t.status IN ('queued','dispatched','running')`,
+		roomID, agentID).Scan(&n)
+	return n, err
+}
+
+func (q *Queries) CountPendingChatRoomApprovals(ctx context.Context, roomID pgtype.UUID) (int32, error) {
+	var n int32
+	err := q.db.QueryRow(ctx,
+		`SELECT count(*)::int FROM chat_room_approval WHERE room_id = $1 AND status = 'pending'`, roomID).Scan(&n)
+	return n, err
+}
+
+// ---- Memories ----
+
+const chatRoomMemoryColumns = `
+	id, room_id, text, origin, protected, source_turn_id, version, created_at, updated_at`
+
+func scanChatRoomMemory(row pgx.Row) (ChatRoomMemory, error) {
+	var m ChatRoomMemory
+	err := row.Scan(&m.ID, &m.RoomID, &m.Text, &m.Origin, &m.Protected, &m.SourceTurnID,
+		&m.Version, &m.CreatedAt, &m.UpdatedAt)
+	return m, err
+}
+
+func (q *Queries) ListChatRoomMemories(ctx context.Context, roomID pgtype.UUID) ([]ChatRoomMemory, error) {
+	rows, err := q.db.Query(ctx,
+		`SELECT `+chatRoomMemoryColumns+` FROM chat_room_memory WHERE room_id = $1 ORDER BY created_at ASC, id ASC`, roomID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ChatRoomMemory
+	for rows.Next() {
+		m, err := scanChatRoomMemory(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+type CreateChatRoomMemoryParams struct {
+	ID           pgtype.UUID
+	RoomID       pgtype.UUID
+	Text         string
+	Origin       string
+	Protected    bool
+	SourceTurnID pgtype.UUID
+}
+
+func (q *Queries) CreateChatRoomMemory(ctx context.Context, arg CreateChatRoomMemoryParams) (ChatRoomMemory, error) {
+	if arg.Origin == "" {
+		arg.Origin = "automatic"
+	}
+	return scanChatRoomMemory(q.db.QueryRow(ctx, `
+		INSERT INTO chat_room_memory (id, room_id, text, origin, protected, source_turn_id)
+		VALUES ($1,$2,$3,$4,$5,$6)
+		RETURNING `+chatRoomMemoryColumns,
+		arg.ID, arg.RoomID, arg.Text, arg.Origin, arg.Protected, arg.SourceTurnID))
+}
+
+func (q *Queries) UpdateChatRoomMemoryManual(ctx context.Context, id, roomID pgtype.UUID, text string) (ChatRoomMemory, error) {
+	return scanChatRoomMemory(q.db.QueryRow(ctx, `
+		UPDATE chat_room_memory
+		SET text = $3, origin = 'manual', protected = true, version = version + 1, updated_at = now()
+		WHERE id = $1 AND room_id = $2
+		RETURNING `+chatRoomMemoryColumns, id, roomID, text))
+}
+
+// UpdateChatRoomMemoryAutomatic only touches rows never edited by a human.
+func (q *Queries) UpdateChatRoomMemoryAutomatic(ctx context.Context, id, roomID pgtype.UUID, text string) (ChatRoomMemory, error) {
+	return scanChatRoomMemory(q.db.QueryRow(ctx, `
+		UPDATE chat_room_memory
+		SET text = $3, origin = 'automatic', version = version + 1, updated_at = now()
+		WHERE id = $1 AND room_id = $2 AND NOT protected
+		RETURNING `+chatRoomMemoryColumns, id, roomID, text))
+}
+
+func (q *Queries) DeleteChatRoomMemory(ctx context.Context, id, roomID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, `DELETE FROM chat_room_memory WHERE id = $1 AND room_id = $2`, id, roomID)
+	return err
+}
+
+func (q *Queries) DeleteChatRoomMemoryAutomatic(ctx context.Context, id, roomID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, `DELETE FROM chat_room_memory WHERE id = $1 AND room_id = $2 AND NOT protected`, id, roomID)
+	return err
+}
+
+func (q *Queries) ClearChatRoomMemories(ctx context.Context, roomID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, `DELETE FROM chat_room_memory WHERE room_id = $1`, roomID)
+	return err
+}
+
+// ---- Summary ----
+
+func (q *Queries) GetChatRoomSummary(ctx context.Context, roomID pgtype.UUID) (ChatRoomSummary, error) {
+	var s ChatRoomSummary
+	err := q.db.QueryRow(ctx,
+		`SELECT room_id, content, through_sequence, version, updated_at FROM chat_room_summary WHERE room_id = $1`, roomID).
+		Scan(&s.RoomID, &s.Content, &s.ThroughSequence, &s.Version, &s.UpdatedAt)
+	return s, err
+}
+
+func (q *Queries) UpsertChatRoomSummary(ctx context.Context, roomID pgtype.UUID, content string, throughSequence int64) (ChatRoomSummary, error) {
+	var s ChatRoomSummary
+	err := q.db.QueryRow(ctx, `
+		INSERT INTO chat_room_summary (room_id, content, through_sequence)
+		VALUES ($1, $2, $3)
+		ON CONFLICT (room_id) DO UPDATE
+		SET content = EXCLUDED.content, through_sequence = EXCLUDED.through_sequence,
+		    version = chat_room_summary.version + 1, updated_at = now()
+		RETURNING room_id, content, through_sequence, version, updated_at`, roomID, content, throughSequence).
+		Scan(&s.RoomID, &s.Content, &s.ThroughSequence, &s.Version, &s.UpdatedAt)
+	return s, err
+}
+
+// ---- Approvals ----
+
+const chatRoomApprovalColumns = `
+	id, room_id, task_id, kind, status, summary, payload, message_id, created_at, resolved_at`
+
+func scanChatRoomApproval(row pgx.Row) (ChatRoomApproval, error) {
+	var a ChatRoomApproval
+	err := row.Scan(&a.ID, &a.RoomID, &a.TaskID, &a.Kind, &a.Status, &a.Summary,
+		&a.Payload, &a.MessageID, &a.CreatedAt, &a.ResolvedAt)
+	return a, err
+}
+
+type CreateChatRoomApprovalParams struct {
+	ID      pgtype.UUID
+	RoomID  pgtype.UUID
+	TaskID  pgtype.UUID
+	Kind    string
+	Summary string
+	Payload []byte
+}
+
+func (q *Queries) CreateChatRoomApproval(ctx context.Context, arg CreateChatRoomApprovalParams) (ChatRoomApproval, error) {
+	if len(arg.Payload) == 0 {
+		arg.Payload = []byte("{}")
+	}
+	return scanChatRoomApproval(q.db.QueryRow(ctx, `
+		INSERT INTO chat_room_approval (id, room_id, task_id, kind, summary, payload)
+		VALUES ($1,$2,$3,$4,$5,$6)
+		RETURNING `+chatRoomApprovalColumns,
+		arg.ID, arg.RoomID, arg.TaskID, arg.Kind, arg.Summary, arg.Payload))
+}
+
+func (q *Queries) SetChatRoomApprovalMessage(ctx context.Context, id, messageID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, `UPDATE chat_room_approval SET message_id = $2 WHERE id = $1`, id, messageID)
+	return err
+}
+
+func (q *Queries) GetChatRoomApproval(ctx context.Context, id, roomID pgtype.UUID) (ChatRoomApproval, error) {
+	return scanChatRoomApproval(q.db.QueryRow(ctx,
+		`SELECT `+chatRoomApprovalColumns+` FROM chat_room_approval WHERE id = $1 AND room_id = $2`, id, roomID))
+}
+
+func (q *Queries) ListChatRoomApprovals(ctx context.Context, roomID pgtype.UUID, pendingOnly bool) ([]ChatRoomApproval, error) {
+	query := `SELECT ` + chatRoomApprovalColumns + ` FROM chat_room_approval WHERE room_id = $1`
+	if pendingOnly {
+		query += ` AND status = 'pending'`
+	}
+	query += ` ORDER BY created_at ASC`
+	rows, err := q.db.Query(ctx, query, roomID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ChatRoomApproval
+	for rows.Next() {
+		a, err := scanChatRoomApproval(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (q *Queries) ResolveChatRoomApproval(ctx context.Context, id, roomID pgtype.UUID, status string) (ChatRoomApproval, error) {
+	return scanChatRoomApproval(q.db.QueryRow(ctx, `
+		UPDATE chat_room_approval SET status = $3, resolved_at = now()
+		WHERE id = $1 AND room_id = $2 AND status = 'pending'
+		RETURNING `+chatRoomApprovalColumns, id, roomID, status))
+}
+
+// ClaimChatRoomTaskNotification atomically marks a completed room task as having
+// triggered its post-completion orchestration (lead handoff / notification).
+func (q *Queries) ClaimChatRoomTaskNotification(ctx context.Context, id pgtype.UUID) (bool, error) {
+	tag, err := q.db.Exec(ctx, `
+		UPDATE chat_room_task SET result_notified = true, updated_at = now()
+		WHERE id = $1 AND result_notified = false AND state = 'completed'`, id)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// GetChatRoomTaskByID is a small helper to distinguish pgx no-rows cleanly.
+func IsChatRoomNotFound(err error) bool {
+	return errors.Is(err, pgx.ErrNoRows)
+}

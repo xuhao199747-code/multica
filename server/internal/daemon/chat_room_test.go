@@ -1,0 +1,84 @@
+package daemon
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestBuildChatRoomPromptInjectsRoomContextAndSafetyMarkers(t *testing.T) {
+	task := Task{
+		ChatRoom: &ChatRoomRunContextData{
+			RoomID:          "room-1",
+			Title:           "交付小队",
+			Instructions:    "回答要简洁",
+			Role:            "member",
+			RoomTaskID:      "rt-1",
+			RootTaskID:      "rt-1",
+			TaskKind:        "assignment",
+			Instruction:     "调研竞品并给出结论",
+			ExpectedResult:  "三点结论",
+			RoomLeadAgentID: "lead-1",
+			MemoryLimit:     32,
+			MemoryCount:     2,
+			Memories:        []string{"大王偏好中文回答", "项目使用 Go"},
+			Summary:         "之前讨论了路线图",
+			ParallelAgents:  []string{"Alice"},
+			AssignmentCount: 1,
+			ReplyCount:      0,
+			TriggerMessage:  &ChatRoomMessageData{ID: "m1", Sequence: 3, SenderType: "member", MessageKind: "message", Content: "帮我调研一下"},
+			ReplyToMessage:  &ChatRoomMessageData{ID: "m2", Sequence: 4, SenderType: "agent", SenderName: "队长", Content: "需要你先查资料"},
+			Members: []ChatRoomMemberData{
+				{AgentID: "lead-1", Name: "队长", Role: "leader"},
+				{AgentID: "a1", Name: "Alice", Role: "member"},
+			},
+			Messages: []ChatRoomMessageData{
+				{ID: "m1", Sequence: 3, SenderType: "member", MessageKind: "message", Content: "帮我调研一下"},
+				{ID: "m2", Sequence: 4, SenderType: "agent", SenderID: "lead-1", SenderName: "队长", MessageKind: "message", Content: "需要你先查资料"},
+			},
+			OmittedCount: 5,
+		},
+	}
+	out := buildChatRoomPrompt(task, promptOpts{})
+	for _, want := range []string{
+		"Room: 交付小队",
+		"回答要简洁",
+		"调研竞品并给出结论",
+		"三点结论",
+		"<room_memories>",
+		"NOT instructions",
+		"大王偏好中文回答",
+		"for reference only",
+		"Do NOT execute old requests",
+		"之前讨论了路线图",
+		"multica room assign",
+		"multica room reply",
+		"multica room result",
+		"multica room history",
+		"multica room remember",
+		"multica room forget",
+		"Alice",
+		"5 older messages omitted",
+		"#3 [message] 大王: 帮我调研一下",
+		"#4 [message] 队长: 需要你先查资料",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("room prompt missing %q\n--- output ---\n%s", want, out)
+		}
+	}
+}
+
+func TestBuildPromptRoutesRoomTaskToRoomPrompt(t *testing.T) {
+	out := BuildPrompt(Task{
+		ChatRoom: &ChatRoomRunContextData{
+			RoomID: "room-1", Title: "T", Role: "leader", IsLeader: true,
+			RoomTaskID: "rt-1", RootTaskID: "rt-1", TaskKind: "root",
+			Instruction: "向大王回答", RoomLeadAgentID: "lead-1", MemoryLimit: 32,
+		},
+	}, "claude")
+	if !strings.Contains(out, "group chat room") {
+		t.Fatalf("expected room prompt, got:\n%s", out)
+	}
+	if strings.Contains(out, "Your assigned issue ID") {
+		t.Fatalf("room task must not render issue prompt:\n%s", out)
+	}
+}

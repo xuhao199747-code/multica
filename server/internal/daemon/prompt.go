@@ -389,6 +389,9 @@ func buildPromptBodyWithOptions(task Task, provider string, opts promptOpts) str
 		}
 		return b.String()
 	}
+	if task.ChatRoom != nil {
+		return buildChatRoomPrompt(task, opts)
+	}
 	if task.ChatSessionID != "" {
 		return buildChatPromptWithOptions(task, opts)
 	}

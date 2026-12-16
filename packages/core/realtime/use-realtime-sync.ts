@@ -1,5 +1,6 @@
 "use client";
 import { docKeys } from "../docs/queries";
+import { chatRoomKeys } from "../chat/rooms";
 import { applyDocFolderUpdated, applyDocUpdated } from "../docs/realtime";
 
 import { weixinKeys } from "../weixin/queries";
@@ -1326,6 +1327,7 @@ export function useRealtimeSync(
       // Chat events are handled explicitly below; do not double-invalidate.
       "chat:message", "chat:done", "chat:reply_notification", "chat:quick_actions", "chat:cancel_finalized", "chat:wakeup_changed", "chat:session_read",
       "chat:session_created", "chat:session_deleted", "chat:session_updated",
+      "chat_room:message", "chat_room:updated", "chat_room:list_changed", "chat_room:approval", "chat_room:notification",
       // task:message stays out of the prefix path because it fires per
       // streamed message during a long run — invalidating the snapshot on
       // every message would flood the network. Specific chat handlers below
@@ -2450,6 +2452,28 @@ export function useRealtimeSync(
       }
     });
 
+    const handleChatRoomEvent = (payload: unknown) => {
+      const wsId = getCurrentWsId();
+      if (!wsId) return;
+      const roomId =
+        payload && typeof payload === "object" && typeof (payload as { room_id?: unknown }).room_id === "string"
+          ? (payload as { room_id: string }).room_id
+          : null;
+      qc.invalidateQueries({ queryKey: chatRoomKeys.rooms(wsId) });
+      if (roomId) {
+        qc.invalidateQueries({ queryKey: chatRoomKeys.room(wsId, roomId) });
+        qc.invalidateQueries({ queryKey: chatRoomKeys.messages(wsId, roomId) });
+        qc.invalidateQueries({ queryKey: chatRoomKeys.memories(wsId, roomId) });
+      }
+    };
+    const unsubChatRoomEvents = [
+      ws.on("chat_room:message", handleChatRoomEvent),
+      ws.on("chat_room:updated", handleChatRoomEvent),
+      ws.on("chat_room:list_changed", handleChatRoomEvent),
+      ws.on("chat_room:approval", handleChatRoomEvent),
+      ws.on("chat_room:notification", handleChatRoomEvent),
+    ];
+
     return () => {
       releaseSyncTarget();
       unsubAny();
@@ -2507,6 +2531,7 @@ export function useRealtimeSync(
       unsubChatSessionCreated();
       unsubChatSessionDeleted();
       unsubChatSessionUpdated();
+      unsubChatRoomEvents.forEach((unsub) => unsub());
       if (taskMessageFlushTimer) clearTimeout(taskMessageFlushTimer);
       if (aggregateRefreshTimer) clearTimeout(aggregateRefreshTimer);
       timers.forEach(clearTimeout);

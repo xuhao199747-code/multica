@@ -1,0 +1,154 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/util"
+	db "github.com/multica-ai/multica/server/pkg/db/generated"
+	"github.com/multica-ai/multica/server/pkg/dbid"
+	"github.com/multica-ai/multica/server/pkg/protocol"
+	"github.com/multica-ai/multica/server/pkg/redact"
+)
+
+// EnqueueChatRoomTask creates the agent_task_queue row backing one group-chat
+// assignment (a chat_room_task row) and links the two. Room tasks reuse the
+// existing daemon task pipeline (claim / start / complete / fail) while keeping
+// chat_session_id NULL so they never appear in or pollute a 1:1 chat.
+func (s *TaskService) EnqueueChatRoomTask(
+	ctx context.Context,
+	room db.ChatRoom,
+	roomTask db.ChatRoomTask,
+	initiatorUserID pgtype.UUID,
+) (db.AgentTaskQueue, error) {
+	prepared, err := s.PrepareChatTaskEnqueue(ctx, roomTask.OwnerAgentID, initiatorUserID)
+	if err != nil {
+		return db.AgentTaskQueue{}, err
+	}
+	if s.TxStarter == nil {
+		return db.AgentTaskQueue{}, errors.New("chat room task enqueue: transaction starter is required")
+	}
+	tx, err := s.TxStarter.Begin(ctx)
+	if err != nil {
+		return db.AgentTaskQueue{}, fmt.Errorf("begin chat room task enqueue: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	qtx := s.Queries.WithTx(tx)
+
+	agent, err := qtx.GetAgentForClaimUpdate(ctx, roomTask.OwnerAgentID)
+	if err != nil {
+		return db.AgentTaskQueue{}, fmt.Errorf("reload room agent: %w", err)
+	}
+	if agent.ArchivedAt.Valid {
+		return db.AgentTaskQueue{}, ErrChatTaskAgentArchived
+	}
+	if !agent.RuntimeID.Valid {
+		return db.AgentTaskQueue{}, ErrChatTaskAgentNoRuntime
+	}
+
+	taskContext, _ := json.Marshal(map[string]string{"chat_room_id": util.UUIDToString(room.ID)})
+	task, err := qtx.CreateChatTask(ctx, db.CreateChatTaskParams{
+		ID:                   dbid.NewV7(),
+		AgentID:              roomTask.OwnerAgentID,
+		RuntimeID:            agent.RuntimeID,
+		Priority:             2,
+		ChatSessionID:        pgtype.UUID{},
+		InitiatorUserID:      initiatorUserID,
+		OriginatorUserID:     initiatorUserID,
+		AccountableUserID:    prepared.accountableUser,
+		ForceFreshSession:    pgtype.Bool{Bool: false, Valid: true},
+		RuntimeMcpOverlay:    prepared.runtimeOverlay.Overlay,
+		RuntimeConnectedApps: prepared.runtimeOverlay.ConnectedApps,
+		OriginatorSource:     prepared.attrSource,
+		TriggerEvidenceKind:  prepared.attrEvidenceKind,
+		TriggerEvidenceRefID: room.ID,
+		Context:              taskContext,
+	})
+	if err != nil {
+		return db.AgentTaskQueue{}, fmt.Errorf("create chat room task: %w", err)
+	}
+	if _, err := qtx.SetChatRoomTaskAgentTask(ctx, roomTask.ID, task.ID); err != nil {
+		return db.AgentTaskQueue{}, fmt.Errorf("link chat room task: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return db.AgentTaskQueue{}, fmt.Errorf("commit chat room task enqueue: %w", err)
+	}
+	s.FinalizeChatTaskEnqueue(ctx, task)
+	return task, nil
+}
+
+// completeChatRoomTaskTx writes an agent's final output into the room and
+// settles its chat_room_task inside the task-completion transaction. A no-op
+// for non-room tasks. If the agent already published a result explicitly with
+// `multica room result`, the room task is completed and this leaves it alone.
+func (s *TaskService) completeChatRoomTaskTx(
+	ctx context.Context,
+	qtx *db.Queries,
+	task db.AgentTaskQueue,
+	result []byte,
+	sessionID, workDir string,
+) error {
+	roomTask, err := qtx.GetChatRoomTaskByAgentTaskID(ctx, task.ID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return fmt.Errorf("load chat room task: %w", err)
+	}
+	if sessionID != "" || workDir != "" {
+		var runtimeID pgtype.UUID
+		if sessionID != "" {
+			runtimeID = task.RuntimeID
+		}
+		if err := qtx.UpdateChatRoomMemberSession(ctx, roomTask.RoomID, roomTask.OwnerAgentID,
+			pgtype.Text{String: sessionID, Valid: sessionID != ""},
+			pgtype.Text{String: workDir, Valid: workDir != ""},
+			runtimeID); err != nil {
+			return fmt.Errorf("update room member session: %w", err)
+		}
+	}
+	if roomTask.State == "completed" || roomTask.State == "cancelled" {
+		return nil
+	}
+	var payload protocol.TaskCompletedPayload
+	_ = json.Unmarshal(result, &payload)
+	body := strings.TrimSpace(redact.Text(util.DecodeEscapedAgentOutput(payload.Output)))
+	var resultMessageID pgtype.UUID
+	if body != "" {
+		seq, err := qtx.NextChatRoomSequence(ctx, roomTask.RoomID)
+		if err != nil {
+			return fmt.Errorf("allocate room message sequence: %w", err)
+		}
+		msg, err := qtx.CreateChatRoomMessage(ctx, db.CreateChatRoomMessageParams{
+			ID:               dbid.NewV7(),
+			RoomID:           roomTask.RoomID,
+			Sequence:         seq,
+			SenderType:       "agent",
+			SenderID:         task.AgentID,
+			Content:          body,
+			ReplyToMessageID: roomTask.ReplyToMessageID,
+			TaskID:           task.ID,
+			MessageKind:      "message",
+		})
+		if err != nil {
+			return fmt.Errorf("write room result message: %w", err)
+		}
+		resultMessageID = msg.ID
+	}
+	if _, err := qtx.UpdateChatRoomTaskState(ctx, roomTask.ID, "completed", resultMessageID, pgtype.UUID{}); err != nil {
+		return fmt.Errorf("complete chat room task: %w", err)
+	}
+	slog.Info("chat room task completed",
+		"room_id", util.UUIDToString(roomTask.RoomID),
+		"room_task_id", util.UUIDToString(roomTask.ID),
+		"agent_task_id", util.UUIDToString(task.ID),
+		"has_output", body != "",
+	)
+	return nil
+}

@@ -5307,6 +5307,9 @@ func (s *TaskService) CompleteTaskWithTransition(ctx context.Context, taskID pgt
 			}
 			chatAssistantMsg = msg
 		}
+		if err := s.completeChatRoomTaskTx(ctx, qtx, t, result, sessionID, workDir); err != nil {
+			return fmt.Errorf("complete chat room task: %w", err)
+		}
 		return nil
 	}); err != nil {
 		// When parallel agents race, a task may already be completed,
@@ -8451,6 +8454,15 @@ func (s *TaskService) ResolveTaskScopeChecked(ctx context.Context, task db.Agent
 			}
 			note(apErr)
 		}
+		note(err)
+	}
+	if roomTask, err := s.Queries.GetChatRoomTaskByAgentTaskID(ctx, task.ID); err == nil {
+		if room, rerr := s.Queries.GetChatRoom(ctx, roomTask.RoomID); rerr == nil {
+			return TaskScope{WorkspaceID: util.UUIDToString(room.WorkspaceID)}, nil
+		} else {
+			note(rerr)
+		}
+	} else if !errors.Is(err, pgx.ErrNoRows) {
 		note(err)
 	}
 	// Quick-create tasks have no issue / chat / autopilot link — workspace

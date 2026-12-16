@@ -388,6 +388,20 @@ func (h *Handler) accountDeletionPersonalData(ctx context.Context, deletionID, u
 		report.ChatSessionsDeleted++
 	}
 
+	for _, stmt := range []string{
+		`DELETE FROM chat_room_approval WHERE room_id IN (SELECT id FROM chat_room WHERE creator_id = $1)`,
+		`DELETE FROM chat_room_summary WHERE room_id IN (SELECT id FROM chat_room WHERE creator_id = $1)`,
+		`DELETE FROM chat_room_memory WHERE room_id IN (SELECT id FROM chat_room WHERE creator_id = $1)`,
+		`DELETE FROM chat_room_message WHERE room_id IN (SELECT id FROM chat_room WHERE creator_id = $1)`,
+		`DELETE FROM chat_room_task WHERE room_id IN (SELECT id FROM chat_room WHERE creator_id = $1)`,
+		`DELETE FROM chat_room_member WHERE room_id IN (SELECT id FROM chat_room WHERE creator_id = $1)`,
+		`DELETE FROM chat_room WHERE creator_id = $1`,
+	} {
+		if _, err := h.DB.Exec(ctx, stmt, userID); err != nil {
+			return err
+		}
+	}
+
 	if err := h.Queries.DeletePersonalDataByUser(ctx, userID); err != nil {
 		return err
 	}
