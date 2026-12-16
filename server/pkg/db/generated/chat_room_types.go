@@ -65,6 +65,7 @@ type ChatRoomTask struct {
 	ResultMessageID  pgtype.UUID        `json:"result_message_id"`
 	PauseReason      string             `json:"pause_reason"`
 	ResultNotified   bool               `json:"result_notified"`
+	Metadata         []byte             `json:"metadata"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
 	CompletedAt      pgtype.Timestamptz `json:"completed_at"`

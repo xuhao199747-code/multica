@@ -8287,6 +8287,11 @@ func (s *TaskService) publishTaskEvent(eventType, workspaceID string, task db.Ag
 	if workspaceID == "" {
 		return
 	}
+	// Hidden internal chat room maintenance tasks must not surface as
+	// workspace task activity or notifications.
+	if IsInternalChatRoomAgentTask(task) {
+		return
+	}
 	s.Bus.Publish(taskEvent(eventType, workspaceID, task, extra...))
 }
 

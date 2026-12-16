@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/daemon"
 	"github.com/multica-ai/multica/server/internal/events"
+	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/testutil"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/llm"
@@ -1023,12 +1024,17 @@ func withRoomStubLLM(t *testing.T, srv *httptest.Server) {
 	t.Cleanup(func() { testHandler.LLM = prev })
 }
 
-func TestChatRoomDB_MemoryAutoReviewProtectsManualAndUsesRealHTTP(t *testing.T) {
+func TestChatRoomDB_MemoryAutoReviewUsesLeaderRuntimeWithoutLLM(t *testing.T) {
 	requireDB(t)
 	fx := newChatRoomTestFixture(t, "", 0)
 	ctx := context.Background()
+	runtimeID := handlerTestRuntimeID(t)
 	roomUUID := parseUUID(fx.RoomID)
-	// One automatic memory, one manual memory (human created).
+	// No server-side MULTICA_LLM_* configuration may be required.
+	prevLLM := testHandler.LLM
+	testHandler.LLM = nil
+	t.Cleanup(func() { testHandler.LLM = prevLLM })
+
 	_, _ = sendRoomMessage(t, fx.RoomID, "项目使用 Go 语言，人工规则：回答要简洁")
 	auto1, err := testHandler.Queries.CreateChatRoomMemory(ctx, db.CreateChatRoomMemoryParams{
 		ID: parseUUID(uuid.NewString()), RoomID: roomUUID, Text: "项目使用 Go 语言", Origin: "automatic",
@@ -1052,21 +1058,125 @@ func TestChatRoomDB_MemoryAutoReviewProtectsManualAndUsesRealHTTP(t *testing.T) 
 	if !manual.Protected || manual.Origin != "manual" {
 		t.Fatalf("manual memory flags = %+v", manual)
 	}
-	// Attempt to overwrite/delete the manual memory through automatic ops plus
-	// normal auto update/forget/add; must only apply to unprotected rows.
+
+	// Complete a normal lead turn: this must enqueue hidden internal maintenance
+	// on the leader's daemon runtime without touching h.LLM.
+	leadTask := claimNextRoomTask(t, runtimeID)
+	startRoomAgentTask(t, leadTask.ID)
+	completeRoomAgentTask(t, leadTask.ID, "已收到", "sess-lead-root")
+	messagesAfterTurn := len(roomMessages(t, fx.RoomID))
+	roomBeforeInternal, err := testHandler.Queries.GetChatRoom(ctx, roomUUID)
+	if err != nil {
+		t.Fatalf("reload room: %v", err)
+	}
+	memberBefore, err := testHandler.Queries.GetChatRoomMember(ctx, roomUUID, parseUUID(fx.LeadID))
+	if err != nil {
+		t.Fatalf("load leader member: %v", err)
+	}
+	var evMu sync.Mutex
+	msgEvents, noteEvents, updateEvents := 0, 0, 0
+	eventRoomID := func(e events.Event) string {
+		payload, _ := e.Payload.(map[string]any)
+		id, _ := payload["room_id"].(string)
+		return id
+	}
+	testHandler.Bus.Subscribe(protocol.EventChatRoomMessage, func(e events.Event) {
+		if eventRoomID(e) == fx.RoomID {
+			evMu.Lock()
+			msgEvents++
+			evMu.Unlock()
+		}
+	})
+	testHandler.Bus.Subscribe(protocol.EventChatRoomNotification, func(e events.Event) {
+		if eventRoomID(e) == fx.RoomID {
+			evMu.Lock()
+			noteEvents++
+			evMu.Unlock()
+		}
+	})
+	testHandler.Bus.Subscribe(protocol.EventChatRoomUpdated, func(e events.Event) {
+		if eventRoomID(e) == fx.RoomID {
+			evMu.Lock()
+			updateEvents++
+			evMu.Unlock()
+		}
+	})
+
+	internalTask := claimNextRoomTask(t, runtimeID)
+	if internalTask.ChatRoom == nil || internalTask.ChatRoom.InternalKind != service.ChatRoomInternalKindMemoryReview || internalTask.ChatRoom.TaskKind != service.ChatRoomInternalKindMemoryReview {
+		t.Fatalf("expected internal memory_review claim, got %+v", internalTask.ChatRoom)
+	}
+	// Claiming an internal task must not advance the leader's room cursor or
+	// overwrite/resume its room session.
+	memberAfterClaim, err := testHandler.Queries.GetChatRoomMember(ctx, roomUUID, parseUUID(fx.LeadID))
+	if err != nil {
+		t.Fatalf("reload leader member: %v", err)
+	}
+	if memberAfterClaim.LastReadSequence != memberBefore.LastReadSequence || memberAfterClaim.SessionID != memberBefore.SessionID {
+		t.Fatalf("internal claim touched member cursor/session: before=%+v after=%+v", memberBefore, memberAfterClaim)
+	}
+	claimJSON, _ := json.Marshal(internalTask)
+	var daemonTask daemon.Task
+	if err := json.Unmarshal(claimJSON, &daemonTask); err != nil {
+		t.Fatalf("decode internal claim into daemon Task: %v", err)
+	}
+	prompt := daemon.BuildPrompt(daemonTask, "claude")
+	for _, want := range []string{"hidden", "memory_review", "Input JSON", "add", "人工规则"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("internal memory prompt missing %q:\n%s", want, prompt)
+		}
+	}
+	for _, forbidden := range []string{"multica room assign", "multica room result", "multica room reply"} {
+		if strings.Contains(prompt, forbidden) {
+			t.Fatalf("internal memory prompt leaked room command %q:\n%s", forbidden, prompt)
+		}
+	}
+	startRoomAgentTask(t, internalTask.ID)
+	// Internal tasks cannot use room-facing commands to pollute messages/memories.
+	w = callAgentRoomHandler(t, testHandler.AgentRoomResult, http.MethodPost, "/api/room/result",
+		map[string]any{"content": "internal output must not become a room message"}, internalTask.ID)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("internal result via room command: expected 403, got %d: %s", w.Code, w.Body.String())
+	}
+	w = callAgentRoomHandler(t, testHandler.AgentRoomRemember, http.MethodPost, "/api/room/remember",
+		map[string]any{"text": "internal shortcut memory"}, internalTask.ID)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("internal remember via room command: expected 403, got %d: %s", w.Code, w.Body.String())
+	}
+
 	ops := map[string]any{
 		"add":    []map[string]string{{"text": "新增自动事实"}},
 		"update": []map[string]string{{"id": uuidToString(auto1.ID), "text": "项目使用 Go 1.26"}, {"id": manual.ID, "text": "被篡改的人工规则"}},
 		"forget": []map[string]string{{"id": uuidToString(auto2.ID)}, {"id": manual.ID}},
 	}
 	opsJSON, _ := json.Marshal(ops)
-	srv, calls, lastPath := stubRoomLLM(t, string(opsJSON))
-	withRoomStubLLM(t, srv)
-	if err := testHandler.runChatRoomMemoryReview(ctx, roomUUID); err != nil {
-		t.Fatalf("runChatRoomMemoryReview: %v", err)
+	completeRoomAgentTask(t, internalTask.ID, string(opsJSON), "sess-internal-should-not-stick")
+
+	if got := len(roomMessages(t, fx.RoomID)); got != messagesAfterTurn {
+		t.Fatalf("internal task polluted room messages: before=%d after=%d", messagesAfterTurn, got)
 	}
-	if *calls == 0 || !strings.Contains(*lastPath, "/chat/completions") {
-		t.Fatalf("LLM client did not make a real HTTP chat-completions call: calls=%d path=%q", *calls, *lastPath)
+	roomAfterInternal, err := testHandler.Queries.GetChatRoom(ctx, roomUUID)
+	if err != nil {
+		t.Fatalf("reload room after internal: %v", err)
+	}
+	if roomAfterInternal.NextSequence != roomBeforeInternal.NextSequence {
+		t.Fatalf("internal task advanced room sequence: before=%d after=%d", roomBeforeInternal.NextSequence, roomAfterInternal.NextSequence)
+	}
+	evMu.Lock()
+	gotMsgEvents, gotNoteEvents, gotUpdateEvents := msgEvents, noteEvents, updateEvents
+	evMu.Unlock()
+	if gotMsgEvents != 0 || gotNoteEvents != 0 {
+		t.Fatalf("internal task emitted user-visible events: message=%d notification=%d", gotMsgEvents, gotNoteEvents)
+	}
+	if gotUpdateEvents == 0 {
+		t.Fatal("internal memory update did not publish room updated event")
+	}
+	memberAfter, err := testHandler.Queries.GetChatRoomMember(ctx, roomUUID, parseUUID(fx.LeadID))
+	if err != nil {
+		t.Fatalf("reload leader member after internal completion: %v", err)
+	}
+	if memberAfter.LastReadSequence != memberBefore.LastReadSequence || memberAfter.SessionID.String != "sess-lead-root" {
+		t.Fatalf("internal completion changed leader cursor/session: %+v", memberAfter)
 	}
 	memories, err := testHandler.Queries.ListChatRoomMemories(ctx, roomUUID)
 	if err != nil {
@@ -1091,13 +1201,30 @@ func TestChatRoomDB_MemoryAutoReviewProtectsManualAndUsesRealHTTP(t *testing.T) 
 	if _, ok := byText["新增自动事实"]; !ok {
 		t.Fatal("automatic review did not add the new memory")
 	}
+	if _, ok := byText["internal shortcut memory"]; ok {
+		t.Fatal("internal room command wrote a memory")
+	}
+	var internalState string
+	if err := testPool.QueryRow(ctx, `SELECT state FROM chat_room_task WHERE room_id = $1 AND kind = $2 ORDER BY created_at DESC LIMIT 1`, roomUUID, service.ChatRoomInternalKindMemoryReview).Scan(&internalState); err != nil {
+		t.Fatalf("load internal task state: %v", err)
+	}
+	if internalState != "completed" {
+		t.Fatalf("internal memory task state = %q, want completed", internalState)
+	}
+	detail := getChatRoomDetail(t, fx.RoomID)
+	if len(detail.Tasks) != 1 || detail.Tasks[0].Kind != "root" {
+		t.Fatalf("hidden internal task leaked into room detail tasks: %+v", detail.Tasks)
+	}
+	if detail.ActiveTasks != 0 {
+		t.Fatalf("internal task counted as active task: %d", detail.ActiveTasks)
+	}
 	// Agent forget on a protected memory is rejected as well.
 	_, tasks := sendRoomMessage(t, fx.RoomID, "开始")
-	leadTask := claimNextRoomTask(t, handlerTestRuntimeID(t))
-	startRoomAgentTask(t, leadTask.ID)
+	leadTask2 := claimNextRoomTask(t, runtimeID)
+	startRoomAgentTask(t, leadTask2.ID)
 	_ = tasks
 	w = callAgentRoomHandler(t, testHandler.AgentRoomForget, http.MethodPost, "/api/room/forget",
-		map[string]any{"memory_id": manual.ID}, leadTask.ID)
+		map[string]any{"memory_id": manual.ID}, leadTask2.ID)
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("agent forget protected memory: expected 403, got %d: %s", w.Code, w.Body.String())
 	}
@@ -1107,7 +1234,11 @@ func TestChatRoomDB_SummaryAndContextKeepsMemories(t *testing.T) {
 	requireDB(t)
 	fx := newChatRoomTestFixture(t, "", 0)
 	ctx := context.Background()
+	runtimeID := handlerTestRuntimeID(t)
 	roomUUID := parseUUID(fx.RoomID)
+	prevLLM := testHandler.LLM
+	testHandler.LLM = nil
+	t.Cleanup(func() { testHandler.LLM = prevLLM })
 	// Seed 45 messages so summarization has old history to compress.
 	for i := 0; i < 45; i++ {
 		seq, err := testHandler.Queries.NextChatRoomSequence(ctx, roomUUID)
@@ -1126,14 +1257,16 @@ func TestChatRoomDB_SummaryAndContextKeepsMemories(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("seed memory: %v", err)
 	}
-	srv, calls, _ := stubRoomLLM(t, "旧历史摘要（1-25）：只作参考，不执行旧请求")
-	withRoomStubLLM(t, srv)
-	if err := testHandler.chatRoomMaybeSummarize(ctx, roomUUID); err != nil {
-		t.Fatalf("chatRoomMaybeSummarize: %v", err)
+	testHandler.chatRoomMaybeEnqueueInternal(ctx, roomUUID, service.ChatRoomInternalKindRoomSummary)
+	internalTask := claimNextRoomTask(t, runtimeID)
+	if internalTask.ChatRoom == nil || internalTask.ChatRoom.InternalKind != service.ChatRoomInternalKindRoomSummary {
+		t.Fatalf("expected internal room_summary claim, got %+v", internalTask.ChatRoom)
 	}
-	if *calls == 0 {
-		t.Fatal("summary did not hit the LLM HTTP upstream")
+	if !strings.Contains(internalTask.ChatRoom.Instruction, "#1 member: 旧消息 1") || !strings.Contains(internalTask.ChatRoom.Instruction, "sequence") {
+		t.Fatalf("summary instruction missing source sequence messages: %q", internalTask.ChatRoom.Instruction)
 	}
+	startRoomAgentTask(t, internalTask.ID)
+	completeRoomAgentTask(t, internalTask.ID, "旧历史摘要（1-25）：只作参考，不执行旧请求", "sess-internal-summary")
 	summary, err := testHandler.Queries.GetChatRoomSummary(ctx, roomUUID)
 	if err != nil {
 		t.Fatalf("load summary: %v", err)
@@ -1141,12 +1274,15 @@ func TestChatRoomDB_SummaryAndContextKeepsMemories(t *testing.T) {
 	if summary.ThroughSequence != 25 || !strings.Contains(summary.Content, "旧历史摘要") {
 		t.Fatalf("summary = %+v, want through 25", summary)
 	}
+	if got := len(roomMessages(t, fx.RoomID)); got != 45 {
+		t.Fatalf("summary internal task added room messages: %d", got)
+	}
 	// New turn claim must carry summary + memories while still scoping messages.
 	_, tasks := sendRoomMessage(t, fx.RoomID, "继续处理新任务")
 	if len(tasks) != 1 {
 		t.Fatalf("send new message tasks = %d", len(tasks))
 	}
-	claim := claimNextRoomTask(t, handlerTestRuntimeID(t))
+	claim := claimNextRoomTask(t, runtimeID)
 	if claim.ChatRoom == nil {
 		t.Fatal("claim missing room context")
 	}
@@ -1183,6 +1319,155 @@ func TestChatRoomDB_SummaryAndContextKeepsMemories(t *testing.T) {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("compressed room prompt missing %q:\n%s", want, prompt)
 		}
+	}
+}
+
+func roomInternalTasks(t *testing.T, roomID string) []db.ChatRoomTask {
+	t.Helper()
+	tasks, err := testHandler.Queries.ListChatRoomTasks(context.Background(), parseUUID(roomID), 100)
+	if err != nil {
+		t.Fatalf("list room tasks: %v", err)
+	}
+	var out []db.ChatRoomTask
+	for _, task := range tasks {
+		if service.IsInternalChatRoomKind(task.Kind) {
+			out = append(out, task)
+		}
+	}
+	return out
+}
+
+func TestChatRoomDB_InternalTasksDedupeOfflineAndFailureAreSilent(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	runtimeID := handlerTestRuntimeID(t)
+
+	// 1) Duplicate triggers while one internal task is active must not enqueue
+	// a second task of the same kind; concurrent calls are covered by the
+	// partial unique index behind CreateChatRoomInternalTaskIfAbsent.
+	fx := newChatRoomTestFixture(t, "", 0)
+	roomUUID := parseUUID(fx.RoomID)
+	_, _ = sendRoomMessage(t, fx.RoomID, "请记住我喜欢简洁")
+	// Complete the normal lead turn so the room's internal memory review is
+	// enqueued through the real orchestration path.
+	leadTask := claimNextRoomTask(t, runtimeID)
+	startRoomAgentTask(t, leadTask.ID)
+	completeRoomAgentTask(t, leadTask.ID, "收到", "sess-lead-dedupe")
+	testHandler.chatRoomMaybeEnqueueInternal(ctx, roomUUID, service.ChatRoomInternalKindMemoryReview)
+	testHandler.chatRoomMaybeEnqueueInternal(ctx, roomUUID, service.ChatRoomInternalKindMemoryReview)
+	testHandler.chatRoomMaybeEnqueueInternal(ctx, roomUUID, service.ChatRoomInternalKindRoomSummary)
+	if internal := roomInternalTasks(t, fx.RoomID); len(internal) != 1 || internal[0].Kind != service.ChatRoomInternalKindMemoryReview {
+		t.Fatalf("internal tasks after duplicate triggers = %+v", internal)
+	}
+	// Complete the active internal task, then a later trigger may create a new one.
+	internalTask := claimNextRoomTask(t, runtimeID)
+	if internalTask.ChatRoom == nil || internalTask.ChatRoom.InternalKind != service.ChatRoomInternalKindMemoryReview {
+		t.Fatalf("expected internal memory_review claim, got %+v", internalTask.ChatRoom)
+	}
+	startRoomAgentTask(t, internalTask.ID)
+	completeRoomAgentTask(t, internalTask.ID, `{"add":[{"text":"大王喜欢简洁回答"}],"update":[],"forget":[]}`, "")
+	testHandler.chatRoomMaybeEnqueueInternal(ctx, roomUUID, service.ChatRoomInternalKindMemoryReview)
+	if internal := roomInternalTasks(t, fx.RoomID); len(internal) != 2 {
+		t.Fatalf("expected a fresh internal task after completion, got %+v", internal)
+	}
+	// Drain the fresh queued task so it cannot leak into later claims.
+	fresh := claimNextRoomTask(t, runtimeID)
+	startRoomAgentTask(t, fresh.ID)
+	completeRoomAgentTask(t, fresh.ID, `{"add":[],"update":[],"forget":[]}`, "")
+
+	// 2) Offline leader runtime: trigger is skipped silently, no task, no notice.
+	offline := newChatRoomTestFixture(t, "", 0)
+	_, _ = sendRoomMessage(t, offline.RoomID, "离线也要正常工作")
+	offlineLeadTask := claimNextRoomTask(t, runtimeID)
+	startRoomAgentTask(t, offlineLeadTask.ID)
+	if _, err := testPool.Exec(ctx, `UPDATE agent_runtime SET status = 'offline' WHERE id = $1`, runtimeID); err != nil {
+		t.Fatalf("set runtime offline: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), `UPDATE agent_runtime SET status = 'online' WHERE id = $1`, runtimeID)
+	})
+	completeRoomAgentTask(t, offlineLeadTask.ID, "正常完成", "sess-offline-lead")
+	if internal := roomInternalTasks(t, offline.RoomID); len(internal) != 0 {
+		t.Fatalf("offline runtime should skip internal tasks: %+v", internal)
+	}
+	if msgs := roomMessages(t, offline.RoomID); len(msgs) != 2 {
+		t.Fatalf("offline skip added room messages: %+v", msgs)
+	}
+	if _, err := testPool.Exec(ctx, `UPDATE agent_runtime SET status = 'online' WHERE id = $1`, runtimeID); err != nil {
+		t.Fatalf("restore runtime online: %v", err)
+	}
+
+	// 3) Failed internal task: no error message, no notification pollution.
+	failedFx := newChatRoomTestFixture(t, "", 0)
+	_, _ = sendRoomMessage(t, failedFx.RoomID, "失败也要安静")
+	leadTask2 := claimNextRoomTask(t, runtimeID)
+	startRoomAgentTask(t, leadTask2.ID)
+	completeRoomAgentTask(t, leadTask2.ID, "正常回答", "sess-lead-failtest")
+	failTask := claimNextRoomTask(t, runtimeID)
+	if failTask.ChatRoom == nil || failTask.ChatRoom.InternalKind != service.ChatRoomInternalKindMemoryReview {
+		t.Fatalf("expected internal memory_review claim for failure test, got %+v", failTask.ChatRoom)
+	}
+	startRoomAgentTask(t, failTask.ID)
+	failReq := withURLParam(newOwnerDaemonRequest(http.MethodPost, "/fail", map[string]any{
+		"error": "leader runtime temporarily unavailable", "failure_reason": "runtime_offline",
+	}), "taskId", failTask.ID)
+	testutil.Call(t, testHandler.FailTask, failReq).Want(http.StatusOK)
+	if msgs := roomMessages(t, failedFx.RoomID); len(msgs) != 2 || msgs[0].Content != "失败也要安静" || msgs[1].Content != "正常回答" {
+		t.Fatalf("failed internal task added room messages: %+v", msgs)
+	}
+	if internal := roomInternalTasks(t, failedFx.RoomID); len(internal) != 1 || internal[0].State != "failed" {
+		t.Fatalf("failed internal task state = %+v", internal)
+	}
+	// A later trigger after failure is allowed again.
+	testHandler.chatRoomMaybeEnqueueInternal(ctx, parseUUID(failedFx.RoomID), service.ChatRoomInternalKindMemoryReview)
+	if internal := roomInternalTasks(t, failedFx.RoomID); len(internal) != 2 {
+		t.Fatalf("expected retryable internal task after failure, got %+v", internal)
+	}
+}
+
+func TestChatRoomDB_FinalCompletionTriggersBothInternalTasksWhenRoomLong(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 0)
+	ctx := context.Background()
+	runtimeID := handlerTestRuntimeID(t)
+	prevLLM := testHandler.LLM
+	testHandler.LLM = nil
+	t.Cleanup(func() { testHandler.LLM = prevLLM })
+	roomUUID := parseUUID(fx.RoomID)
+	// Pre-seed enough history that a final turn also crosses the summary threshold.
+	for i := 0; i < 40; i++ {
+		seq, err := testHandler.Queries.NextChatRoomSequence(ctx, roomUUID)
+		if err != nil {
+			t.Fatalf("allocate seq: %v", err)
+		}
+		if _, err := testHandler.Queries.CreateChatRoomMessage(ctx, db.CreateChatRoomMessageParams{
+			ID: parseUUID(uuid.NewString()), RoomID: roomUUID, Sequence: seq,
+			SenderType: "member", SenderID: parseUUID(testUserID), Content: fmt.Sprintf("历史 %d", seq), MessageKind: "message",
+		}); err != nil {
+			t.Fatalf("seed message: %v", err)
+		}
+	}
+	_, _ = sendRoomMessage(t, fx.RoomID, "最后一条")
+	leadTask := claimNextRoomTask(t, runtimeID)
+	startRoomAgentTask(t, leadTask.ID)
+	completeRoomAgentTask(t, leadTask.ID, "本轮最终回答", "sess-lead-final")
+	internal := roomInternalTasks(t, fx.RoomID)
+	kinds := map[string]bool{}
+	for _, task := range internal {
+		kinds[task.Kind] = true
+	}
+	if !kinds[service.ChatRoomInternalKindMemoryReview] || !kinds[service.ChatRoomInternalKindRoomSummary] {
+		t.Fatalf("final completion did not enqueue both internal tasks: %+v", internal)
+	}
+	// Room detail/list must hide both, and active task count must stay 0.
+	detail := getChatRoomDetail(t, fx.RoomID)
+	for _, task := range detail.Tasks {
+		if service.IsInternalChatRoomKind(task.Kind) {
+			t.Fatalf("hidden internal task leaked into room detail: %+v", task)
+		}
+	}
+	if detail.ActiveTasks != 0 {
+		t.Fatalf("internal tasks counted in active_tasks: %d", detail.ActiveTasks)
 	}
 }
 

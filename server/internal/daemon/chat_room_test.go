@@ -82,3 +82,25 @@ func TestBuildPromptRoutesRoomTaskToRoomPrompt(t *testing.T) {
 		t.Fatalf("room task must not render issue prompt:\n%s", out)
 	}
 }
+
+func TestBuildChatRoomPromptInternalMaintenanceOmitsRoomTools(t *testing.T) {
+	out := buildChatRoomPrompt(Task{
+		ChatRoom: &ChatRoomRunContextData{
+			RoomID: "room-1", Title: "交付小队", Role: "leader", IsLeader: true,
+			RoomTaskID: "rt-internal", RootTaskID: "rt-internal",
+			TaskKind: "memory_review", InternalKind: "memory_review",
+			Instruction:     "Return JSON {\"add\":[],\"update\":[],\"forget\":[]}",
+			RoomLeadAgentID: "lead-1", MemoryLimit: 32,
+		},
+	}, promptOpts{})
+	for _, want := range []string{"hidden", "memory_review", "Return JSON", "Output contract", "never shown as a chat message"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("internal room prompt missing %q\n--- output ---\n%s", want, out)
+		}
+	}
+	for _, forbidden := range []string{"multica room assign", "multica room result", "multica room reply", "Room collaboration rules"} {
+		if strings.Contains(out, forbidden) {
+			t.Errorf("internal room prompt leaked %q\n--- output ---\n%s", forbidden, out)
+		}
+	}
+}

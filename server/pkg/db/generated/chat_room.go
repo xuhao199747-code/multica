@@ -81,7 +81,8 @@ func (q *Queries) ListChatRoomsByCreator(ctx context.Context, workspaceID, creat
 		       (SELECT count(*)::int FROM chat_room_member m WHERE m.room_id = chat_room.id),
 		       (SELECT count(*)::int FROM chat_room_approval a WHERE a.room_id = chat_room.id AND a.status = 'pending'),
 		       (SELECT count(*)::int FROM chat_room_task rt JOIN agent_task_queue t ON t.id = rt.agent_task_id
-		          WHERE rt.room_id = chat_room.id AND t.status IN ('queued','dispatched','running'))
+		          WHERE rt.room_id = chat_room.id AND rt.kind NOT IN ('memory_review', 'room_summary')
+		            AND t.status IN ('queued','dispatched','running'))
 		FROM chat_room
 		LEFT JOIN LATERAL (
 			SELECT content, sender_type, sender_id, created_at
@@ -347,7 +348,7 @@ const chatRoomTaskColumns = `
 	id, room_id, root_task_id, parent_task_id, owner_agent_id, agent_task_id, kind,
 	state, instruction, expected_result, trigger_message_id, reply_to_message_id,
 	requested_by_type, requested_by_id, assignment_count, reply_count, result_message_id,
-	pause_reason, result_notified, created_at, updated_at, completed_at`
+	pause_reason, result_notified, metadata, created_at, updated_at, completed_at`
 
 func scanChatRoomTask(row pgx.Row) (ChatRoomTask, error) {
 	var t ChatRoomTask
@@ -355,8 +356,8 @@ func scanChatRoomTask(row pgx.Row) (ChatRoomTask, error) {
 		&t.ID, &t.RoomID, &t.RootTaskID, &t.ParentTaskID, &t.OwnerAgentID, &t.AgentTaskID,
 		&t.Kind, &t.State, &t.Instruction, &t.ExpectedResult, &t.TriggerMessageID,
 		&t.ReplyToMessageID, &t.RequestedByType, &t.RequestedByID, &t.AssignmentCount,
-		&t.ReplyCount, &t.ResultMessageID, &t.PauseReason, &t.ResultNotified, &t.CreatedAt, &t.UpdatedAt,
-		&t.CompletedAt,
+		&t.ReplyCount, &t.ResultMessageID, &t.PauseReason, &t.ResultNotified, &t.Metadata,
+		&t.CreatedAt, &t.UpdatedAt, &t.CompletedAt,
 	)
 	return t, err
 }
@@ -376,6 +377,7 @@ type CreateChatRoomTaskParams struct {
 	ReplyToMessageID pgtype.UUID
 	RequestedByType  string
 	RequestedByID    pgtype.UUID
+	Metadata         []byte
 }
 
 func (q *Queries) CreateChatRoomTask(ctx context.Context, arg CreateChatRoomTaskParams) (ChatRoomTask, error) {
@@ -388,6 +390,10 @@ func (q *Queries) CreateChatRoomTask(ctx context.Context, arg CreateChatRoomTask
 	if arg.RequestedByType == "" {
 		arg.RequestedByType = "member"
 	}
+	meta := arg.Metadata
+	if len(meta) == 0 {
+		meta = []byte("{}")
+	}
 	rootID := arg.RootTaskID
 	if !rootID.Valid {
 		rootID = arg.ID
@@ -395,13 +401,44 @@ func (q *Queries) CreateChatRoomTask(ctx context.Context, arg CreateChatRoomTask
 	row := q.db.QueryRow(ctx, `
 		INSERT INTO chat_room_task (id, room_id, root_task_id, parent_task_id, owner_agent_id,
 			agent_task_id, kind, state, instruction, expected_result, trigger_message_id,
-			reply_to_message_id, requested_by_type, requested_by_id)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+			reply_to_message_id, requested_by_type, requested_by_id, metadata)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
 		RETURNING `+chatRoomTaskColumns,
 		arg.ID, arg.RoomID, rootID, arg.ParentTaskID, arg.OwnerAgentID, arg.AgentTaskID,
 		arg.Kind, arg.State, arg.Instruction, arg.ExpectedResult, arg.TriggerMessageID,
-		arg.ReplyToMessageID, arg.RequestedByType, arg.RequestedByID)
+		arg.ReplyToMessageID, arg.RequestedByType, arg.RequestedByID, meta)
 	return scanChatRoomTask(row)
+}
+
+// CreateChatRoomInternalTaskIfAbsent inserts a hidden internal room task only
+// when no queued/running task of the same kind already exists for the room.
+// The partial unique index idx_chat_room_task_internal_active backs this
+// ON CONFLICT guard so concurrent triggers cannot enqueue duplicates.
+func (q *Queries) CreateChatRoomInternalTaskIfAbsent(ctx context.Context, arg CreateChatRoomTaskParams) (ChatRoomTask, bool, error) {
+	if arg.Kind == "" {
+		arg.Kind = "memory_review"
+	}
+	meta := arg.Metadata
+	if len(meta) == 0 {
+		meta = []byte("{}")
+	}
+	row := q.db.QueryRow(ctx, `
+		INSERT INTO chat_room_task (id, room_id, root_task_id, parent_task_id, owner_agent_id,
+			agent_task_id, kind, state, instruction, expected_result, trigger_message_id,
+			reply_to_message_id, requested_by_type, requested_by_id, metadata)
+		VALUES ($1,$2,$1,NULL,$3,NULL,$4,'queued',$5,$6,NULL,NULL,'system',NULL,$7)
+		ON CONFLICT (room_id, kind) WHERE kind IN ('memory_review', 'room_summary') AND state IN ('queued', 'running')
+		DO NOTHING
+		RETURNING `+chatRoomTaskColumns,
+		arg.ID, arg.RoomID, arg.OwnerAgentID, arg.Kind, arg.Instruction, arg.ExpectedResult, meta)
+	t, err := scanChatRoomTask(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ChatRoomTask{}, false, nil
+	}
+	if err != nil {
+		return ChatRoomTask{}, false, err
+	}
+	return t, true, nil
 }
 
 func (q *Queries) GetChatRoomTask(ctx context.Context, id pgtype.UUID) (ChatRoomTask, error) {
@@ -420,6 +457,23 @@ func (q *Queries) ListChatRoomTasks(ctx context.Context, roomID pgtype.UUID, lim
 	if err != nil {
 		return nil, err
 	}
+	return scanChatRoomTasks(rows)
+}
+
+// ListVisibleChatRoomTasks excludes hidden internal maintenance tasks from
+// human-facing room responses and task lists.
+func (q *Queries) ListVisibleChatRoomTasks(ctx context.Context, roomID pgtype.UUID, limit int) ([]ChatRoomTask, error) {
+	rows, err := q.db.Query(ctx, `
+		SELECT `+chatRoomTaskColumns+` FROM chat_room_task
+		WHERE room_id = $1 AND kind NOT IN ('memory_review', 'room_summary')
+		ORDER BY created_at DESC LIMIT $2`, roomID, limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanChatRoomTasks(rows)
+}
+
+func scanChatRoomTasks(rows pgx.Rows) ([]ChatRoomTask, error) {
 	defer rows.Close()
 	var out []ChatRoomTask
 	for rows.Next() {
@@ -476,7 +530,8 @@ func (q *Queries) CountChatRoomActiveTasks(ctx context.Context, roomID pgtype.UU
 	err := q.db.QueryRow(ctx, `
 		SELECT count(*)::int FROM chat_room_task rt
 		JOIN agent_task_queue t ON t.id = rt.agent_task_id
-		WHERE rt.room_id = $1 AND t.status IN ('queued','dispatched','running')`, roomID).Scan(&n)
+		WHERE rt.room_id = $1 AND rt.kind NOT IN ('memory_review', 'room_summary')
+		  AND t.status IN ('queued','dispatched','running')`, roomID).Scan(&n)
 	return n, err
 }
 
@@ -485,7 +540,9 @@ func (q *Queries) CountChatRoomAgentActiveTasks(ctx context.Context, roomID, age
 	err := q.db.QueryRow(ctx, `
 		SELECT count(*)::int FROM chat_room_task rt
 		JOIN agent_task_queue t ON t.id = rt.agent_task_id
-		WHERE rt.room_id = $1 AND rt.owner_agent_id = $2 AND t.status IN ('queued','dispatched','running')`,
+		WHERE rt.room_id = $1 AND rt.owner_agent_id = $2
+		  AND rt.kind NOT IN ('memory_review', 'room_summary')
+		  AND t.status IN ('queued','dispatched','running')`,
 		roomID, agentID).Scan(&n)
 	return n, err
 }

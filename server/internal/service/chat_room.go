@@ -17,6 +17,32 @@ import (
 	"github.com/multica-ai/multica/server/pkg/redact"
 )
 
+const (
+	ChatRoomInternalKindMemoryReview = "memory_review"
+	ChatRoomInternalKindRoomSummary  = "room_summary"
+)
+
+// IsInternalChatRoomKind reports whether a chat_room_task kind is a hidden
+// internal maintenance task executed by the room leader's daemon runtime.
+func IsInternalChatRoomKind(kind string) bool {
+	return kind == ChatRoomInternalKindMemoryReview || kind == ChatRoomInternalKindRoomSummary
+}
+
+// IsInternalChatRoomAgentTask reports whether an agent task belongs to a
+// hidden internal chat room task, based on the enqueue-time context marker.
+func IsInternalChatRoomAgentTask(task db.AgentTaskQueue) bool {
+	if len(task.Context) == 0 {
+		return false
+	}
+	var ctx struct {
+		InternalKind string `json:"internal_kind"`
+	}
+	if err := json.Unmarshal(task.Context, &ctx); err != nil {
+		return false
+	}
+	return IsInternalChatRoomKind(ctx.InternalKind)
+}
+
 // EnqueueChatRoomTask creates the agent_task_queue row backing one group-chat
 // assignment (a chat_room_task row) and links the two. Room tasks reuse the
 // existing daemon task pipeline (claim / start / complete / fail) while keeping
@@ -52,7 +78,12 @@ func (s *TaskService) EnqueueChatRoomTask(
 		return db.AgentTaskQueue{}, ErrChatTaskAgentNoRuntime
 	}
 
-	taskContext, _ := json.Marshal(map[string]string{"chat_room_id": util.UUIDToString(room.ID)})
+	internal := IsInternalChatRoomKind(roomTask.Kind)
+	taskContextMap := map[string]string{"chat_room_id": util.UUIDToString(room.ID)}
+	if internal {
+		taskContextMap["internal_kind"] = roomTask.Kind
+	}
+	taskContext, _ := json.Marshal(taskContextMap)
 	task, err := qtx.CreateChatTask(ctx, db.CreateChatTaskParams{
 		ID:                   dbid.NewV7(),
 		AgentID:              roomTask.OwnerAgentID,
@@ -79,7 +110,13 @@ func (s *TaskService) EnqueueChatRoomTask(
 	if err := tx.Commit(ctx); err != nil {
 		return db.AgentTaskQueue{}, fmt.Errorf("commit chat room task enqueue: %w", err)
 	}
-	s.FinalizeChatTaskEnqueue(ctx, task)
+	if internal {
+		// Hidden internal maintenance tasks wake the runtime but never count
+		// as a human delegation or emit user-visible task activity events.
+		s.NotifyTaskEnqueued(ctx, task)
+	} else {
+		s.FinalizeChatTaskEnqueue(ctx, task)
+	}
 	return task, nil
 }
 
@@ -101,7 +138,8 @@ func (s *TaskService) completeChatRoomTaskTx(
 		}
 		return fmt.Errorf("load chat room task: %w", err)
 	}
-	if sessionID != "" || workDir != "" {
+	internal := IsInternalChatRoomKind(roomTask.Kind)
+	if !internal && (sessionID != "" || workDir != "") {
 		var runtimeID pgtype.UUID
 		if sessionID != "" {
 			runtimeID = task.RuntimeID
@@ -114,6 +152,20 @@ func (s *TaskService) completeChatRoomTaskTx(
 		}
 	}
 	if roomTask.State == "completed" || roomTask.State == "cancelled" {
+		return nil
+	}
+	if internal {
+		// Internal task output is consumed by the handler (apply memory ops /
+		// rolling summary) and never written as a room message.
+		if _, err := qtx.UpdateChatRoomTaskState(ctx, roomTask.ID, "completed", pgtype.UUID{}, pgtype.UUID{}); err != nil {
+			return fmt.Errorf("complete internal chat room task: %w", err)
+		}
+		slog.Info("internal chat room task completed",
+			"room_id", util.UUIDToString(roomTask.RoomID),
+			"room_task_id", util.UUIDToString(roomTask.ID),
+			"agent_task_id", util.UUIDToString(task.ID),
+			"kind", roomTask.Kind,
+		)
 		return nil
 	}
 	var payload protocol.TaskCompletedPayload

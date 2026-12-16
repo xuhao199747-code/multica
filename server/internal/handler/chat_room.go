@@ -317,7 +317,7 @@ func (h *Handler) buildChatRoomResponse(ctx context.Context, room db.ChatRoom, d
 				resp.Approvals = append(resp.Approvals, chatRoomApprovalToResponse(a))
 			}
 		}
-		if tasks, terr := h.Queries.ListChatRoomTasks(ctx, room.ID, 50); terr == nil {
+		if tasks, terr := h.Queries.ListVisibleChatRoomTasks(ctx, room.ID, 50); terr == nil {
 			resp.Tasks = make([]ChatRoomTaskResponse, 0, len(tasks))
 			for _, t := range tasks {
 				resp.Tasks = append(resp.Tasks, chatRoomTaskToResponse(t))
