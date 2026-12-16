@@ -234,13 +234,13 @@ func (h *Handler) checkAssignGuardrails(ctx context.Context, room db.ChatRoom, r
 	if root.AssignmentCount >= chatRoomMaxAssignments {
 		return fmt.Sprintf("本轮自动派发次数已达上限（%d 次）", chatRoomMaxAssignments), true
 	}
-	active, err := h.Queries.CountChatRoomActiveTasks(ctx, room.ID)
-	if err == nil && active >= chatRoomMaxConcurrentTasks {
-		return fmt.Sprintf("本群同时运行的成员任务已达上限（%d 个）", chatRoomMaxConcurrentTasks), true
-	}
 	agentActive, err := h.Queries.CountChatRoomAgentActiveTasks(ctx, room.ID, targetAgentID)
 	if err == nil && agentActive >= chatRoomMaxPerAgentTasks {
 		return "该成员在群内已有正在运行的任务", true
+	}
+	active, err := h.Queries.CountChatRoomActiveTasks(ctx, room.ID)
+	if err == nil && active >= chatRoomMaxConcurrentTasks {
+		return fmt.Sprintf("本群同时运行的成员任务已达上限（%d 个）", chatRoomMaxConcurrentTasks), true
 	}
 	return "", false
 }
@@ -292,7 +292,19 @@ func (h *Handler) chatRoomOrchestrateCompletedTask(ctx context.Context, room db.
 		return
 	}
 	isLead := uuidToString(fresh.OwnerAgentID) == uuidToString(room.LeadAgentID)
-	isFinal := fresh.Kind == "summary" || (isLead && (fresh.Kind == "root" || fresh.Kind == "reassign"))
+	hasActiveChildren := false
+	if tasks, terr := h.Queries.ListChatRoomTasks(ctx, room.ID, 100); terr == nil {
+		for _, t := range tasks {
+			if t.ID == fresh.ID || t.RootTaskID != fresh.RootTaskID {
+				continue
+			}
+			if t.State == "queued" || t.State == "running" {
+				hasActiveChildren = true
+				break
+			}
+		}
+	}
+	isFinal := fresh.Kind == "summary" || (isLead && (fresh.Kind == "root" || fresh.Kind == "reassign") && !hasActiveChildren)
 	if isFinal {
 		// Final answer of this round: notify the human only here.
 		h.publishChatRoom(protocol.EventChatRoomNotification, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
@@ -407,6 +419,9 @@ func (h *Handler) StopChatRoomTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) stopRoomTask(ctx context.Context, room db.ChatRoom, rt db.ChatRoomTask, notice string) {
+	if err := h.Queries.ResolveChatRoomApprovalsByTask(ctx, room.ID, rt.ID, "rejected"); err != nil {
+		slog.Warn("chat room: resolve approvals for stopped task failed", "room_id", uuidToString(room.ID), "task_id", uuidToString(rt.ID), "error", err)
+	}
 	if rt.AgentTaskID.Valid {
 		if _, err := h.TaskService.CancelTask(ctx, rt.AgentTaskID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			slog.Warn("chat room: cancel agent task failed", "task_id", uuidToString(rt.AgentTaskID), "error", err)
@@ -489,6 +504,9 @@ func (h *Handler) ReassignChatRoomTask(w http.ResponseWriter, r *http.Request) {
 	if _, err := h.Queries.GetChatRoomMember(r.Context(), room.ID, targetID); err != nil {
 		writeError(w, http.StatusBadRequest, "target agent is not a room member")
 		return
+	}
+	if err := h.Queries.ResolveChatRoomApprovalsByTask(r.Context(), room.ID, rt.ID, "rejected"); err != nil {
+		slog.Warn("chat room: resolve approvals for reassigned task failed", "room_id", uuidToString(room.ID), "task_id", uuidToString(rt.ID), "error", err)
 	}
 	if rt.AgentTaskID.Valid {
 		_, _ = h.TaskService.CancelTask(r.Context(), rt.AgentTaskID)
@@ -578,6 +596,18 @@ func (h *Handler) resolveChatRoomApproval(w http.ResponseWriter, r *http.Request
 	approvalID, ok := parseUUIDOrBadRequest(w, chi.URLParam(r, "approvalId"), "approval id")
 	if !ok {
 		return
+	}
+	if status == "approved" {
+		if pending, perr := h.Queries.GetChatRoomApproval(r.Context(), approvalID, room.ID); perr == nil && pending.Status == "pending" {
+			if pending.Kind == "assign" || pending.Kind == "reply" || pending.Kind == "reassign" {
+				if pending.TaskID.Valid {
+					if rt, rerr := h.Queries.GetChatRoomTask(r.Context(), pending.TaskID); rerr != nil || rt.State != "paused" {
+						writeError(w, http.StatusConflict, "approval task is no longer pending")
+						return
+					}
+				}
+			}
+		}
 	}
 	approval, err := h.Queries.ResolveChatRoomApproval(r.Context(), approvalID, room.ID, status)
 	if err != nil {
@@ -728,14 +758,34 @@ func (h *Handler) populateChatRoomClaim(ctx context.Context, task *db.AgentTaskQ
 			ctxRoom.ReplyToMessage = &v
 		}
 	}
-	// Incremental messages after the member's cursor, bounded to 80 latest.
+	// Memories + rolling summary (loaded before messages so summarized history
+	// is replaced by the summary instead of being re-sent verbatim).
+	memories, err := h.Queries.ListChatRoomMemories(ctx, room.ID)
+	if err == nil {
+		for _, m := range memories {
+			ctxRoom.Memories = append(ctxRoom.Memories, m.Text)
+		}
+		ctxRoom.MemoryCount = len(memories)
+	}
+	var summaryThrough int64
+	if summary, serr := h.Queries.GetChatRoomSummary(ctx, room.ID); serr == nil && strings.TrimSpace(summary.Content) != "" {
+		ctxRoom.Summary = summary.Content
+		ctxRoom.SummaryThroughSequence = summary.ThroughSequence
+		summaryThrough = summary.ThroughSequence
+	}
+	// Incremental messages after max(member cursor, summary coverage), bounded
+	// to the latest 80 unsummarized messages.
 	cursor := member.LastReadSequence
 	through := room.NextSequence
 	const maxMessages = 80
 	start := cursor
-	if through-cursor > maxMessages {
+	if summaryThrough > start {
+		start = summaryThrough
+	}
+	if through-start > maxMessages {
+		omittedFrom := start
 		start = through - maxMessages
-		ctxRoom.OmittedCount = int(start - cursor)
+		ctxRoom.OmittedCount = int(start - omittedFrom)
 	}
 	msgs, err := h.Queries.ListChatRoomMessagesAfter(ctx, room.ID, start, maxMessages)
 	if err != nil {
@@ -751,19 +801,6 @@ func (h *Handler) populateChatRoomClaim(ctx context.Context, task *db.AgentTaskQ
 		ctxRoom.Messages = append(ctxRoom.Messages, v)
 	}
 	_ = h.Queries.UpdateChatRoomMemberCursor(ctx, room.ID, task.AgentID, through)
-
-	// Memories + rolling summary.
-	memories, err := h.Queries.ListChatRoomMemories(ctx, room.ID)
-	if err == nil {
-		for _, m := range memories {
-			ctxRoom.Memories = append(ctxRoom.Memories, m.Text)
-		}
-		ctxRoom.MemoryCount = len(memories)
-	}
-	if summary, serr := h.Queries.GetChatRoomSummary(ctx, room.ID); serr == nil && strings.TrimSpace(summary.Content) != "" {
-		ctxRoom.Summary = summary.Content
-		ctxRoom.SummaryThroughSequence = summary.ThroughSequence
-	}
 	// Parallel active agents (other than this one).
 	if tasks, terr := h.Queries.ListChatRoomTasks(ctx, room.ID, 50); terr == nil {
 		for _, t := range tasks {

@@ -1,0 +1,1220 @@
+package handler
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/daemon"
+	"github.com/multica-ai/multica/server/internal/events"
+	"github.com/multica-ai/multica/server/internal/testutil"
+	db "github.com/multica-ai/multica/server/pkg/db/generated"
+	"github.com/multica-ai/multica/server/pkg/llm"
+	"github.com/multica-ai/multica/server/pkg/protocol"
+)
+
+// ---- Fixtures ----
+
+type chatRoomTestFixture struct {
+	RoomID   string
+	SquadID  string
+	LeadID   string
+	LeadName string
+	Members  []string
+	Names    map[string]string
+}
+
+func uniqueRoomName(prefix string) string {
+	return fmt.Sprintf("%s-%s", prefix, uuid.NewString()[:8])
+}
+
+func cleanupRoomRows(t *testing.T, roomID string) {
+	t.Helper()
+	t.Cleanup(func() {
+		ctx := context.Background()
+		testPool.Exec(ctx, `DELETE FROM agent_task_queue WHERE id IN (
+			SELECT agent_task_id FROM chat_room_task WHERE room_id = $1 AND agent_task_id IS NOT NULL
+		)`, roomID)
+		for _, table := range []string{
+			"chat_room_approval", "chat_room_summary", "chat_room_memory",
+			"chat_room_message", "chat_room_task", "chat_room_member",
+		} {
+			testPool.Exec(ctx, `DELETE FROM `+table+` WHERE room_id = $1`, roomID)
+		}
+		testPool.Exec(ctx, `DELETE FROM chat_room WHERE id = $1`, roomID)
+	})
+}
+
+func createRoomTestAgent(t *testing.T, name string) string {
+	t.Helper()
+	return createHandlerTestAgent(t, uniqueRoomName(name), []byte("[]"))
+}
+
+func createRoomTestSquad(t *testing.T, leaderID string, memberIDs ...string) string {
+	t.Helper()
+	name := uniqueRoomName("Squad")
+	squadID := dbfx.Insert(t, "squad", testutil.Cols{
+		"workspace_id": testWorkspaceID,
+		"name":         name,
+		"description":  "",
+		"leader_id":    leaderID,
+		"creator_id":   testUserID,
+	})
+	for _, memberID := range memberIDs {
+		dbfx.InsertNoID(t, "squad_member", testutil.Cols{
+			"squad_id":    squadID,
+			"member_type": "agent",
+			"member_id":   memberID,
+			"role":        "",
+		}, "squad_id = $1 AND member_type = 'agent' AND member_id = $2", squadID, memberID)
+	}
+	return squadID
+}
+
+func callChatRoomHandler(t *testing.T, fn http.HandlerFunc, method, path string, body any, params map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := newRequest(method, path, body)
+	if len(params) > 0 {
+		rctx := chi.NewRouteContext()
+		for k, v := range params {
+			rctx.URLParams.Add(k, v)
+		}
+		req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+	}
+	req = withChatTestWorkspaceCtx(t, req)
+	w := httptest.NewRecorder()
+	fn(w, req)
+	return w
+}
+
+func callAgentRoomHandler(t *testing.T, fn http.HandlerFunc, method, path string, body any, taskID string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := newRequest(method, path, body)
+	req.Header.Set("X-Actor-Source", "task_token")
+	req.Header.Set("X-Task-ID", taskID)
+	req = withChatTestWorkspaceCtx(t, req)
+	w := httptest.NewRecorder()
+	fn(w, req)
+	return w
+}
+
+func createRoomViaHandler(t *testing.T, squadID, projectID string) ChatRoomResponse {
+	t.Helper()
+	body := map[string]any{"squad_id": squadID}
+	if projectID != "" {
+		body["project_id"] = projectID
+	}
+	w := callChatRoomHandler(t, testHandler.CreateChatRoom, http.MethodPost, "/api/chat/rooms", body, nil)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("CreateChatRoom: expected 201, got %d: %s", w.Code, w.Body.String())
+	}
+	var room ChatRoomResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &room); err != nil {
+		t.Fatalf("decode room: %v", err)
+	}
+	cleanupRoomRows(t, room.ID)
+	return room
+}
+
+func newChatRoomTestFixture(t *testing.T, projectID string, extraMembers int) chatRoomTestFixture {
+	t.Helper()
+	requireDB(t)
+	leadID := createRoomTestAgent(t, "RoomLead")
+	memberIDs := make([]string, 0, extraMembers)
+	for i := 0; i < extraMembers; i++ {
+		memberIDs = append(memberIDs, createRoomTestAgent(t, fmt.Sprintf("RoomMember%d", i+1)))
+	}
+	squadID := createRoomTestSquad(t, leadID, memberIDs...)
+	room := createRoomViaHandler(t, squadID, projectID)
+	names := map[string]string{}
+	all := append([]string{leadID}, memberIDs...)
+	for _, id := range all {
+		agent, err := testHandler.Queries.GetAgent(context.Background(), parseUUID(id))
+		if err != nil {
+			t.Fatalf("load agent: %v", err)
+		}
+		names[id] = agent.Name
+	}
+	return chatRoomTestFixture{
+		RoomID:   room.ID,
+		SquadID:  squadID,
+		LeadID:   leadID,
+		LeadName: names[leadID],
+		Members:  append([]string{leadID}, memberIDs...),
+		Names:    names,
+	}
+}
+
+func getChatRoomDetail(t *testing.T, roomID string) ChatRoomResponse {
+	t.Helper()
+	w := callChatRoomHandler(t, testHandler.GetChatRoom, http.MethodGet, "/api/chat/rooms/"+roomID, nil, map[string]string{"roomId": roomID})
+	if w.Code != http.StatusOK {
+		t.Fatalf("GetChatRoom: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var room ChatRoomResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &room); err != nil {
+		t.Fatalf("decode room: %v", err)
+	}
+	return room
+}
+
+func sendRoomMessage(t *testing.T, roomID, content string) (ChatRoomMessageResponse, []ChatRoomTaskResponse) {
+	t.Helper()
+	w := callChatRoomHandler(t, testHandler.SendChatRoomMessage, http.MethodPost, "/api/chat/rooms/"+roomID+"/messages",
+		map[string]any{"content": content}, map[string]string{"roomId": roomID})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("SendChatRoomMessage: expected 201, got %d: %s", w.Code, w.Body.String())
+	}
+	var out struct {
+		Message ChatRoomMessageResponse `json:"message"`
+		Tasks   []ChatRoomTaskResponse  `json:"tasks"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode send room message: %v", err)
+	}
+	return out.Message, out.Tasks
+}
+
+func claimNextRoomTask(t *testing.T, runtimeID string) *AgentTaskResponse {
+	t.Helper()
+	req := newOwnerDaemonRequest(http.MethodPost, "/api/daemon/runtimes/"+runtimeID+"/claim", nil)
+	req = withURLParam(req, "runtimeId", runtimeID)
+	w := httptest.NewRecorder()
+	testHandler.ClaimTaskByRuntime(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("ClaimTaskByRuntime: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var out struct {
+		Task *AgentTaskResponse `json:"task"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode claim: %v", err)
+	}
+	if out.Task == nil {
+		t.Fatalf("no task claimed: %s", w.Body.String())
+	}
+	return out.Task
+}
+
+func startRoomAgentTask(t *testing.T, taskID string) {
+	t.Helper()
+	req := withURLParam(newOwnerDaemonRequest(http.MethodPost, "/start", nil), "taskId", taskID)
+	testutil.Call(t, testHandler.StartTask, req).Want(http.StatusOK)
+}
+
+func completeRoomAgentTask(t *testing.T, taskID, output, sessionID string) {
+	t.Helper()
+	req := withURLParam(newOwnerDaemonRequest(http.MethodPost, "/complete", map[string]any{
+		"output": output, "session_id": sessionID,
+	}), "taskId", taskID)
+	testutil.Call(t, testHandler.CompleteTask, req).Want(http.StatusOK)
+}
+
+func roomMessages(t *testing.T, roomID string) []db.ChatRoomMessage {
+	t.Helper()
+	w := callChatRoomHandler(t, testHandler.ListChatRoomMessages, http.MethodGet, "/api/chat/rooms/"+roomID+"/messages", nil, map[string]string{"roomId": roomID})
+	if w.Code != http.StatusOK {
+		t.Fatalf("ListChatRoomMessages: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var out struct {
+		Messages []ChatRoomMessageResponse `json:"messages"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode messages: %v", err)
+	}
+	rows, err := testHandler.Queries.ListChatRoomMessagesAfter(context.Background(), parseUUID(roomID), 0, 500)
+	if err != nil {
+		t.Fatalf("load room messages: %v", err)
+	}
+	_ = out
+	return rows
+}
+
+func roomTaskByID(t *testing.T, taskID string) db.ChatRoomTask {
+	t.Helper()
+	task, err := testHandler.Queries.GetChatRoomTask(context.Background(), parseUUID(taskID))
+	if err != nil {
+		t.Fatalf("load room task %s: %v", taskID, err)
+	}
+	return task
+}
+
+// ---- Acceptance 1 & 7: create snapshot, manual sync, member add/remove ----
+
+func TestChatRoomDB_CreateSnapshotAndMemberSync(t *testing.T) {
+	requireDB(t)
+	leadID := createRoomTestAgent(t, "SnapshotLead")
+	a1 := createRoomTestAgent(t, "SnapshotA1")
+	a2 := createRoomTestAgent(t, "SnapshotA2")
+	squadID := createRoomTestSquad(t, leadID, a1)
+	projectID := createChatProjectTestProject(t, testWorkspaceID, "Room Project", "项目群上下文")
+	room := createRoomViaHandler(t, squadID, projectID)
+	if room.ProjectID == nil || *room.ProjectID != projectID {
+		t.Fatalf("room project = %v, want %s", room.ProjectID, projectID)
+	}
+	if len(room.Members) != 2 {
+		t.Fatalf("snapshot members = %d, want leader + 1 agent: %+v", len(room.Members), room.Members)
+	}
+	roles := map[string]string{}
+	for _, m := range room.Members {
+		roles[m.AgentID] = m.Role
+	}
+	if roles[leadID] != "leader" || roles[a1] != "member" {
+		t.Fatalf("snapshot roles = %+v", roles)
+	}
+	if _, ok := roles[a2]; ok {
+		t.Fatal("agent added to squad after room creation must not auto-join")
+	}
+
+	// Add a2 to the squad after creation: room stays unchanged until manual sync.
+	dbfx.InsertNoID(t, "squad_member", testutil.Cols{
+		"squad_id": squadID, "member_type": "agent", "member_id": a2, "role": "",
+	}, "squad_id = $1 AND member_type = 'agent' AND member_id = $2", squadID, a2)
+	room = getChatRoomDetail(t, room.ID)
+	if len(room.Members) != 2 {
+		t.Fatalf("room auto-synced squad change: %+v", room.Members)
+	}
+	w := callChatRoomHandler(t, testHandler.SyncChatRoomMembers, http.MethodPost, "/api/chat/rooms/"+room.ID+"/sync-squad", nil, map[string]string{"roomId": room.ID})
+	if w.Code != http.StatusOK {
+		t.Fatalf("SyncChatRoomMembers: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	room = getChatRoomDetail(t, room.ID)
+	if len(room.Members) != 3 {
+		t.Fatalf("after sync members = %d, want 3", len(room.Members))
+	}
+	// Remove a1, re-add via members endpoint, and refuse removing the leader.
+	w = callChatRoomHandler(t, testHandler.RemoveChatRoomMember, http.MethodDelete, "/api/chat/rooms/"+room.ID+"/members/"+a1, nil,
+		map[string]string{"roomId": room.ID, "agentId": a1})
+	if w.Code != http.StatusOK {
+		t.Fatalf("RemoveChatRoomMember: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	w = callChatRoomHandler(t, testHandler.RemoveChatRoomMember, http.MethodDelete, "/api/chat/rooms/"+room.ID+"/members/"+leadID, nil,
+		map[string]string{"roomId": room.ID, "agentId": leadID})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("removing leader: expected 400, got %d", w.Code)
+	}
+	w = callChatRoomHandler(t, testHandler.AddChatRoomMember, http.MethodPost, "/api/chat/rooms/"+room.ID+"/members",
+		map[string]any{"agent_id": a1}, map[string]string{"roomId": room.ID})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("AddChatRoomMember: expected 201, got %d: %s", w.Code, w.Body.String())
+	}
+	room = getChatRoomDetail(t, room.ID)
+	if len(room.Members) != 3 {
+		t.Fatalf("after re-add members = %d, want 3", len(room.Members))
+	}
+}
+
+// ---- Acceptance 2: routing without @ -> lead; @member -> target; @all -> all ----
+
+func TestChatRoomDB_RoutingMentions(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 2)
+	a1, a2 := fx.Members[1], fx.Members[2]
+
+	// Plain message -> leader first.
+	_, tasks := sendRoomMessage(t, fx.RoomID, "大家好，帮我看看进度")
+	if len(tasks) != 1 || tasks[0].OwnerAgentID != fx.LeadID {
+		t.Fatalf("plain message tasks = %+v, want only leader %s", tasks, fx.LeadID)
+	}
+	if tasks[0].AgentTaskID == "" {
+		t.Fatal("root task was not linked to an agent task")
+	}
+
+	// @member -> only that member.
+	_, tasks = sendRoomMessage(t, fx.RoomID, "@"+fx.Names[a1]+" 请查一下资料")
+	if len(tasks) != 1 || tasks[0].OwnerAgentID != a1 {
+		t.Fatalf("@member tasks = %+v, want only %s", tasks, a1)
+	}
+
+	// @all -> every available member.
+	_, tasks = sendRoomMessage(t, fx.RoomID, "@all 大家各自说一句")
+	if len(tasks) != 3 {
+		t.Fatalf("@all created %d tasks, want 3", len(tasks))
+	}
+	owners := map[string]bool{}
+	for _, task := range tasks {
+		owners[task.OwnerAgentID] = true
+	}
+	if !owners[fx.LeadID] || !owners[a1] || !owners[a2] {
+		t.Fatalf("@all owners = %+v, want all 3", owners)
+	}
+	// Messages have monotonically increasing sequences.
+	msgs := roomMessages(t, fx.RoomID)
+	for i := 1; i < len(msgs); i++ {
+		if msgs[i].Sequence <= msgs[i-1].Sequence {
+			t.Fatalf("sequences not increasing: %d then %d", msgs[i-1].Sequence, msgs[i].Sequence)
+		}
+	}
+}
+
+// ---- Acceptance 3 & 6: assign -> result -> wake lead -> summary complete ----
+
+func TestChatRoomDB_AssignResultWakeLeaderAndComplete(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 1)
+	a1 := fx.Members[1]
+	runtimeID := handlerTestRuntimeID(t)
+
+	var notesMu sync.Mutex
+	var notifications []events.Event
+	testHandler.Bus.Subscribe(protocol.EventChatRoomNotification, func(e events.Event) {
+		notesMu.Lock()
+		notifications = append(notifications, e)
+		notesMu.Unlock()
+	})
+
+	_, tasks := sendRoomMessage(t, fx.RoomID, "请帮我完成调研")
+	if len(tasks) != 1 || tasks[0].OwnerAgentID != fx.LeadID {
+		t.Fatalf("root task = %+v", tasks)
+	}
+	leadTask := claimNextRoomTask(t, runtimeID)
+	if leadTask.ChatRoom == nil {
+		t.Fatal("claim response missing chat_room context")
+	}
+	if leadTask.ChatRoom.RoomID != fx.RoomID || !leadTask.ChatRoom.IsLeader || leadTask.ChatRoom.Role != "leader" {
+		t.Fatalf("unexpected room context: %+v", leadTask.ChatRoom)
+	}
+	if leadTask.ChatRoom.Instruction != "请帮我完成调研" || len(leadTask.ChatRoom.Members) != 2 {
+		t.Fatalf("assignment/roster missing in claim context: %+v", leadTask.ChatRoom)
+	}
+	if len(leadTask.ChatRoom.Messages) == 0 || leadTask.ChatRoom.Messages[0].Content != "请帮我完成调研" {
+		t.Fatalf("incremental messages missing in claim context: %+v", leadTask.ChatRoom.Messages)
+	}
+	// Feed the real claim payload into the daemon prompt builder: the room
+	// context must render the group prompt and commands end to end.
+	claimJSON, _ := json.Marshal(leadTask)
+	var daemonTask daemon.Task
+	if err := json.Unmarshal(claimJSON, &daemonTask); err != nil {
+		t.Fatalf("decode claim payload into daemon Task: %v", err)
+	}
+	if daemonTask.ChatRoom == nil {
+		t.Fatal("daemon Task lost chat_room context from claim JSON")
+	}
+	prompt := daemon.BuildPrompt(daemonTask, "claude")
+	for _, want := range []string{
+		"group chat room", "请帮我完成调研", "multica room assign", "multica room result", "multica room reply",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("daemon room prompt missing %q:\n%s", want, prompt)
+		}
+	}
+	// Room tasks must never carry a 1:1 chat_session_id (no bleed into private chat).
+	var roomChatSessionID *string
+	if err := testPool.QueryRow(context.Background(), `SELECT chat_session_id::text FROM agent_task_queue WHERE id = $1`, leadTask.ID).Scan(&roomChatSessionID); err != nil {
+		t.Fatalf("read room task chat_session_id: %v", err)
+	}
+	if roomChatSessionID != nil {
+		t.Fatalf("room task leaked chat_session_id = %s", *roomChatSessionID)
+	}
+	startRoomAgentTask(t, leadTask.ID)
+
+	// Leader assigns a sub-task to member a1.
+	w := callAgentRoomHandler(t, testHandler.AgentRoomAssign, http.MethodPost, "/api/room/assign", map[string]any{
+		"agent_name": fx.Names[a1], "instruction": "调研竞品并给出三点结论", "expected_result": "三点结论",
+	}, leadTask.ID)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("AgentRoomAssign: expected 201, got %d: %s", w.Code, w.Body.String())
+	}
+	var assignOut struct {
+		Task ChatRoomTaskResponse `json:"task"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &assignOut)
+	if assignOut.Task.OwnerAgentID != a1 || assignOut.Task.AgentTaskID == "" {
+		t.Fatalf("assignment task = %+v", assignOut.Task)
+	}
+	if msgs := roomMessages(t, fx.RoomID); func() bool {
+		for _, m := range msgs {
+			if m.MessageKind == "assignment" && strings.Contains(m.Content, "调研竞品") {
+				return true
+			}
+		}
+		return false
+	}() == false {
+		t.Fatalf("assignment is not visible in room messages: %+v", msgs)
+	}
+
+	// Leader ends its turn after delegating (it is waiting for the member).
+	completeRoomAgentTask(t, leadTask.ID, "已派给成员 A1，等待结果", "sess-lead-root")
+	// Lead root completion with an active child must NOT emit a final notification.
+	notesMu.Lock()
+	if len(notifications) != 0 {
+		t.Fatalf("lead completion while child is active emitted notification: %+v", notifications)
+	}
+	notesMu.Unlock()
+
+	// Member claims, starts and explicitly publishes its result.
+	memberTask := claimNextRoomTask(t, runtimeID)
+	if memberTask.ChatRoom == nil || memberTask.ChatRoom.TaskKind != "assignment" || memberTask.ChatRoom.Instruction != "调研竞品并给出三点结论" {
+		t.Fatalf("member claim context = %+v", memberTask.ChatRoom)
+	}
+	startRoomAgentTask(t, memberTask.ID)
+	w = callAgentRoomHandler(t, testHandler.AgentRoomResult, http.MethodPost, "/api/room/result",
+		map[string]any{"content": "A1 调研结论：方案甲可行"}, memberTask.ID)
+	if w.Code != http.StatusOK {
+		t.Fatalf("AgentRoomResult: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	// Daemon completion after explicit result must not duplicate the message.
+	completeRoomAgentTask(t, memberTask.ID, "A1 调研结论：方案甲可行", "sess-member-a1")
+	count := 0
+	for _, m := range roomMessages(t, fx.RoomID) {
+		if strings.Contains(m.Content, "A1 调研结论：方案甲可行") {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("result message appears %d times, want 1", count)
+	}
+	// A summary task for the leader must be queued with the member result.
+	var summaryTaskID string
+	if err := testPool.QueryRow(context.Background(), `
+		SELECT id FROM chat_room_task WHERE room_id = $1 AND kind = 'summary' AND owner_agent_id = $2 ORDER BY created_at DESC LIMIT 1
+	`, fx.RoomID, fx.LeadID).Scan(&summaryTaskID); err != nil {
+		t.Fatalf("lead summary task not created: %v", err)
+	}
+	summaryTask := roomTaskByID(t, summaryTaskID)
+	if !strings.Contains(summaryTask.Instruction, "A1 调研结论：方案甲可行") || !summaryTask.AgentTaskID.Valid {
+		t.Fatalf("summary task = %+v", summaryTask)
+	}
+
+	// Leader claims and completes the summary turn via daemon complete.
+	summaryAgentTask := claimNextRoomTask(t, runtimeID)
+	if summaryAgentTask.ChatRoom == nil || summaryAgentTask.ChatRoom.TaskKind != "summary" {
+		t.Fatalf("summary claim context = %+v", summaryAgentTask.ChatRoom)
+	}
+	if !strings.Contains(summaryAgentTask.ChatRoom.Instruction, "A1 调研结论：方案甲可行") {
+		t.Fatalf("summary prompt missing member result: %q", summaryAgentTask.ChatRoom.Instruction)
+	}
+	startRoomAgentTask(t, summaryAgentTask.ID)
+	completeRoomAgentTask(t, summaryAgentTask.ID, "最终汇总：采用方案甲", "sess-lead-sum")
+	foundFinal := false
+	for _, m := range roomMessages(t, fx.RoomID) {
+		if strings.Contains(m.Content, "最终汇总：采用方案甲") {
+			foundFinal = true
+		}
+	}
+	if !foundFinal {
+		t.Fatalf("final summary message not written to room: %+v", roomMessages(t, fx.RoomID))
+	}
+	// The final summary must emit exactly one human-facing notification.
+	notesMu.Lock()
+	if len(notifications) == 0 {
+		notesMu.Unlock()
+		t.Fatal("final summary notification was not published")
+	}
+	if len(notifications) != 1 {
+		notesMu.Unlock()
+		t.Fatalf("expected exactly 1 notification, got %d", len(notifications))
+	}
+	payload, _ := notifications[0].Payload.(map[string]any)
+	notesMu.Unlock()
+	if payload["kind"] != "final_summary" {
+		t.Fatalf("unexpected notification payload: %#v", payload)
+	}
+	// Member resume pointer is stored per room+agent, independent from 1:1 chat.
+	member, err := testHandler.Queries.GetChatRoomMember(context.Background(), parseUUID(fx.RoomID), parseUUID(a1))
+	if err != nil {
+		t.Fatalf("load room member: %v", err)
+	}
+	if !member.SessionID.Valid || member.SessionID.String != "sess-member-a1" {
+		t.Fatalf("member room session pointer = %+v, want sess-member-a1", member.SessionID)
+	}
+}
+
+// ---- Acceptance 3 & 6: guardrails -> approval card -> approve/reject ----
+
+func TestChatRoomDB_GuardrailsAndApprovals(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 2)
+	a1, a2 := fx.Members[1], fx.Members[2]
+	runtimeID := handlerTestRuntimeID(t)
+
+	_, tasks := sendRoomMessage(t, fx.RoomID, "开始工作")
+	leadTask := claimNextRoomTask(t, runtimeID)
+	if leadTask.ID == "" || len(tasks) != 1 {
+		t.Fatal("setup lead task failed")
+	}
+	startRoomAgentTask(t, leadTask.ID)
+
+	// 1) concurrent / per-agent guardrail: assign a1 (ok), then a1 again (per-agent max 1).
+	w := callAgentRoomHandler(t, testHandler.AgentRoomAssign, http.MethodPost, "/api/room/assign",
+		map[string]any{"agent_name": fx.Names[a1], "instruction": "子任务一"}, leadTask.ID)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("first assign: expected 201, got %d: %s", w.Code, w.Body.String())
+	}
+	w = callAgentRoomHandler(t, testHandler.AgentRoomAssign, http.MethodPost, "/api/room/assign",
+		map[string]any{"agent_name": fx.Names[a1], "instruction": "子任务二"}, leadTask.ID)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("per-agent guard: expected 202 approval, got %d: %s", w.Code, w.Body.String())
+	}
+	var pausedOut struct {
+		Status   string                   `json:"status"`
+		Approval ChatRoomApprovalResponse `json:"approval"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &pausedOut)
+	if pausedOut.Status != "paused" || pausedOut.Approval.Kind != "assign" || pausedOut.Approval.Status != "pending" {
+		t.Fatalf("approval response = %+v", pausedOut)
+	}
+	if !strings.Contains(pausedOut.Approval.Summary, "已有正在运行的任务") {
+		t.Fatalf("expected per-agent reason, got %q", pausedOut.Approval.Summary)
+	}
+	// Approval card is visible in the room as message_kind=approval.
+	foundCard := false
+	for _, m := range roomMessages(t, fx.RoomID) {
+		if m.MessageKind == "approval" && strings.Contains(string(m.Metadata), pausedOut.Approval.ID) {
+			foundCard = true
+		}
+	}
+	if !foundCard {
+		t.Fatal("approval card message missing in room")
+	}
+	// Reject -> paused task cancelled, no new agent task enqueued.
+	pausedTask := roomTaskByID(t, pausedOut.Approval.TaskID)
+	if pausedTask.State != "paused" {
+		t.Fatalf("paused task state = %s", pausedTask.State)
+	}
+	w = callChatRoomHandler(t, testHandler.RejectChatRoomApproval, http.MethodPost,
+		"/api/chat/rooms/"+fx.RoomID+"/approvals/"+pausedOut.Approval.ID+"/reject", nil,
+		map[string]string{"roomId": fx.RoomID, "approvalId": pausedOut.Approval.ID})
+	if w.Code != http.StatusOK {
+		t.Fatalf("reject approval: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	pausedTask = roomTaskByID(t, pausedOut.Approval.TaskID)
+	if pausedTask.State != "cancelled" {
+		t.Fatalf("rejected paused task state = %s, want cancelled", pausedTask.State)
+	}
+	// Approving a rejected approval returns 404 and creates nothing.
+	w = callChatRoomHandler(t, testHandler.ApproveChatRoomApproval, http.MethodPost,
+		"/api/chat/rooms/"+fx.RoomID+"/approvals/"+pausedOut.Approval.ID+"/approve", nil,
+		map[string]string{"roomId": fx.RoomID, "approvalId": pausedOut.Approval.ID})
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("approve rejected approval: expected 404, got %d", w.Code)
+	}
+
+	// 2) room concurrency limit 2: lead running + a1 queued = 2; assign a2 -> approval, approve -> enqueued.
+	w = callAgentRoomHandler(t, testHandler.AgentRoomAssign, http.MethodPost, "/api/room/assign",
+		map[string]any{"agent_name": fx.Names[a2], "instruction": "子任务二"}, leadTask.ID)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("room concurrency guard: expected 202, got %d: %s", w.Code, w.Body.String())
+	}
+	var concurrencyOut struct {
+		Approval ChatRoomApprovalResponse `json:"approval"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &concurrencyOut)
+	if !strings.Contains(concurrencyOut.Approval.Summary, "同时运行的成员任务已达上限") {
+		t.Fatalf("expected room concurrency reason, got %q", concurrencyOut.Approval.Summary)
+	}
+	w = callChatRoomHandler(t, testHandler.ApproveChatRoomApproval, http.MethodPost,
+		"/api/chat/rooms/"+fx.RoomID+"/approvals/"+concurrencyOut.Approval.ID+"/approve", nil,
+		map[string]string{"roomId": fx.RoomID, "approvalId": concurrencyOut.Approval.ID})
+	if w.Code != http.StatusOK {
+		t.Fatalf("approve concurrency: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	approvedTask := roomTaskByID(t, concurrencyOut.Approval.TaskID)
+	if approvedTask.State != "queued" || !approvedTask.AgentTaskID.Valid {
+		t.Fatalf("approved task = %+v, want queued with agent task", approvedTask)
+	}
+
+	// 3) root assignment count limit 8.
+	root, err := testHandler.Queries.GetChatRoomTask(context.Background(), parseUUID(tasks[0].RootTaskID))
+	if err != nil {
+		t.Fatalf("load root task: %v", err)
+	}
+	if _, err := testPool.Exec(context.Background(), `UPDATE chat_room_task SET assignment_count = 8 WHERE id = $1`, root.ID); err != nil {
+		t.Fatalf("set assignment_count: %v", err)
+	}
+	w = callAgentRoomHandler(t, testHandler.AgentRoomAssign, http.MethodPost, "/api/room/assign",
+		map[string]any{"agent_name": fx.Names[a2], "instruction": "第九次派发"}, leadTask.ID)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("dispatch limit: expected 202, got %d: %s", w.Code, w.Body.String())
+	}
+	var limitOut struct {
+		Approval ChatRoomApprovalResponse `json:"approval"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &limitOut)
+	if !strings.Contains(limitOut.Approval.Summary, "上限（8 次）") {
+		t.Fatalf("expected assignment limit reason, got %q", limitOut.Approval.Summary)
+	}
+
+	// Close this room's active tasks so the shared test runtime only has the
+	// next room's tasks to claim (ClaimTaskByRuntime claims across the runtime).
+	w = callChatRoomHandler(t, testHandler.StopAllChatRoomTasks, http.MethodPost, "/api/chat/rooms/"+fx.RoomID+"/stop-all", nil, map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusOK {
+		t.Fatalf("StopAllChatRoomTasks cleanup: %d %s", w.Code, w.Body.String())
+	}
+
+	// 4) reply limit 2 per request.
+	fx2 := newChatRoomTestFixture(t, "", 2)
+	b1, b2 := fx2.Members[1], fx2.Members[2]
+	_, _ = sendRoomMessage(t, fx2.RoomID, "开始追问测试")
+	leadTask2 := claimNextRoomTask(t, runtimeID)
+	startRoomAgentTask(t, leadTask2.ID)
+	for i := 0; i < 2; i++ {
+		w = callAgentRoomHandler(t, testHandler.AgentRoomReply, http.MethodPost, "/api/room/reply",
+			map[string]any{"agent_name": fx2.Names[b1], "content": fmt.Sprintf("追问 %d", i+1)}, leadTask2.ID)
+		if w.Code != http.StatusCreated {
+			t.Fatalf("reply %d: expected 201, got %d: %s", i+1, w.Code, w.Body.String())
+		}
+	}
+	w = callAgentRoomHandler(t, testHandler.AgentRoomReply, http.MethodPost, "/api/room/reply",
+		map[string]any{"agent_name": fx2.Names[b2], "content": "第三条追问"}, leadTask2.ID)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("reply limit: expected 202, got %d: %s", w.Code, w.Body.String())
+	}
+	var replyOut struct {
+		Approval ChatRoomApprovalResponse `json:"approval"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &replyOut)
+	if replyOut.Approval.Kind != "reply" || !strings.Contains(replyOut.Approval.Summary, "追问次数已达上限") {
+		t.Fatalf("reply approval = %+v", replyOut.Approval)
+	}
+	w = callChatRoomHandler(t, testHandler.ApproveChatRoomApproval, http.MethodPost,
+		"/api/chat/rooms/"+fx2.RoomID+"/approvals/"+replyOut.Approval.ID+"/approve", nil,
+		map[string]string{"roomId": fx2.RoomID, "approvalId": replyOut.Approval.ID})
+	if w.Code != http.StatusOK {
+		t.Fatalf("approve reply: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	approvedReply := roomTaskByID(t, replyOut.Approval.TaskID)
+	if approvedReply.State != "queued" || !approvedReply.AgentTaskID.Valid {
+		t.Fatalf("approved reply task = %+v", approvedReply)
+	}
+
+	// 5) memory limits 32 entries / 500 chars.
+	for i := 0; i < chatRoomMaxMemories; i++ {
+		if _, err := testHandler.Queries.CreateChatRoomMemory(context.Background(), db.CreateChatRoomMemoryParams{
+			ID: parseUUID(uuid.NewString()), RoomID: parseUUID(fx2.RoomID), Text: fmt.Sprintf("事实 %d", i), Origin: "automatic",
+		}); err != nil {
+			t.Fatalf("seed memory %d: %v", i, err)
+		}
+	}
+	w = callAgentRoomHandler(t, testHandler.AgentRoomRemember, http.MethodPost, "/api/room/remember",
+		map[string]any{"text": "第 33 条记忆"}, leadTask2.ID)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("memory count limit: expected 202, got %d: %s", w.Code, w.Body.String())
+	}
+	var memOut struct {
+		Approval ChatRoomApprovalResponse `json:"approval"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &memOut)
+	if memOut.Approval.Kind != "remember" || !strings.Contains(memOut.Approval.Summary, "群记忆已达上限") {
+		t.Fatalf("memory approval = %+v", memOut.Approval)
+	}
+	w = callChatRoomHandler(t, testHandler.ApproveChatRoomApproval, http.MethodPost,
+		"/api/chat/rooms/"+fx2.RoomID+"/approvals/"+memOut.Approval.ID+"/approve", nil,
+		map[string]string{"roomId": fx2.RoomID, "approvalId": memOut.Approval.ID})
+	if w.Code != http.StatusOK {
+		t.Fatalf("approve memory count: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	memories, _ := testHandler.Queries.ListChatRoomMemories(context.Background(), parseUUID(fx2.RoomID))
+	if len(memories) != chatRoomMaxMemories+1 {
+		t.Fatalf("memories after approval = %d, want %d", len(memories), chatRoomMaxMemories+1)
+	}
+	// Over 500 chars triggers a remember approval too.
+	longText := strings.Repeat("长", chatRoomMaxMemoryChars+10)
+	w = callAgentRoomHandler(t, testHandler.AgentRoomRemember, http.MethodPost, "/api/room/remember",
+		map[string]any{"text": longText}, leadTask2.ID)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("memory length limit: expected 202, got %d: %s", w.Code, w.Body.String())
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &memOut)
+	w = callChatRoomHandler(t, testHandler.ApproveChatRoomApproval, http.MethodPost,
+		"/api/chat/rooms/"+fx2.RoomID+"/approvals/"+memOut.Approval.ID+"/approve", nil,
+		map[string]string{"roomId": fx2.RoomID, "approvalId": memOut.Approval.ID})
+	if w.Code != http.StatusOK {
+		t.Fatalf("approve long memory: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	memories, _ = testHandler.Queries.ListChatRoomMemories(context.Background(), parseUUID(fx2.RoomID))
+	truncated := false
+	for _, m := range memories {
+		if strings.HasPrefix(m.Text, "长长长") {
+			if len([]rune(m.Text)) != chatRoomMaxMemoryChars {
+				t.Fatalf("approved long memory length = %d, want %d", len([]rune(m.Text)), chatRoomMaxMemoryChars)
+			}
+			truncated = true
+		}
+	}
+	if !truncated {
+		t.Fatal("approved long memory was not stored/truncated to 500 chars")
+	}
+}
+
+// ---- Acceptance 6: stop / stop-all / reassign + pending approval cleanup ----
+
+func TestChatRoomDB_StopStopAllReassign(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 2)
+	a1, a2 := fx.Members[1], fx.Members[2]
+	runtimeID := handlerTestRuntimeID(t)
+
+	// Single stop.
+	_, tasks := sendRoomMessage(t, fx.RoomID, "@"+fx.Names[a1]+" 任务一")
+	if len(tasks) != 1 {
+		t.Fatalf("expected 1 task, got %d", len(tasks))
+	}
+	_, agentTaskID := taskAgentIDs(t, tasks[0].ID)
+	w := callChatRoomHandler(t, testHandler.StopChatRoomTask, http.MethodPost, "/api/chat/rooms/"+fx.RoomID+"/tasks/"+tasks[0].ID+"/stop",
+		nil, map[string]string{"roomId": fx.RoomID, "taskId": tasks[0].ID})
+	if w.Code != http.StatusOK {
+		t.Fatalf("StopChatRoomTask: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if got := roomTaskByID(t, tasks[0].ID).State; got != "cancelled" {
+		t.Fatalf("stopped room task state = %s", got)
+	}
+	var agentStatus string
+	testPool.QueryRow(context.Background(), `SELECT status FROM agent_task_queue WHERE id = $1`, agentTaskID).Scan(&agentStatus)
+	if agentStatus != "cancelled" {
+		t.Fatalf("stopped agent task status = %s, want cancelled", agentStatus)
+	}
+
+	// Create a paused approval, then stop-all must close both tasks and approval.
+	_, _ = sendRoomMessage(t, fx.RoomID, "开始一个请求")
+	leadTask := claimNextRoomTask(t, runtimeID)
+	startRoomAgentTask(t, leadTask.ID)
+	w = callAgentRoomHandler(t, testHandler.AgentRoomAssign, http.MethodPost, "/api/room/assign",
+		map[string]any{"agent_name": fx.Names[a1], "instruction": "子任务"}, leadTask.ID)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("assign: %d %s", w.Code, w.Body.String())
+	}
+	w = callAgentRoomHandler(t, testHandler.AgentRoomAssign, http.MethodPost, "/api/room/assign",
+		map[string]any{"agent_name": fx.Names[a1], "instruction": "另一个子任务"}, leadTask.ID)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("expected paused approval, got %d: %s", w.Code, w.Body.String())
+	}
+	var paused struct {
+		Approval ChatRoomApprovalResponse `json:"approval"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &paused)
+	w = callChatRoomHandler(t, testHandler.StopAllChatRoomTasks, http.MethodPost, "/api/chat/rooms/"+fx.RoomID+"/stop-all", nil, map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusOK {
+		t.Fatalf("StopAllChatRoomTasks: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	approval, err := testHandler.Queries.GetChatRoomApproval(context.Background(), parseUUID(paused.Approval.ID), parseUUID(fx.RoomID))
+	if err != nil {
+		t.Fatalf("load approval: %v", err)
+	}
+	if approval.Status != "rejected" {
+		t.Fatalf("stop-all left pending approval status = %s, want rejected", approval.Status)
+	}
+	if got := roomTaskByID(t, paused.Approval.TaskID).State; got != "cancelled" {
+		t.Fatalf("paused task after stop-all = %s, want cancelled", got)
+	}
+	// Approving after stop-all must be refused (no stale action card).
+	w = callChatRoomHandler(t, testHandler.ApproveChatRoomApproval, http.MethodPost,
+		"/api/chat/rooms/"+fx.RoomID+"/approvals/"+paused.Approval.ID+"/approve", nil,
+		map[string]string{"roomId": fx.RoomID, "approvalId": paused.Approval.ID})
+	if w.Code != http.StatusNotFound && w.Code != http.StatusConflict {
+		t.Fatalf("approve stopped approval: expected 404/409, got %d", w.Code)
+	}
+
+	// Reassign: old task cancelled, new reassign task queued for target agent.
+	_, tasks = sendRoomMessage(t, fx.RoomID, "需要重新指派")
+	oldTaskID := tasks[0].ID
+	w = callChatRoomHandler(t, testHandler.ReassignChatRoomTask, http.MethodPost,
+		"/api/chat/rooms/"+fx.RoomID+"/tasks/"+oldTaskID+"/reassign", map[string]any{"agent_id": a2},
+		map[string]string{"roomId": fx.RoomID, "taskId": oldTaskID})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("ReassignChatRoomTask: expected 201, got %d: %s", w.Code, w.Body.String())
+	}
+	var reassigned ChatRoomTaskResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &reassigned)
+	if reassigned.Kind != "reassign" || reassigned.OwnerAgentID != a2 || reassigned.AgentTaskID == "" || reassigned.State != "queued" {
+		t.Fatalf("reassigned task = %+v", reassigned)
+	}
+	if got := roomTaskByID(t, oldTaskID).State; got != "cancelled" {
+		t.Fatalf("old task after reassign = %s, want cancelled", got)
+	}
+}
+
+func taskAgentIDs(t *testing.T, roomTaskID string) (string, string) {
+	t.Helper()
+	rt := roomTaskByID(t, roomTaskID)
+	if !rt.AgentTaskID.Valid {
+		t.Fatalf("room task %s has no agent task", roomTaskID)
+	}
+	return roomTaskID, uuidToString(rt.AgentTaskID)
+}
+
+// ---- Acceptance 5: memory manual protection + real LLM HTTP review/summary ----
+
+func stubRoomLLM(t *testing.T, content string) (*httptest.Server, *int, *string) {
+	t.Helper()
+	var mu sync.Mutex
+	calls := 0
+	lastPath := ""
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		lastPath = r.Method + " " + r.URL.Path
+		mu.Unlock()
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		body := `{"id":"cmpl-room","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":` + jsonString(content) + `},"finish_reason":"stop"}]}`
+		_, _ = io.WriteString(w, body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &calls, &lastPath
+}
+
+func withRoomStubLLM(t *testing.T, srv *httptest.Server) {
+	t.Helper()
+	prev := testHandler.LLM
+	testHandler.LLM = llm.New(llm.Config{APIKey: "test-key", BaseURL: srv.URL})
+	t.Cleanup(func() { testHandler.LLM = prev })
+}
+
+func TestChatRoomDB_MemoryAutoReviewProtectsManualAndUsesRealHTTP(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 0)
+	ctx := context.Background()
+	roomUUID := parseUUID(fx.RoomID)
+	// One automatic memory, one manual memory (human created).
+	_, _ = sendRoomMessage(t, fx.RoomID, "项目使用 Go 语言，人工规则：回答要简洁")
+	auto1, err := testHandler.Queries.CreateChatRoomMemory(ctx, db.CreateChatRoomMemoryParams{
+		ID: parseUUID(uuid.NewString()), RoomID: roomUUID, Text: "项目使用 Go 语言", Origin: "automatic",
+	})
+	if err != nil {
+		t.Fatalf("seed auto memory: %v", err)
+	}
+	auto2, err := testHandler.Queries.CreateChatRoomMemory(ctx, db.CreateChatRoomMemoryParams{
+		ID: parseUUID(uuid.NewString()), RoomID: roomUUID, Text: "过期事实", Origin: "automatic",
+	})
+	if err != nil {
+		t.Fatalf("seed auto memory 2: %v", err)
+	}
+	w := callChatRoomHandler(t, testHandler.CreateChatRoomMemory, http.MethodPost, "/api/chat/rooms/"+fx.RoomID+"/memories",
+		map[string]any{"text": "人工规则：回答要简洁"}, map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create manual memory: %d %s", w.Code, w.Body.String())
+	}
+	var manual ChatRoomMemoryResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &manual)
+	if !manual.Protected || manual.Origin != "manual" {
+		t.Fatalf("manual memory flags = %+v", manual)
+	}
+	// Attempt to overwrite/delete the manual memory through automatic ops plus
+	// normal auto update/forget/add; must only apply to unprotected rows.
+	ops := map[string]any{
+		"add":    []map[string]string{{"text": "新增自动事实"}},
+		"update": []map[string]string{{"id": uuidToString(auto1.ID), "text": "项目使用 Go 1.26"}, {"id": manual.ID, "text": "被篡改的人工规则"}},
+		"forget": []map[string]string{{"id": uuidToString(auto2.ID)}, {"id": manual.ID}},
+	}
+	opsJSON, _ := json.Marshal(ops)
+	srv, calls, lastPath := stubRoomLLM(t, string(opsJSON))
+	withRoomStubLLM(t, srv)
+	if err := testHandler.runChatRoomMemoryReview(ctx, roomUUID); err != nil {
+		t.Fatalf("runChatRoomMemoryReview: %v", err)
+	}
+	if *calls == 0 || !strings.Contains(*lastPath, "/chat/completions") {
+		t.Fatalf("LLM client did not make a real HTTP chat-completions call: calls=%d path=%q", *calls, *lastPath)
+	}
+	memories, err := testHandler.Queries.ListChatRoomMemories(ctx, roomUUID)
+	if err != nil {
+		t.Fatalf("list memories: %v", err)
+	}
+	byText := map[string]db.ChatRoomMemory{}
+	for _, m := range memories {
+		byText[m.Text] = m
+	}
+	if _, ok := byText["被篡改的人工规则"]; ok {
+		t.Fatal("automatic review overwrote a manual memory")
+	}
+	if _, ok := byText["人工规则：回答要简洁"]; !ok {
+		t.Fatal("automatic review deleted a manual memory")
+	}
+	if _, ok := byText["项目使用 Go 1.26"]; !ok {
+		t.Fatal("automatic review did not update the automatic memory")
+	}
+	if _, ok := byText["过期事实"]; ok {
+		t.Fatal("automatic review did not forget the outdated automatic memory")
+	}
+	if _, ok := byText["新增自动事实"]; !ok {
+		t.Fatal("automatic review did not add the new memory")
+	}
+	// Agent forget on a protected memory is rejected as well.
+	_, tasks := sendRoomMessage(t, fx.RoomID, "开始")
+	leadTask := claimNextRoomTask(t, handlerTestRuntimeID(t))
+	startRoomAgentTask(t, leadTask.ID)
+	_ = tasks
+	w = callAgentRoomHandler(t, testHandler.AgentRoomForget, http.MethodPost, "/api/room/forget",
+		map[string]any{"memory_id": manual.ID}, leadTask.ID)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("agent forget protected memory: expected 403, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestChatRoomDB_SummaryAndContextKeepsMemories(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 0)
+	ctx := context.Background()
+	roomUUID := parseUUID(fx.RoomID)
+	// Seed 45 messages so summarization has old history to compress.
+	for i := 0; i < 45; i++ {
+		seq, err := testHandler.Queries.NextChatRoomSequence(ctx, roomUUID)
+		if err != nil {
+			t.Fatalf("allocate seq: %v", err)
+		}
+		if _, err := testHandler.Queries.CreateChatRoomMessage(ctx, db.CreateChatRoomMessageParams{
+			ID: parseUUID(uuid.NewString()), RoomID: roomUUID, Sequence: seq,
+			SenderType: "member", SenderID: parseUUID(testUserID), Content: fmt.Sprintf("旧消息 %d", seq), MessageKind: "message",
+		}); err != nil {
+			t.Fatalf("seed message %d: %v", i, err)
+		}
+	}
+	if _, err := testHandler.Queries.CreateChatRoomMemory(ctx, db.CreateChatRoomMemoryParams{
+		ID: parseUUID(uuid.NewString()), RoomID: roomUUID, Text: "项目使用 Go 语言", Origin: "automatic",
+	}); err != nil {
+		t.Fatalf("seed memory: %v", err)
+	}
+	srv, calls, _ := stubRoomLLM(t, "旧历史摘要（1-25）：只作参考，不执行旧请求")
+	withRoomStubLLM(t, srv)
+	if err := testHandler.chatRoomMaybeSummarize(ctx, roomUUID); err != nil {
+		t.Fatalf("chatRoomMaybeSummarize: %v", err)
+	}
+	if *calls == 0 {
+		t.Fatal("summary did not hit the LLM HTTP upstream")
+	}
+	summary, err := testHandler.Queries.GetChatRoomSummary(ctx, roomUUID)
+	if err != nil {
+		t.Fatalf("load summary: %v", err)
+	}
+	if summary.ThroughSequence != 25 || !strings.Contains(summary.Content, "旧历史摘要") {
+		t.Fatalf("summary = %+v, want through 25", summary)
+	}
+	// New turn claim must carry summary + memories while still scoping messages.
+	_, tasks := sendRoomMessage(t, fx.RoomID, "继续处理新任务")
+	if len(tasks) != 1 {
+		t.Fatalf("send new message tasks = %d", len(tasks))
+	}
+	claim := claimNextRoomTask(t, handlerTestRuntimeID(t))
+	if claim.ChatRoom == nil {
+		t.Fatal("claim missing room context")
+	}
+	if !strings.Contains(claim.ChatRoom.Summary, "旧历史摘要") {
+		t.Fatalf("claim context lost rolling summary: %q", claim.ChatRoom.Summary)
+	}
+	foundMemory := false
+	for _, m := range claim.ChatRoom.Memories {
+		if m == "项目使用 Go 语言" {
+			foundMemory = true
+		}
+	}
+	if !foundMemory {
+		t.Fatalf("claim context lost shared memories after compression: %+v", claim.ChatRoom.Memories)
+	}
+	if len(claim.ChatRoom.Messages) == 0 || claim.ChatRoom.Messages[len(claim.ChatRoom.Messages)-1].Content != "继续处理新任务" {
+		t.Fatalf("claim context incremental messages wrong: %+v", claim.ChatRoom.Messages)
+	}
+	if len(claim.ChatRoom.Messages) > 80 {
+		t.Fatalf("claim context dumped full history: %d messages", len(claim.ChatRoom.Messages))
+	}
+	if claim.ChatRoom.MemoryCount != 1 || claim.ChatRoom.MemoryLimit != 32 {
+		t.Fatalf("memory metadata = %d/%d", claim.ChatRoom.MemoryCount, claim.ChatRoom.MemoryLimit)
+	}
+	// Daemon prompt built from the claim payload must carry both the rolling
+	// summary warning and the shared memory block after compression.
+	claimJSON, _ := json.Marshal(claim)
+	var daemonTask daemon.Task
+	if err := json.Unmarshal(claimJSON, &daemonTask); err != nil {
+		t.Fatalf("decode summary claim into daemon Task: %v", err)
+	}
+	prompt := daemon.BuildPrompt(daemonTask, "claude")
+	for _, want := range []string{"<room_memories>", "项目使用 Go 语言", "Do NOT execute old requests", "旧历史摘要", "继续处理新任务"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("compressed room prompt missing %q:\n%s", want, prompt)
+		}
+	}
+}
+
+// ---- Acceptance 7: project context inherited by room task claim ----
+
+func TestChatRoomDB_ProjectContextInherited(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	projectID := createChatProjectTestProject(t, testWorkspaceID, "Room Context Project", "群聊继承的项目描述")
+	const repoURL = "https://github.com/example/room-project-repo"
+	if _, err := testPool.Exec(ctx, `
+		INSERT INTO project_resource (project_id, workspace_id, resource_type, resource_ref, label, position)
+		VALUES ($1, $2, 'github_repo', $3::jsonb, 'Room repository', 0)
+	`, projectID, testWorkspaceID, `{"url":"`+repoURL+`","ref":"main"}`); err != nil {
+		t.Fatalf("create project resource: %v", err)
+	}
+	fx := newChatRoomTestFixture(t, projectID, 0)
+	_, tasks := sendRoomMessage(t, fx.RoomID, "看下项目上下文")
+	if len(tasks) != 1 {
+		t.Fatalf("send tasks = %d", len(tasks))
+	}
+	claim := claimNextRoomTask(t, handlerTestRuntimeID(t))
+	if claim.ProjectID != projectID {
+		t.Fatalf("claim project_id = %q, want %s", claim.ProjectID, projectID)
+	}
+	if claim.ProjectTitle != "Room Context Project" || claim.ProjectDescription != "群聊继承的项目描述" {
+		t.Fatalf("claim project title/description = %q / %q", claim.ProjectTitle, claim.ProjectDescription)
+	}
+	foundResource := false
+	for _, r := range claim.ProjectResources {
+		if r.ResourceType == "github_repo" {
+			foundResource = true
+		}
+	}
+	if !foundResource {
+		t.Fatalf("claim missing project resources: %+v", claim.ProjectResources)
+	}
+	foundRepo := false
+	for _, r := range claim.Repos {
+		if r.URL == repoURL {
+			foundRepo = true
+		}
+	}
+	if !foundRepo {
+		t.Fatalf("claim repos missing project repo: %+v", claim.Repos)
+	}
+}
+
+// ---- Acceptance 7: workspace deletion cleans room tables ----
+
+func TestChatRoomDB_WorkspaceDeleteCleansRooms(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	slug := "handler-tests-chat-room-delete-" + uuid.NewString()[:8]
+	_, _ = testPool.Exec(ctx, `DELETE FROM workspace WHERE slug = $1`, slug)
+	var wsID string
+	if err := testPool.QueryRow(ctx, `
+		INSERT INTO workspace (name, slug, description) VALUES ('Room Delete WS', $1, '') RETURNING id
+	`, slug).Scan(&wsID); err != nil {
+		t.Fatalf("create workspace: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM workspace WHERE id = $1`, wsID)
+	})
+	if _, err := testPool.Exec(ctx, `INSERT INTO member (workspace_id, user_id, role) VALUES ($1, $2, 'owner')`, wsID, testUserID); err != nil {
+		t.Fatalf("create member: %v", err)
+	}
+	var runtimeID string
+	if err := testPool.QueryRow(ctx, `
+		INSERT INTO agent_runtime (workspace_id, daemon_id, name, runtime_mode, provider, status, device_info, metadata, last_seen_at)
+		VALUES ($1, NULL, 'Room Delete Runtime', 'cloud', 'isolated_test', 'online', '', '{}'::jsonb, now())
+		RETURNING id
+	`, wsID).Scan(&runtimeID); err != nil {
+		t.Fatalf("create runtime: %v", err)
+	}
+	var agentID string
+	if err := testPool.QueryRow(ctx, `
+		INSERT INTO agent (workspace_id, name, description, runtime_mode, runtime_config, runtime_id, visibility, max_concurrent_tasks, owner_id)
+		VALUES ($1, 'Room Delete Agent', '', 'cloud', '{}'::jsonb, $2, 'workspace', 1, $3)
+		RETURNING id
+	`, wsID, runtimeID, testUserID).Scan(&agentID); err != nil {
+		t.Fatalf("create agent: %v", err)
+	}
+	var roomID string
+	if err := testPool.QueryRow(ctx, `
+		INSERT INTO chat_room (workspace_id, creator_id, lead_agent_id, title)
+		VALUES ($1, $2, $3, 'Delete me') RETURNING id
+	`, wsID, testUserID, agentID).Scan(&roomID); err != nil {
+		t.Fatalf("create room: %v", err)
+	}
+	if _, err := testPool.Exec(ctx, `
+		INSERT INTO chat_room_member (room_id, agent_id, role) VALUES ($1, $2, 'leader');
+	`, roomID, agentID); err != nil {
+		t.Fatalf("seed room member: %v", err)
+	}
+	if _, err := testPool.Exec(ctx, `INSERT INTO chat_room_message (room_id, sequence, sender_type, content) VALUES ($1, 1, 'member', 'hello')`, roomID); err != nil {
+		t.Fatalf("seed message: %v", err)
+	}
+	if _, err := testPool.Exec(ctx, `INSERT INTO chat_room_memory (room_id, text) VALUES ($1, 'fact')`, roomID); err != nil {
+		t.Fatalf("seed memory: %v", err)
+	}
+	if _, err := testPool.Exec(ctx, `INSERT INTO chat_room_summary (room_id, content) VALUES ($1, 'sum')`, roomID); err != nil {
+		t.Fatalf("seed summary: %v", err)
+	}
+	if _, err := testPool.Exec(ctx, `INSERT INTO chat_room_task (room_id, root_task_id, owner_agent_id) VALUES ($1, gen_random_uuid(), $2)`, roomID, agentID); err != nil {
+		t.Fatalf("seed task: %v", err)
+	}
+	if _, err := testPool.Exec(ctx, `INSERT INTO chat_room_approval (room_id, kind, summary) VALUES ($1, 'assign', 'x')`, roomID); err != nil {
+		t.Fatalf("seed approval: %v", err)
+	}
+	// Do not inject the global test workspace member context here: DeleteWorkspace
+	// resolves its workspace from the URL param when no mechanism context exists.
+	req := withURLParam(newRequest(http.MethodDelete, "/api/workspaces/"+wsID, nil), "id", wsID)
+	w := httptest.NewRecorder()
+	testHandler.DeleteWorkspace(w, req)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("DeleteWorkspace: expected 204, got %d: %s", w.Code, w.Body.String())
+	}
+	for _, table := range []string{
+		"chat_room", "chat_room_member", "chat_room_message", "chat_room_task",
+		"chat_room_memory", "chat_room_summary", "chat_room_approval",
+	} {
+		var n int
+		col := "workspace_id"
+		arg := wsID
+		if table != "chat_room" {
+			col = "room_id"
+			arg = roomID
+		}
+		if err := testPool.QueryRow(ctx, `SELECT count(*) FROM `+table+` WHERE `+col+` = $1`, arg).Scan(&n); err != nil {
+			t.Fatalf("count %s: %v", table, err)
+		}
+		if n != 0 {
+			t.Fatalf("%s still has %d row(s) after workspace delete", table, n)
+		}
+	}
+}
+
+var _ = pgtype.UUID{}
+
+func TestChatRoomDB_HumanMemoryCRUD(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 0)
+	w := callChatRoomHandler(t, testHandler.CreateChatRoomMemory, http.MethodPost, "/api/chat/rooms/"+fx.RoomID+"/memories",
+		map[string]any{"text": "初始人工记忆"}, map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create memory: expected 201, got %d: %s", w.Code, w.Body.String())
+	}
+	var created ChatRoomMemoryResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &created)
+	w = callChatRoomHandler(t, testHandler.UpdateChatRoomMemory, http.MethodPatch, "/api/chat/rooms/"+fx.RoomID+"/memories/"+created.ID,
+		map[string]any{"text": "大王改过的记忆"}, map[string]string{"roomId": fx.RoomID, "memoryId": created.ID})
+	if w.Code != http.StatusOK {
+		t.Fatalf("update memory: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var updated ChatRoomMemoryResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &updated)
+	if updated.Text != "大王改过的记忆" || !updated.Protected {
+		t.Fatalf("updated memory = %+v", updated)
+	}
+	w = callChatRoomHandler(t, testHandler.ListChatRoomMemories, http.MethodGet, "/api/chat/rooms/"+fx.RoomID+"/memories", nil, map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "大王改过的记忆") {
+		t.Fatalf("list memories: %d %s", w.Code, w.Body.String())
+	}
+	w = callChatRoomHandler(t, testHandler.DeleteChatRoomMemory, http.MethodDelete, "/api/chat/rooms/"+fx.RoomID+"/memories/"+created.ID, nil,
+		map[string]string{"roomId": fx.RoomID, "memoryId": created.ID})
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("delete memory: expected 204, got %d: %s", w.Code, w.Body.String())
+	}
+	for _, text := range []string{"记忆一", "记忆二"} {
+		w = callChatRoomHandler(t, testHandler.CreateChatRoomMemory, http.MethodPost, "/api/chat/rooms/"+fx.RoomID+"/memories",
+			map[string]any{"text": text}, map[string]string{"roomId": fx.RoomID})
+		if w.Code != http.StatusCreated {
+			t.Fatalf("create memory %q: %d", text, w.Code)
+		}
+	}
+	w = callChatRoomHandler(t, testHandler.ClearChatRoomMemories, http.MethodDelete, "/api/chat/rooms/"+fx.RoomID+"/memories", nil, map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("clear memories: expected 204, got %d: %s", w.Code, w.Body.String())
+	}
+	memories, err := testHandler.Queries.ListChatRoomMemories(context.Background(), parseUUID(fx.RoomID))
+	if err != nil {
+		t.Fatalf("list memories: %v", err)
+	}
+	if len(memories) != 0 {
+		t.Fatalf("memories after clear = %d, want 0", len(memories))
+	}
+}

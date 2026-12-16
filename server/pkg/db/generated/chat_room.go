@@ -666,6 +666,16 @@ func (q *Queries) ListChatRoomApprovals(ctx context.Context, roomID pgtype.UUID,
 	return out, rows.Err()
 }
 
+// ResolveChatRoomApprovalsByTask closes any pending approvals attached to a
+// room task that was cancelled/stopped/reassigned, so no stale confirmation
+// card remains actionable in the room.
+func (q *Queries) ResolveChatRoomApprovalsByTask(ctx context.Context, roomID, taskID pgtype.UUID, status string) error {
+	_, err := q.db.Exec(ctx, `
+		UPDATE chat_room_approval SET status = $3, resolved_at = now()
+		WHERE room_id = $1 AND task_id = $2 AND status = 'pending'`, roomID, taskID, status)
+	return err
+}
+
 func (q *Queries) ResolveChatRoomApproval(ctx context.Context, id, roomID pgtype.UUID, status string) (ChatRoomApproval, error) {
 	return scanChatRoomApproval(q.db.QueryRow(ctx, `
 		UPDATE chat_room_approval SET status = $3, resolved_at = now()

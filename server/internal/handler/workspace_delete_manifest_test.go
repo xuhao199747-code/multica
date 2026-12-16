@@ -55,6 +55,13 @@ var workspaceDeletionManifest = map[string]workspaceDeleteAction{
 	"chat_message":                       workspaceDelete,
 	"chat_pinned_agent":                  workspaceDelete,
 	"chat_session":                       workspaceDelete,
+	"chat_room":                          workspaceDelete,
+	"chat_room_approval":                 workspaceDelete,
+	"chat_room_member":                   workspaceDelete,
+	"chat_room_memory":                   workspaceDelete,
+	"chat_room_message":                  workspaceDelete,
+	"chat_room_summary":                  workspaceDelete,
+	"chat_room_task":                     workspaceDelete,
 	"chat_submission_receipt":            workspaceDelete,
 	"chat_wakeup":                        workspaceDelete,
 	"cli_login_code":                     workspaceDeleteKeep, // Account-scoped one-time login codes; account deletion removes them.

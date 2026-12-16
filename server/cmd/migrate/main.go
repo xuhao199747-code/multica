@@ -481,6 +481,11 @@ var concurrentIndexCleanups = map[string]string{
 	"482_agent_task_queue_telemetry_started_index":              "idx_agent_task_queue_telemetry_started",
 	"484_issue_triage_state_index":                              "idx_issue_triage_state",
 	"537_issue_duplicate_of_index":                              "idx_issue_duplicate_of",
+	"833_chat_room_member_room_idx":                             "idx_chat_room_member_room",
+	"834_chat_room_message_room_seq_idx":                        "idx_chat_room_message_room_seq",
+	"835_chat_room_task_room_idx":                               "idx_chat_room_task_room",
+	"836_chat_room_task_agent_task_idx":                         "idx_chat_room_task_agent_task",
+	"837_chat_room_memory_room_idx":                             "idx_chat_room_memory_room",
 }
 
 // concurrentDownIndexCleanups covers every migration whose down direction
