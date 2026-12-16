@@ -1371,3 +1371,104 @@ func TestChatRoomDB_HumanMemoryCRUD(t *testing.T) {
 		t.Fatalf("memories after clear = %d, want 0", len(memories))
 	}
 }
+
+func TestChatRoomDB_StopAllWritesSingleSystemMessage(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 2)
+	a1, a2 := fx.Members[1], fx.Members[2]
+	// Queue five active root tasks (mix of @member and default leader routing).
+	for i, content := range []string{
+		"@" + fx.Names[a1] + " 任务一",
+		"任务二",
+		"@" + fx.Names[a2] + " 任务三",
+		"@" + fx.Names[a1] + " 任务四",
+		"任务五",
+	} {
+		_, tasks := sendRoomMessage(t, fx.RoomID, content)
+		if len(tasks) != 1 {
+			t.Fatalf("message %d created %d tasks, want 1", i+1, len(tasks))
+		}
+	}
+	room := getChatRoomDetail(t, fx.RoomID)
+	if room.ActiveTasks != 5 {
+		t.Fatalf("setup active_tasks = %d, want 5", room.ActiveTasks)
+	}
+	w := callChatRoomHandler(t, testHandler.StopAllChatRoomTasks, http.MethodPost,
+		"/api/chat/rooms/"+fx.RoomID+"/stop-all", nil, map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusOK {
+		t.Fatalf("StopAllChatRoomTasks: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var out struct {
+		Stopped int              `json:"stopped"`
+		Room    ChatRoomResponse `json:"room"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode stop-all response: %v", err)
+	}
+	if out.Stopped != 5 {
+		t.Fatalf("stopped = %d, want 5", out.Stopped)
+	}
+	const notice = "已一键全停本轮所有任务。"
+	noticeCount := 0
+	for _, m := range roomMessages(t, fx.RoomID) {
+		if m.SenderType == "system" && m.Content == notice {
+			noticeCount++
+		}
+	}
+	if noticeCount != 1 {
+		t.Fatalf("stop-all wrote %d %q system messages, want exactly 1", noticeCount, notice)
+	}
+	for _, task := range out.Room.Tasks {
+		if task.State != "cancelled" {
+			t.Fatalf("task %s state after stop-all = %s, want cancelled", task.ID, task.State)
+		}
+	}
+	assertNoPendingRoomApprovals(t, fx.RoomID)
+}
+
+func TestChatRoomDB_HumanAtAllBypassesAutoDispatchGuardrails(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 2)
+	a1, a2 := fx.Members[1], fx.Members[2]
+
+	// Fill the room to the auto-dispatch concurrency ceiling (2 active tasks).
+	_, tasks := sendRoomMessage(t, fx.RoomID, "@"+fx.Names[a1]+" 任务一")
+	if len(tasks) != 1 {
+		t.Fatalf("first human @member tasks = %d", len(tasks))
+	}
+	_, tasks = sendRoomMessage(t, fx.RoomID, "@"+fx.Names[a2]+" 任务二")
+	if len(tasks) != 1 {
+		t.Fatalf("second human @member tasks = %d", len(tasks))
+	}
+	if room := getChatRoomDetail(t, fx.RoomID); room.ActiveTasks != 2 {
+		t.Fatalf("setup active_tasks = %d, want 2", room.ActiveTasks)
+	}
+	// Human @all must wake every available member even above the agent
+	// auto-dispatch guardrails, and must not create happen approval cards.
+	_, tasks = sendRoomMessage(t, fx.RoomID, "@all 大家各自回答")
+	if len(tasks) != 3 {
+		t.Fatalf("human @all created %d tasks, want 3 (must bypass auto-dispatch guardrails)", len(tasks))
+	}
+	owners := map[string]bool{}
+	for _, task := range tasks {
+		if task.State != "queued" {
+			t.Fatalf("@all task state = %s, want queued", task.State)
+		}
+		owners[task.OwnerAgentID] = true
+	}
+	for _, id := range fx.Members {
+		if !owners[id] {
+			t.Fatalf("@all missed member %s: owners=%+v", id, owners)
+		}
+	}
+	assertNoPendingRoomApprovals(t, fx.RoomID)
+	room := getChatRoomDetail(t, fx.RoomID)
+	if room.ActiveTasks != 5 {
+		t.Fatalf("active_tasks after human @all = %d, want 5", room.ActiveTasks)
+	}
+	for _, task := range room.Tasks {
+		if task.State == "paused" {
+			t.Fatalf("human @all produced a paused task: %+v", task)
+		}
+	}
+}

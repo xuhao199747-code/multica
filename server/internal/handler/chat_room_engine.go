@@ -427,7 +427,23 @@ func (h *Handler) closeRoomApprovalsForTaskTree(ctx context.Context, roomID, tas
 	}
 }
 
-func (h *Handler) stopRoomTask(ctx context.Context, room db.ChatRoom, rt db.ChatRoomTask, notice string) {
+func (h *Handler) postRoomSystemMessage(ctx context.Context, room db.ChatRoom, content string) {
+	seq, err := h.Queries.NextChatRoomSequence(ctx, room.ID)
+	if err != nil {
+		return
+	}
+	msg, err := h.Queries.CreateChatRoomMessage(ctx, db.CreateChatRoomMessageParams{
+		ID: dbid.NewV7(), RoomID: room.ID, Sequence: seq, SenderType: "system",
+		Content: content, MessageKind: "system",
+	})
+	if err == nil {
+		h.publishChatRoom(protocol.EventChatRoomMessage, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
+			"room_id": uuidToString(room.ID), "message": chatRoomMessageToResponse(msg),
+		})
+	}
+}
+
+func (h *Handler) stopRoomTaskWithoutNotice(ctx context.Context, room db.ChatRoom, rt db.ChatRoomTask) {
 	h.closeRoomApprovalsForTaskTree(ctx, room.ID, rt.ID, "stop")
 	if rt.AgentTaskID.Valid {
 		if _, err := h.TaskService.CancelTask(ctx, rt.AgentTaskID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
@@ -435,19 +451,11 @@ func (h *Handler) stopRoomTask(ctx context.Context, room db.ChatRoom, rt db.Chat
 		}
 	}
 	_, _ = h.Queries.UpdateChatRoomTaskState(ctx, rt.ID, "cancelled", pgtype.UUID{}, pgtype.UUID{})
-	seq, err := h.Queries.NextChatRoomSequence(ctx, room.ID)
-	if err != nil {
-		return
-	}
-	msg, err := h.Queries.CreateChatRoomMessage(ctx, db.CreateChatRoomMessageParams{
-		ID: dbid.NewV7(), RoomID: room.ID, Sequence: seq, SenderType: "system",
-		Content: notice, MessageKind: "system",
-	})
-	if err == nil {
-		h.publishChatRoom(protocol.EventChatRoomMessage, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
-			"room_id": uuidToString(room.ID), "message": chatRoomMessageToResponse(msg),
-		})
-	}
+}
+
+func (h *Handler) stopRoomTask(ctx context.Context, room db.ChatRoom, rt db.ChatRoomTask, notice string) {
+	h.stopRoomTaskWithoutNotice(ctx, room, rt)
+	h.postRoomSystemMessage(ctx, room, notice)
 }
 
 func (h *Handler) StopAllChatRoomTasks(w http.ResponseWriter, r *http.Request) {
@@ -468,9 +476,13 @@ func (h *Handler) StopAllChatRoomTasks(w http.ResponseWriter, r *http.Request) {
 	stopped := 0
 	for _, t := range tasks {
 		if t.State == "queued" || t.State == "running" || t.State == "paused" {
-			h.stopRoomTask(r.Context(), room, t, "已一键全停本轮所有任务。")
+			h.stopRoomTaskWithoutNotice(r.Context(), room, t)
 			stopped++
 		}
+	}
+	if stopped > 0 {
+		// One summary notice per stop-all action, never one per stopped task.
+		h.postRoomSystemMessage(r.Context(), room, "已一键全停本轮所有任务。")
 	}
 	resp, _ := h.buildChatRoomResponse(r.Context(), room, true)
 	writeJSON(w, http.StatusOK, map[string]any{"stopped": stopped, "room": resp})
