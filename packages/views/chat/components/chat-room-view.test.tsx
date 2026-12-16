@@ -12,6 +12,7 @@ const state = vi.hoisted(() => ({
   memories: [] as { id: string; room_id: string; text: string; origin: string; protected: boolean; version: number; created_at: string; updated_at: string }[],
   limit: 32,
   maxChars: 500,
+  nextSequence: 10,
 }));
 
 const mocks = vi.hoisted(() => ({
@@ -44,7 +45,7 @@ vi.mock("@multica/core/chat/rooms", () => ({
   chatRoomDetailOptions: () => ({ queryKey: ["test-room"], queryFn: async () => state.room }),
   chatRoomMessagesOptions: () => ({
     queryKey: ["test-messages"],
-    queryFn: async () => ({ messages: state.messages, next_sequence: 10 }),
+    queryFn: async () => ({ messages: state.messages, next_sequence: state.nextSequence }),
   }),
   chatRoomMemoriesOptions: () => ({
     queryKey: ["test-memories"],
@@ -134,6 +135,7 @@ beforeEach(() => {
   state.memories = [];
   state.limit = 32;
   state.maxChars = 500;
+  state.nextSequence = 10;
   for (const fn of Object.values(mocks)) fn.mockResolvedValue(undefined);
   vi.spyOn(window, "confirm").mockReturnValue(true);
 });
@@ -262,6 +264,7 @@ describe("ChatRoomView", () => {
 
   it("advances the read cursor when the room has unread messages", async () => {
     state.room = makeRoom({ unread_count: 2, next_sequence: 12 });
+    state.nextSequence = 12;
     renderRoom();
     await screen.findByText("产品小队");
     await waitFor(() => expect(markRead).toHaveBeenCalledWith(12));

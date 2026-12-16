@@ -380,7 +380,7 @@ export function ChatPage() {
             <span
               aria-label={`${room.pending_approvals} 项待审批`}
               title="有待审批事项"
-              className="rounded-full bg-warning px-1.5 text-[10px] text-white"
+              className="rounded-full bg-warning px-1.5 text-[10px] font-medium text-foreground"
             >
               {room.pending_approvals}
             </span>

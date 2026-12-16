@@ -131,11 +131,13 @@ export function ChatRoomView({
   }, [messages.length]);
 
   useEffect(() => {
-    if (!room || room.unread_count <= 0) return;
-    if (lastMarkedSequenceRef.current >= room.next_sequence) return;
-    lastMarkedSequenceRef.current = room.next_sequence;
-    markRead(room.next_sequence);
-  }, [room, markRead]);
+    if (!room) return;
+    const sequence = messagesQuery.data?.next_sequence ?? room.next_sequence;
+    if (sequence <= 0) return;
+    if (lastMarkedSequenceRef.current >= sequence) return;
+    lastMarkedSequenceRef.current = sequence;
+    markRead(sequence);
+  }, [room, messagesQuery.data?.next_sequence, markRead]);
 
   useEffect(() => {
     if (!mentionOpen) return;
