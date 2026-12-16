@@ -120,6 +120,10 @@ var routeParamsOutsideProjects = map[string]outsideProjectParam{
 	"members/{userId}":               {why: "a user", value: func(f *privateRouteFixture) string { return f.fx.UserID }},
 	"collaborators/{userId}":         {why: "a user", value: func(f *privateRouteFixture) string { return f.fx.UserID }},
 	"sessions/{sessionId}":           {why: "a chat or agent-builder session, which only its creator reaches; a hidden project drops out of its runs' context instead"},
+	"rooms/{roomId}":                 {why: "a group chat room, which only its creator reaches; its project context is resolved separately and a hidden project is not exposed"},
+	"approvals/{approvalId}":         {why: "an approval card of the caller's own group chat room"},
+	"memories/{memoryId}":            {why: "a shared memory of the caller's own group chat room"},
+	"members/{agentId}":              {why: "a member agent of the caller's own group chat room"},
 	"queued-tasks/{taskId}":          {why: "a run of the caller's own chat session"},
 	"draft-restores/{restoreId}":     {why: "a draft of the caller's own chat session"},
 	"wakeups/{wakeupId}":             {why: "a wakeup of the caller's own chat session"},
@@ -152,8 +156,10 @@ var routePrefixesNotProbed = map[string]string{
 // privateProjectRoutesNotProbed lists routes ("METHOD pattern") declaring a
 // project-scoped parameter that the probe cannot judge, each with the reason.
 var privateProjectRoutesNotProbed = map[string]string{
-	"GET /api/attachments/{id}/signed-download": "the signed URL is the credential, not a session; it is minted only by the attachment routes probed here",
-	"POST /api/projects/{id}/join":              "the workspace owner's way into a private project they cannot see; TestWorkspaceOwnerJoinsPrivateProject covers who may call it",
+	"GET /api/attachments/{id}/signed-download":             "the signed URL is the credential, not a session; it is minted only by the attachment routes probed here",
+	"POST /api/projects/{id}/join":                          "the workspace owner's way into a private project they cannot see; TestWorkspaceOwnerJoinsPrivateProject covers who may call it",
+	"POST /api/chat/rooms/{roomId}/tasks/{taskId}/stop":     "taskId is a chat_room_task of the caller's own room (creator-scoped), not an issue task inside a project",
+	"POST /api/chat/rooms/{roomId}/tasks/{taskId}/reassign": "taskId is a chat_room_task of the caller's own room (creator-scoped), not an issue task inside a project",
 }
 
 // privateRouteRequest shapes the probe for a route an empty request cannot
