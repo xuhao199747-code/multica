@@ -64,6 +64,7 @@ export interface ChatRoom {
   title: string;
   instructions: string;
   status: "active" | "archived" | string;
+  pinned: boolean;
   next_sequence: number;
   last_read_sequence: number;
   unread_count: number;

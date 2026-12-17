@@ -14,6 +14,7 @@ type ChatRoom struct {
 	Status           string             `json:"status"`
 	NextSequence     int64              `json:"next_sequence"`
 	LastReadSequence int64              `json:"last_read_sequence"`
+	PinnedAt         pgtype.Timestamptz `json:"pinned_at"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
 }

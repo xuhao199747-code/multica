@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +21,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/testutil"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
+	"github.com/multica-ai/multica/server/pkg/dbid"
 	"github.com/multica-ai/multica/server/pkg/llm"
 	"github.com/multica-ai/multica/server/pkg/protocol"
 )
@@ -2033,5 +2035,285 @@ func TestChatRoomDB_HumanAtAllBypassesAutoDispatchGuardrails(t *testing.T) {
 		if task.State == "paused" {
 			t.Fatalf("human @all produced a paused task: %+v", task)
 		}
+	}
+}
+
+// ---- DAWE-79: unread cursor / room list operations ----
+
+func insertRoomTestMessage(t *testing.T, roomID, senderType, senderID, content string) int64 {
+	t.Helper()
+	roomUUID := parseUUID(roomID)
+	seq, err := testHandler.Queries.NextChatRoomSequence(context.Background(), roomUUID)
+	if err != nil {
+		t.Fatalf("NextChatRoomSequence: %v", err)
+	}
+	sender := pgtype.UUID{}
+	if senderID != "" {
+		sender = parseUUID(senderID)
+	}
+	if _, err := testHandler.Queries.CreateChatRoomMessage(context.Background(), db.CreateChatRoomMessageParams{
+		ID: dbid.NewV7(), RoomID: roomUUID, Sequence: seq, SenderType: senderType,
+		SenderID: sender, Content: content, MessageKind: "message",
+	}); err != nil {
+		t.Fatalf("CreateChatRoomMessage: %v", err)
+	}
+	return seq
+}
+
+func listChatRoomsViaHandler(t *testing.T) []ChatRoomResponse {
+	t.Helper()
+	w := callChatRoomHandler(t, testHandler.ListChatRooms, http.MethodGet, "/api/chat/rooms", nil, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("ListChatRooms: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var out []ChatRoomResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode rooms: %v", err)
+	}
+	return out
+}
+
+func findListedRoom(t *testing.T, rooms []ChatRoomResponse, roomID string) ChatRoomResponse {
+	t.Helper()
+	for _, room := range rooms {
+		if room.ID == roomID {
+			return room
+		}
+	}
+	t.Fatalf("room %s not present in list", roomID)
+	return ChatRoomResponse{}
+}
+
+func TestChatRoomDB_DirtyReadCursorDoesNotHideNewUnread(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 0)
+	roomUUID := parseUUID(fx.RoomID)
+	if _, err := testPool.Exec(context.Background(),
+		`UPDATE chat_room SET next_sequence = 28, last_read_sequence = 100 WHERE id = $1`, roomUUID); err != nil {
+		t.Fatalf("seed dirty cursor: %v", err)
+	}
+	// A new agent message allocates sequence 29, past the dirty 100 cursor.
+	seq := insertRoomTestMessage(t, fx.RoomID, "agent", fx.LeadID, "新回复")
+	if seq != 29 {
+		t.Fatalf("new message sequence = %d, want 29", seq)
+	}
+	listed := findListedRoom(t, listChatRoomsViaHandler(t), fx.RoomID)
+	if listed.LastReadSequence != 28 {
+		t.Fatalf("listed last_read_sequence = %d, want clamped 28", listed.LastReadSequence)
+	}
+	if listed.UnreadCount != 1 {
+		t.Fatalf("listed unread_count = %d, want 1 despite dirty stored cursor", listed.UnreadCount)
+	}
+	// Human messages never count as unread for the author.
+	insertRoomTestMessage(t, fx.RoomID, "member", testUserID, "我发的")
+	listed = findListedRoom(t, listChatRoomsViaHandler(t), fx.RoomID)
+	if listed.UnreadCount != 1 {
+		t.Fatalf("unread_count after own message = %d, want 1", listed.UnreadCount)
+	}
+}
+
+func TestChatRoomDB_MarkReadClampsClearAndRecounts(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 0)
+	insertRoomTestMessage(t, fx.RoomID, "agent", fx.LeadID, "第一条回复")
+	listed := findListedRoom(t, listChatRoomsViaHandler(t), fx.RoomID)
+	if listed.UnreadCount != 1 {
+		t.Fatalf("unread_count before read = %d, want 1", listed.UnreadCount)
+	}
+
+	// Opening the room marks read with an oversized sequence; the server
+	// clamps it to next_sequence instead of storing a future cursor.
+	w := callChatRoomHandler(t, testHandler.MarkChatRoomRead, http.MethodPost,
+		"/api/chat/rooms/"+fx.RoomID+"/read", map[string]any{"sequence": 999},
+		map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusOK {
+		t.Fatalf("MarkChatRoomRead: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var readResp struct {
+		LastReadSequence int64 `json:"last_read_sequence"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &readResp); err != nil {
+		t.Fatalf("decode read response: %v", err)
+	}
+	if readResp.LastReadSequence != listed.NextSequence {
+		t.Fatalf("last_read_sequence = %d, want clamped %d", readResp.LastReadSequence, listed.NextSequence)
+	}
+	var stored int64
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT last_read_sequence FROM chat_room WHERE id = $1`, parseUUID(fx.RoomID)).Scan(&stored); err != nil {
+		t.Fatalf("load stored cursor: %v", err)
+	}
+	if stored != listed.NextSequence {
+		t.Fatalf("stored cursor = %d, want %d", stored, listed.NextSequence)
+	}
+	listed = findListedRoom(t, listChatRoomsViaHandler(t), fx.RoomID)
+	if listed.UnreadCount != 0 {
+		t.Fatalf("unread_count after read = %d, want 0", listed.UnreadCount)
+	}
+
+	// A later agent message allocates the next sequence and counts again.
+	insertRoomTestMessage(t, fx.RoomID, "agent", fx.LeadID, "第二条回复")
+	listed = findListedRoom(t, listChatRoomsViaHandler(t), fx.RoomID)
+	if listed.UnreadCount != 1 {
+		t.Fatalf("unread_count after new message = %d, want 1", listed.UnreadCount)
+	}
+	// Default mark-read (no sequence) clears to the latest sequence.
+	w = callChatRoomHandler(t, testHandler.MarkChatRoomRead, http.MethodPost,
+		"/api/chat/rooms/"+fx.RoomID+"/read", map[string]any{},
+		map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusOK {
+		t.Fatalf("MarkChatRoomRead default: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	listed = findListedRoom(t, listChatRoomsViaHandler(t), fx.RoomID)
+	if listed.UnreadCount != 0 {
+		t.Fatalf("unread_count after default read = %d, want 0", listed.UnreadCount)
+	}
+}
+
+func TestChatRoomDB_CleanedMessagesResetCursorAndRecount(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 0)
+	roomUUID := parseUUID(fx.RoomID)
+	insertRoomTestMessage(t, fx.RoomID, "agent", fx.LeadID, "旧回复")
+	// Simulate maintenance cleanup leaving a stale high-water cursor behind.
+	if _, err := testPool.Exec(context.Background(), `DELETE FROM chat_room_message WHERE room_id = $1`, roomUUID); err != nil {
+		t.Fatalf("delete messages: %v", err)
+	}
+	if _, err := testPool.Exec(context.Background(),
+		`UPDATE chat_room SET last_read_sequence = 50 WHERE id = $1`, roomUUID); err != nil {
+		t.Fatalf("seed stale cursor: %v", err)
+	}
+	w := callChatRoomHandler(t, testHandler.MarkChatRoomRead, http.MethodPost,
+		"/api/chat/rooms/"+fx.RoomID+"/read", map[string]any{"sequence": 50},
+		map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusOK {
+		t.Fatalf("MarkChatRoomRead after cleanup: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var stored int64
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT last_read_sequence FROM chat_room WHERE id = $1`, roomUUID).Scan(&stored); err != nil {
+		t.Fatalf("load cursor: %v", err)
+	}
+	var next int64
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT next_sequence FROM chat_room WHERE id = $1`, roomUUID).Scan(&next); err != nil {
+		t.Fatalf("load next: %v", err)
+	}
+	if stored != next || stored > next {
+		t.Fatalf("cursor after cleanup = %d, next_sequence = %d; cursor must be clamped", stored, next)
+	}
+	insertRoomTestMessage(t, fx.RoomID, "agent", fx.LeadID, "清理后的新回复")
+	listed := findListedRoom(t, listChatRoomsViaHandler(t), fx.RoomID)
+	if listed.UnreadCount != 1 {
+		t.Fatalf("unread_count after cleanup + new message = %d, want 1", listed.UnreadCount)
+	}
+}
+
+func TestChatRoomDB_PinArchiveLikeSessions(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 0)
+	other := createRoomViaHandler(t, fx.SquadID, "")
+	if other.ID == fx.RoomID {
+		t.Fatal("expected distinct rooms")
+	}
+	// Pin the older room; it must sort ahead of the newer one and report pinned.
+	w := callChatRoomHandler(t, testHandler.SetChatRoomPinned, http.MethodPatch,
+		"/api/chat/rooms/"+fx.RoomID+"/pin", map[string]any{"pinned": true},
+		map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusOK {
+		t.Fatalf("SetChatRoomPinned: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var pinnedRoom ChatRoomResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &pinnedRoom); err != nil {
+		t.Fatalf("decode pinned room: %v", err)
+	}
+	if !pinnedRoom.Pinned {
+		t.Fatal("SetChatRoomPinned response pinned = false, want true")
+	}
+	rooms := listChatRoomsViaHandler(t)
+	if len(rooms) == 0 || rooms[0].ID != fx.RoomID {
+		t.Fatalf("pinned room not first in list: first=%v", rooms[0].ID)
+	}
+
+	// An active room with unread counts; archiving hides it from unread but
+	// keeps it listed with status=archived and read-only.
+	insertRoomTestMessage(t, fx.RoomID, "agent", fx.LeadID, "未读回复")
+	if got := findListedRoom(t, listChatRoomsViaHandler(t), fx.RoomID); got.UnreadCount != 1 {
+		t.Fatalf("unread before archive = %d, want 1", got.UnreadCount)
+	}
+	w = callChatRoomHandler(t, testHandler.SetChatRoomArchived, http.MethodPatch,
+		"/api/chat/rooms/"+fx.RoomID+"/archive", map[string]any{"archived": true},
+		map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusOK {
+		t.Fatalf("SetChatRoomArchived: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var archived ChatRoomResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &archived); err != nil {
+		t.Fatalf("decode archived room: %v", err)
+	}
+	if archived.Status != "archived" || archived.UnreadCount != 0 {
+		t.Fatalf("archived room status=%q unread=%d, want archived/0", archived.Status, archived.UnreadCount)
+	}
+	listed := findListedRoom(t, listChatRoomsViaHandler(t), fx.RoomID)
+	if listed.Status != "archived" || listed.UnreadCount != 0 {
+		t.Fatalf("listed archived room status=%q unread=%d, want archived/0", listed.Status, listed.UnreadCount)
+	}
+	w = callChatRoomHandler(t, testHandler.SendChatRoomMessage, http.MethodPost,
+		"/api/chat/rooms/"+fx.RoomID+"/messages", map[string]any{"content": "hello"},
+		map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("send to archived room: expected 400, got %d: %s", w.Code, w.Body.String())
+	}
+	// Unarchive returns it to active; unpin clears the pinned flag.
+	w = callChatRoomHandler(t, testHandler.SetChatRoomArchived, http.MethodPatch,
+		"/api/chat/rooms/"+fx.RoomID+"/archive", map[string]any{"archived": false},
+		map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusOK {
+		t.Fatalf("unarchive: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	w = callChatRoomHandler(t, testHandler.SetChatRoomPinned, http.MethodPatch,
+		"/api/chat/rooms/"+fx.RoomID+"/pin", map[string]any{"pinned": false},
+		map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusOK {
+		t.Fatalf("unpin: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var unpinned ChatRoomResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &unpinned); err != nil {
+		t.Fatalf("decode unpinned room: %v", err)
+	}
+	if unpinned.Pinned || unpinned.Status != "active" {
+		t.Fatalf("after unarchive/unpin pinned=%v status=%q, want false/active", unpinned.Pinned, unpinned.Status)
+	}
+}
+
+func TestChatRoomDB_Migration843RepairsExistingDirtyCursors(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 0)
+	roomUUID := parseUUID(fx.RoomID)
+	if _, err := testPool.Exec(context.Background(),
+		`UPDATE chat_room SET next_sequence = 28, last_read_sequence = 100 WHERE id = $1`, roomUUID); err != nil {
+		t.Fatalf("seed dirty cursor: %v", err)
+	}
+	raw, err := os.ReadFile("../../migrations/843_chat_room_read_cursor_clamp.up.sql")
+	if err != nil {
+		t.Fatalf("read migration 843: %v", err)
+	}
+	if _, err := testPool.Exec(context.Background(), string(raw)); err != nil {
+		t.Fatalf("run migration 843: %v", err)
+	}
+	var next, lastRead int64
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT next_sequence, last_read_sequence FROM chat_room WHERE id = $1`, roomUUID,
+	).Scan(&next, &lastRead); err != nil {
+		t.Fatalf("load repaired cursor: %v", err)
+	}
+	if next != 28 || lastRead != 28 {
+		t.Fatalf("after migration 843 next=%d last_read=%d, want 28/28", next, lastRead)
+	}
+	// The next agent reply allocates sequence 29 and is unread again.
+	insertRoomTestMessage(t, fx.RoomID, "agent", fx.LeadID, "修复后的新回复")
+	listed := findListedRoom(t, listChatRoomsViaHandler(t), fx.RoomID)
+	if listed.UnreadCount != 1 || listed.LastReadSequence != 28 {
+		t.Fatalf("after repair + new message unread=%d last_read=%d, want 1/28", listed.UnreadCount, listed.LastReadSequence)
 	}
 }

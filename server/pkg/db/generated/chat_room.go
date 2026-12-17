@@ -17,14 +17,14 @@ import (
 
 const chatRoomColumns = `
 	id, workspace_id, project_id, squad_id, creator_id, lead_agent_id,
-	title, instructions, status, next_sequence, last_read_sequence,
+	title, instructions, status, next_sequence, last_read_sequence, pinned_at,
 	created_at, updated_at`
 
 func scanChatRoom(row pgx.Row) (ChatRoom, error) {
 	var r ChatRoom
 	err := row.Scan(
 		&r.ID, &r.WorkspaceID, &r.ProjectID, &r.SquadID, &r.CreatorID, &r.LeadAgentID,
-		&r.Title, &r.Instructions, &r.Status, &r.NextSequence, &r.LastReadSequence,
+		&r.Title, &r.Instructions, &r.Status, &r.NextSequence, &r.LastReadSequence, &r.PinnedAt,
 		&r.CreatedAt, &r.UpdatedAt,
 	)
 	return r, err
@@ -73,7 +73,7 @@ func (q *Queries) ListChatRoomsByCreator(ctx context.Context, workspaceID, creat
 	rows, err := q.db.Query(ctx, `
 		SELECT chat_room.id, chat_room.workspace_id, chat_room.project_id, chat_room.squad_id,
 		       chat_room.creator_id, chat_room.lead_agent_id, chat_room.title, chat_room.instructions,
-		       chat_room.status, chat_room.next_sequence, chat_room.last_read_sequence,
+		       chat_room.status, chat_room.next_sequence, chat_room.last_read_sequence, chat_room.pinned_at,
 		       chat_room.created_at, chat_room.updated_at,
 		       COALESCE(lm.content, ''),
 		       COALESCE(lm.sender_type, ''),
@@ -92,8 +92,9 @@ func (q *Queries) ListChatRoomsByCreator(ctx context.Context, workspaceID, creat
 			ORDER BY m.sequence DESC
 			LIMIT 1
 		) lm ON true
-		WHERE chat_room.workspace_id = $1 AND chat_room.creator_id = $2 AND chat_room.status = 'active'
-		ORDER BY COALESCE(lm.created_at, chat_room.updated_at) DESC, chat_room.id DESC
+		WHERE chat_room.workspace_id = $1 AND chat_room.creator_id = $2
+		ORDER BY (chat_room.pinned_at IS NOT NULL) DESC, chat_room.pinned_at DESC,
+		         COALESCE(lm.created_at, chat_room.updated_at) DESC, chat_room.id DESC
 	`, workspaceID, creatorID)
 	if err != nil {
 		return nil, err
@@ -104,7 +105,7 @@ func (q *Queries) ListChatRoomsByCreator(ctx context.Context, workspaceID, creat
 		var r ChatRoomListRow
 		if err := rows.Scan(
 			&r.ID, &r.WorkspaceID, &r.ProjectID, &r.SquadID, &r.CreatorID, &r.LeadAgentID,
-			&r.Title, &r.Instructions, &r.Status, &r.NextSequence, &r.LastReadSequence,
+			&r.Title, &r.Instructions, &r.Status, &r.NextSequence, &r.LastReadSequence, &r.PinnedAt,
 			&r.CreatedAt, &r.UpdatedAt,
 			&r.LastMessageContent, &r.LastMessageSenderType, &r.LastMessageSenderID, &r.LastMessageAt,
 			&r.MemberCount, &r.PendingApprovalCount, &r.ActiveTaskCount,
@@ -138,17 +139,62 @@ func (q *Queries) TouchChatRoom(ctx context.Context, id pgtype.UUID) error {
 	return err
 }
 
-func (q *Queries) MarkChatRoomRead(ctx context.Context, id pgtype.UUID, sequence int64) error {
-	_, err := q.db.Exec(ctx, `
-		UPDATE chat_room SET last_read_sequence = GREATEST(last_read_sequence, $2)
-		WHERE id = $1`, id, sequence)
-	return err
+// MarkChatRoomRead advances the room's read cursor without ever letting it
+// exceed the allocated sequence high-water mark (next_sequence). Clamping both
+// the incoming sequence and the stored cursor repairs dirty cursors on the
+// next write instead of preserving last_read_sequence > next_sequence.
+func (q *Queries) MarkChatRoomRead(ctx context.Context, id pgtype.UUID, sequence int64) (int64, error) {
+	var lastRead int64
+	err := q.db.QueryRow(ctx, `
+		UPDATE chat_room
+		SET last_read_sequence = GREATEST(0, LEAST(GREATEST(last_read_sequence, $2), next_sequence))
+		WHERE id = $1
+		RETURNING last_read_sequence`, id, sequence).Scan(&lastRead)
+	return lastRead, err
+}
+
+// CountChatRoomUnreadMessages counts agent/system messages after the given
+// read cursor. Human-sent messages never count as unread for their author.
+func (q *Queries) CountChatRoomUnreadMessages(ctx context.Context, roomID pgtype.UUID, afterSequence int64) (int, error) {
+	var n int
+	err := q.db.QueryRow(ctx, `
+		SELECT count(*)::int FROM chat_room_message
+		WHERE room_id = $1 AND sequence > $2 AND sender_type <> 'member'`, roomID, afterSequence).Scan(&n)
+	return n, err
+}
+
+// SetChatRoomPinned pins or unpins a room for its creator. Like the chat
+// session counterpart it deliberately does not touch updated_at, and pinning
+// an already-pinned room keeps the original pinned_at ordering.
+func (q *Queries) SetChatRoomPinned(ctx context.Context, id, workspaceID pgtype.UUID, pinned bool) (ChatRoom, error) {
+	return scanChatRoom(q.db.QueryRow(ctx, `
+		UPDATE chat_room
+		SET pinned_at = CASE WHEN $3::bool THEN COALESCE(pinned_at, now()) ELSE NULL END
+		WHERE id = $1 AND workspace_id = $2
+		RETURNING `+chatRoomColumns, id, workspaceID, pinned))
+}
+
+// SetChatRoomArchived flips a room between active and archived. Bumps
+// updated_at so an unarchived room re-sorts by activity on the active list.
+func (q *Queries) SetChatRoomArchived(ctx context.Context, id, workspaceID pgtype.UUID, archived bool) (ChatRoom, error) {
+	return scanChatRoom(q.db.QueryRow(ctx, `
+		UPDATE chat_room
+		SET status = CASE WHEN $3::bool THEN 'archived' ELSE 'active' END,
+		    updated_at = now()
+		WHERE id = $1 AND workspace_id = $2
+		RETURNING `+chatRoomColumns, id, workspaceID, archived))
 }
 
 func (q *Queries) NextChatRoomSequence(ctx context.Context, roomID pgtype.UUID) (int64, error) {
 	var seq int64
+	// Clamp any dirty read cursor to the old high-water mark while allocating
+	// the next sequence, so a new message is never swallowed by a stale
+	// cursor > next_sequence (expression reads pre-UPDATE next_sequence).
 	err := q.db.QueryRow(ctx, `
-		UPDATE chat_room SET next_sequence = next_sequence + 1, updated_at = now()
+		UPDATE chat_room
+		SET next_sequence = next_sequence + 1,
+		    last_read_sequence = LEAST(GREATEST(last_read_sequence, 0), next_sequence),
+		    updated_at = now()
 		WHERE id = $1 RETURNING next_sequence`, roomID).Scan(&seq)
 	return seq, err
 }

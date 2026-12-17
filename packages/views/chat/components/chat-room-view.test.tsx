@@ -143,6 +143,7 @@ function makeRoom(overrides: Partial<ChatRoom> = {}): ChatRoom {
     title: "产品小队",
     instructions: "",
     status: "active",
+    pinned: false,
     next_sequence: 10,
     last_read_sequence: 10,
     unread_count: 0,

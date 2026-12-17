@@ -4877,6 +4877,20 @@ export class ApiClient {
     });
   }
 
+  async setChatRoomPinned(id: string, pinned: boolean): Promise<ChatRoom> {
+    return this.fetch(`/api/chat/rooms/${id}/pin`, {
+      method: "PATCH",
+      body: JSON.stringify({ pinned }),
+    });
+  }
+
+  async setChatRoomArchived(id: string, archived: boolean): Promise<ChatRoom> {
+    return this.fetch(`/api/chat/rooms/${id}/archive`, {
+      method: "PATCH",
+      body: JSON.stringify({ archived }),
+    });
+  }
+
   async deleteChatRoom(id: string): Promise<void> {
     await this.fetch(`/api/chat/rooms/${id}`, { method: "DELETE" });
   }

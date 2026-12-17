@@ -20,7 +20,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { countUnreadChatMessages } from "@multica/core/chat/unread";
 import { inboxUnreadSummaryOptions } from "@/data/queries/inbox";
-import { chatSessionsOptions } from "@/data/queries/chat";
+import { chatRoomsOptions, chatSessionsOptions } from "@/data/queries/chat";
 
 /**
  * Unread inbox count for the tab badge.
@@ -62,9 +62,7 @@ export function useInboxUnreadCount(wsId: string | null | undefined): number {
 export function useChatUnreadMessageCount(
   wsId: string | null | undefined,
 ): number {
-  const { data } = useQuery({
-    ...chatSessionsOptions(wsId ?? null),
-    select: (sessions) => countUnreadChatMessages(sessions),
-  });
-  return data ?? 0;
+  const { data: sessions = [] } = useQuery(chatSessionsOptions(wsId ?? null));
+  const { data: rooms = [] } = useQuery(chatRoomsOptions(wsId ?? null));
+  return countUnreadChatMessages(sessions, undefined, rooms);
 }
