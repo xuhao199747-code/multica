@@ -651,7 +651,7 @@ func (h *Handler) SetChatRoomPinned(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	workspaceID := ctxWorkspaceID(r.Context())
-	room, ok := h.humanRoomAccess(w, r, userID, workspaceID, chi.URLParam(r, "roomId"), false)
+	room, ok := h.humanRoomAccess(w, r, userID, workspaceID, chi.URLParam(r, "roomId"), true)
 	if !ok {
 		return
 	}
@@ -701,6 +701,12 @@ func (h *Handler) SetChatRoomArchived(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to update chat room")
 		return
+	}
+	if req.Archived {
+		// Archiving makes the room read-only; cancel active room work just as
+		// archiving a channel-bound 1:1 chat cancels its in-flight turns so no
+		// agent keeps writing into a closed conversation.
+		h.cancelActiveChatRoomTasks(r.Context(), updated)
 	}
 	resp, err := h.buildChatRoomResponse(r.Context(), updated, false)
 	if err != nil {

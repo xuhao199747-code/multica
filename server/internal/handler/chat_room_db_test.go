@@ -2258,6 +2258,13 @@ func TestChatRoomDB_PinArchiveLikeSessions(t *testing.T) {
 	if listed.Status != "archived" || listed.UnreadCount != 0 {
 		t.Fatalf("listed archived room status=%q unread=%d, want archived/0", listed.Status, listed.UnreadCount)
 	}
+	// Pin is a write operation too: archived rooms reject it until unarchived.
+	w = callChatRoomHandler(t, testHandler.SetChatRoomPinned, http.MethodPatch,
+		"/api/chat/rooms/"+fx.RoomID+"/pin", map[string]any{"pinned": true},
+		map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("pin archived room: expected 400, got %d: %s", w.Code, w.Body.String())
+	}
 	w = callChatRoomHandler(t, testHandler.SendChatRoomMessage, http.MethodPost,
 		"/api/chat/rooms/"+fx.RoomID+"/messages", map[string]any{"content": "hello"},
 		map[string]string{"roomId": fx.RoomID})
@@ -2589,5 +2596,74 @@ func TestChatRoomDB_MessageCopyReplyQuoteFields(t *testing.T) {
 	}
 	if sent.Message.ReplyToMessageID != quoted.ID {
 		t.Fatalf("reply_to_message_id = %q, want %q", sent.Message.ReplyToMessageID, quoted.ID)
+	}
+}
+
+func TestChatRoomDB_ArchiveCancelsActiveTasksAndRejectsAgentWrites(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 1)
+	runtimeID := handlerTestRuntimeID(t)
+	a1 := fx.Members[1]
+	_, tasks := sendRoomMessage(t, fx.RoomID, "@"+fx.Names[a1]+" 查一下资料")
+	if len(tasks) != 1 || tasks[0].AgentTaskID == "" {
+		t.Fatalf("send room message tasks = %+v, want one agent-backed task", tasks)
+	}
+	leadTask := claimNextRoomTask(t, runtimeID)
+	startRoomAgentTask(t, leadTask.ID)
+
+	w := callChatRoomHandler(t, testHandler.SetChatRoomArchived, http.MethodPatch,
+		"/api/chat/rooms/"+fx.RoomID+"/archive", map[string]any{"archived": true},
+		map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusOK {
+		t.Fatalf("SetChatRoomArchived: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var agentTaskStatus string
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT status FROM agent_task_queue WHERE id = $1`, parseUUID(leadTask.ID)).Scan(&agentTaskStatus); err != nil {
+		t.Fatalf("load agent task status: %v", err)
+	}
+	if agentTaskStatus != "cancelled" {
+		t.Fatalf("agent task status after archiving room = %q, want cancelled", agentTaskStatus)
+	}
+	var roomTaskState string
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT state FROM chat_room_task WHERE agent_task_id = $1`, parseUUID(leadTask.ID)).Scan(&roomTaskState); err != nil {
+		t.Fatalf("load room task state: %v", err)
+	}
+	if roomTaskState != "cancelled" {
+		t.Fatalf("room task state after archiving room = %q, want cancelled", roomTaskState)
+	}
+
+	w = callChatRoomHandler(t, testHandler.SetChatRoomPinned, http.MethodPatch,
+		"/api/chat/rooms/"+fx.RoomID+"/pin", map[string]any{"pinned": true},
+		map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("pin archived room: expected 400, got %d: %s", w.Code, w.Body.String())
+	}
+
+	writes := []struct {
+		name string
+		fn   http.HandlerFunc
+		path string
+		body any
+	}{
+		{"assign", testHandler.AgentRoomAssign, "/api/room/assign", map[string]any{"agent_name": fx.Names[fx.LeadID], "instruction": "继续"}},
+		{"reply", testHandler.AgentRoomReply, "/api/room/reply", map[string]any{"agent_name": fx.Names[a1], "content": "继续"}},
+		{"result", testHandler.AgentRoomResult, "/api/room/result", map[string]any{"content": "归档后写入"}},
+		{"remember", testHandler.AgentRoomRemember, "/api/room/remember", map[string]any{"text": "归档后记忆"}},
+		{"forget", testHandler.AgentRoomForget, "/api/room/forget", map[string]any{"query": "资料"}},
+		{"cancel", testHandler.AgentRoomCancel, "/api/room/cancel", map[string]any{"task_id": tasks[0].ID}},
+	}
+	for _, tc := range writes {
+		w = callAgentRoomHandler(t, tc.fn, http.MethodPost, tc.path, tc.body, leadTask.ID)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("%s on archived room: expected 400, got %d: %s", tc.name, w.Code, w.Body.String())
+		}
+	}
+	for _, m := range roomMessages(t, fx.RoomID) {
+		if strings.Contains(m.Content, "归档后写入") || strings.Contains(m.Content, "归档后记忆") {
+			t.Fatalf("archived room accepted agent write: %+v", m)
+		}
 	}
 }

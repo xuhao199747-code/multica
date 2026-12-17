@@ -81,7 +81,7 @@ function useRailBadges(guest: boolean): Partial<Record<RailSpaceId, RailBadge>> 
   const wsId = useCurrentWorkspace()?.id;
   const memberWsId = guest ? undefined : wsId;
   const p = useWorkspacePaths();
-  const { pathname } = useNavigation();
+  const { pathname, searchParams } = useNavigation();
   const inboxUnread = useInboxUnreadCount(wsId);
   useInboxSnoozeWake(wsId);
   const inboxBadge = useSidebarTreeStore((s) => s.inboxSettings.railBadge);
@@ -103,13 +103,19 @@ function useRailBadges(guest: boolean): Partial<Record<RailSpaceId, RailBadge>> 
   const activeChatSessionId = useChatStore((s) => s.activeSessionId);
   const floatingChatOpen = useChatStore((s) => s.isOpen);
   const appForeground = useAppForeground();
+  const onChatRoute = isPathWithin(pathname, p.chat());
   const viewedChatSessionId =
-    appForeground && (floatingChatOpen || isPathWithin(pathname, p.chat()))
+    appForeground && (floatingChatOpen || onChatRoute)
       ? activeChatSessionId
       : null;
+  // The open room is the Chat route's `?room=` deep link; the floating window
+  // never shows rooms, so exclude it only while the Chat page is on screen
+  // and foregrounded (its auto mark-read is what clears the unread).
+  const viewedChatRoomId =
+    appForeground && onChatRoute ? searchParams.get("room") : null;
   const chatUnread = useMemo(
-    () => countUnreadChatMessages(chatSessions, viewedChatSessionId, chatRooms),
-    [chatSessions, viewedChatSessionId, chatRooms],
+    () => countUnreadChatMessages(chatSessions, viewedChatSessionId, chatRooms, viewedChatRoomId),
+    [chatSessions, viewedChatSessionId, chatRooms, viewedChatRoomId],
   );
 
   const { stuck } = useTeamAgentStatus(memberWsId);

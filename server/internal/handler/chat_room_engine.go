@@ -486,6 +486,24 @@ func (h *Handler) postRoomSystemMessage(ctx context.Context, room db.ChatRoom, c
 	}
 }
 
+// cancelActiveChatRoomTasks cancels every queued/running/paused task in a room
+// (including hidden maintenance work) and rejects their pending approvals. Used
+// when archiving a room so an in-flight agent turn cannot keep writing
+// messages or memories into a read-only room.
+func (h *Handler) cancelActiveChatRoomTasks(ctx context.Context, room db.ChatRoom) {
+	tasks, err := h.Queries.ListChatRoomTasks(ctx, room.ID, 200)
+	if err != nil {
+		slog.Warn("chat room archive: list tasks failed", "room_id", uuidToString(room.ID), "error", err)
+		return
+	}
+	for _, t := range tasks {
+		if t.State != "queued" && t.State != "running" && t.State != "paused" {
+			continue
+		}
+		h.stopRoomTaskWithoutNotice(ctx, room, t)
+	}
+}
+
 func (h *Handler) stopRoomTaskWithoutNotice(ctx context.Context, room db.ChatRoom, rt db.ChatRoomTask) {
 	h.closeRoomApprovalsForTaskTree(ctx, room.ID, rt.ID, "stop")
 	if rt.AgentTaskID.Valid {
@@ -1412,6 +1430,22 @@ func (h *Handler) agentRoomScope(w http.ResponseWriter, r *http.Request) (roomAg
 	return roomAgentScope{Task: task, RoomTask: rt, Room: room, Member: member}, true
 }
 
+// activeAgentRoomScope is agentRoomScope for mutation endpoints: agent
+// commands cannot write into a room the user has archived, even if a task
+// token outlives the archive action. Read-only history/task-info endpoints
+// keep using agentRoomScope so a finishing turn can still inspect context.
+func (h *Handler) activeAgentRoomScope(w http.ResponseWriter, r *http.Request) (roomAgentScope, bool) {
+	scope, ok := h.agentRoomScope(w, r)
+	if !ok {
+		return roomAgentScope{}, false
+	}
+	if scope.Room.Status != "active" {
+		writeError(w, http.StatusBadRequest, "chat room is archived")
+		return roomAgentScope{}, false
+	}
+	return scope, true
+}
+
 func (h *Handler) resolveRoomTargetAgent(ctx context.Context, room db.ChatRoom, agentID, agentName string) (db.ChatRoomMember, db.Agent, bool) {
 	members, err := h.Queries.ListChatRoomMembers(ctx, room.ID)
 	if err != nil {
@@ -1446,7 +1480,7 @@ func (h *Handler) resolveRoomTargetAgent(ctx context.Context, room db.ChatRoom, 
 }
 
 func (h *Handler) AgentRoomAssign(w http.ResponseWriter, r *http.Request) {
-	scope, ok := h.agentRoomScope(w, r)
+	scope, ok := h.activeAgentRoomScope(w, r)
 	if !ok {
 		return
 	}
@@ -1532,7 +1566,7 @@ func (h *Handler) AgentRoomAssign(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) AgentRoomReply(w http.ResponseWriter, r *http.Request) {
-	scope, ok := h.agentRoomScope(w, r)
+	scope, ok := h.activeAgentRoomScope(w, r)
 	if !ok {
 		return
 	}
@@ -1620,7 +1654,7 @@ func (h *Handler) AgentRoomReply(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) AgentRoomResult(w http.ResponseWriter, r *http.Request) {
-	scope, ok := h.agentRoomScope(w, r)
+	scope, ok := h.activeAgentRoomScope(w, r)
 	if !ok {
 		return
 	}
@@ -1728,7 +1762,7 @@ func (h *Handler) AgentRoomHistory(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) AgentRoomRemember(w http.ResponseWriter, r *http.Request) {
-	scope, ok := h.agentRoomScope(w, r)
+	scope, ok := h.activeAgentRoomScope(w, r)
 	if !ok {
 		return
 	}
@@ -1776,7 +1810,7 @@ func (h *Handler) AgentRoomRemember(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) AgentRoomForget(w http.ResponseWriter, r *http.Request) {
-	scope, ok := h.agentRoomScope(w, r)
+	scope, ok := h.activeAgentRoomScope(w, r)
 	if !ok {
 		return
 	}
@@ -1854,7 +1888,7 @@ func (h *Handler) AgentRoomTaskInfo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) AgentRoomCancel(w http.ResponseWriter, r *http.Request) {
-	scope, ok := h.agentRoomScope(w, r)
+	scope, ok := h.activeAgentRoomScope(w, r)
 	if !ok {
 		return
 	}

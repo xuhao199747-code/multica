@@ -20,7 +20,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { countUnreadChatMessages } from "@multica/core/chat/unread";
 import { inboxUnreadSummaryOptions } from "@/data/queries/inbox";
-import { chatRoomsOptions, chatSessionsOptions } from "@/data/queries/chat";
+import { chatSessionsOptions } from "@/data/queries/chat";
 
 /**
  * Unread inbox count for the tab badge.
@@ -58,11 +58,17 @@ export function useInboxUnreadCount(wsId: string | null | undefined): number {
  * mutation's optimistic unread_count reset clear that session's share of
  * the badge immediately — a badge decrementing on the tab you are already
  * inside is normal IM behavior, not a phantom.
+ *
+ * Group chat rooms are deliberately excluded on mobile for now: mobile has
+ * no group-chat list or room screen and no room mark-read path, so counting
+ * room unread would strand a badge the user cannot open or clear. Once mobile
+ * gains a group-chat entry point, fetch chat rooms here and pass them to
+ * countUnreadChatMessages(sessions, undefined, rooms) — desktop/web already
+ * include rooms.
  */
 export function useChatUnreadMessageCount(
   wsId: string | null | undefined,
 ): number {
   const { data: sessions = [] } = useQuery(chatSessionsOptions(wsId ?? null));
-  const { data: rooms = [] } = useQuery(chatRoomsOptions(wsId ?? null));
-  return countUnreadChatMessages(sessions, undefined, rooms);
+  return countUnreadChatMessages(sessions);
 }

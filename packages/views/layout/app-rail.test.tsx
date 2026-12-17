@@ -416,6 +416,27 @@ describe("AppRail chat badge", () => {
     expect(chatBadge()).toHaveAttribute("aria-label", "5");
   });
 
+  it("excludes the group room being viewed by the chat route ?room= URL", () => {
+    state.chatSessions = [{ id: "a", unread_count: 2 }];
+    state.chatRooms = [
+      { id: "r1", status: "active", unread_count: 4 },
+      { id: "r2", status: "active", unread_count: 3 },
+    ];
+    state.pathname = "/acme/chat";
+    state.search = "room=r1";
+    renderRail();
+    expect(chatBadge()).toHaveAttribute("aria-label", "5");
+  });
+
+  it("counts group rooms while the Chat route is not showing a room", () => {
+    state.chatSessions = [{ id: "a", unread_count: 2 }];
+    state.chatRooms = [{ id: "r1", status: "active", unread_count: 4 }];
+    state.pathname = "/acme/issues";
+    state.search = "room=r1";
+    renderRail();
+    expect(chatBadge()).toHaveAttribute("aria-label", "6");
+  });
+
   it("includes group room unread in the total Chat badge", () => {
     state.chatSessions = [{ id: "a", unread_count: 2 }];
     state.chatRooms = [

@@ -166,11 +166,37 @@ export function ChatPage() {
       if (useChatStore.getState().activeSessionId) c.setActiveSession(null);
       return;
     }
+    // A `?session=` deep link, ChatPeek navigation or browser history move
+    // owns the conversation pane: drop any open room before the session sync
+    // below can publish activeSessionId, so the two targets never render
+    // together and app-rail never excludes a stale room.
+    if (urlSession) {
+      setActiveRoomId((current) => (current === null ? current : null));
+    }
     if (urlSession !== useChatStore.getState().activeSessionId) {
       c.setActiveSession(urlSession);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- reconcile URL/route changes, not store updates
   }, [isCurrentChatRoute, workspaceSlug, urlSession, urlRoom]);
+
+  // Store → room mutual exclusion: a session selected outside handleSelect
+  // (sidebar ChatPeek, notification, controller clearing/advancing) must not
+  // leave a room open beside it. Skip while the URL itself names a room — the
+  // URL→store effect above is clearing a persisted session for that deep link.
+  useEffect(() => {
+    if (urlRoom || !c.activeSessionId) return;
+    setActiveRoomId((current) => (current === null ? current : null));
+  }, [c.activeSessionId, urlRoom]);
+
+  // Workspace switch drops the transient room selection before the new URL is
+  // reconciled; a new workspace's own `?room=` is then applied by the effect
+  // below on the same commit.
+  const activeRoomWorkspaceRef = useRef(workspaceSlug);
+  useEffect(() => {
+    if (activeRoomWorkspaceRef.current === workspaceSlug) return;
+    activeRoomWorkspaceRef.current = workspaceSlug;
+    setActiveRoomId(null);
+  }, [workspaceSlug]);
 
   // URL → room: deep link, refresh, shared link and browser back/forward.
   // Keyed on the URL value only, so a selection that has already started

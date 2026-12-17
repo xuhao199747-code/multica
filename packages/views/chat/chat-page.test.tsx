@@ -763,6 +763,28 @@ describe("ChatPage room URL deep links", () => {
     expect(mockSetActiveSession).toHaveBeenCalledWith(null);
   });
 
+  it("clears a clicked-open room when a ?session= deep link or ChatPeek replaces it", () => {
+    const { rerender } = renderPage("");
+    fireEvent.click(screen.getByRole("button", { name: "select-room" }));
+    expect(screen.getByText("chat-room-view")).toBeInTheDocument();
+
+    mockSetActiveSession.mockClear();
+    rerender({ search: "session=session-9" });
+
+    expect(mockSetActiveSession).toHaveBeenCalledWith("session-9");
+    expect(storeRef.current.activeSessionId).toBe("session-9");
+    expect(screen.queryByText("chat-room-view")).not.toBeInTheDocument();
+  });
+
+  it("clears an open room when the URL loses its room param without a session", () => {
+    const { rerender } = renderPage("room=room-1");
+    expect(screen.getByText("chat-room-view")).toBeInTheDocument();
+
+    rerender({ search: "" });
+    expect(storeRef.current.activeSessionId).toBeNull();
+    expect(screen.queryByText("chat-room-view")).not.toBeInTheDocument();
+  });
+
   it("writes ?room= when selecting a room and leaves the room on back", () => {
     layout.width = FOLD_INNER_PORTRAIT;
     const push = vi.fn();

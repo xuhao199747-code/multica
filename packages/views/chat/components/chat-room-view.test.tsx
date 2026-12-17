@@ -63,6 +63,7 @@ const mocks = vi.hoisted(() => ({
   send: vi.fn(),
   updateRoom: vi.fn(),
   deleteRoom: vi.fn(),
+  setArchived: vi.fn(),
   addMember: vi.fn(),
   removeMember: vi.fn(),
   syncMembers: vi.fn(),
@@ -78,7 +79,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 function mutation(fn: ReturnType<typeof vi.fn>) {
-  return { mutateAsync: fn, isPending: false };
+  return { mutate: fn, mutateAsync: fn, isPending: false };
 }
 
 vi.mock("sonner", () => ({
@@ -130,6 +131,7 @@ vi.mock("@multica/core/chat/rooms", () => ({
   useSendChatRoomMessage: () => mutation(mocks.send),
   useUpdateChatRoom: () => mutation(mocks.updateRoom),
   useDeleteChatRoom: () => mutation(mocks.deleteRoom),
+  useSetChatRoomArchived: () => mutation(mocks.setArchived),
   useChatRoomMemberMutations: () => ({
     add: mutation(mocks.addMember),
     remove: mutation(mocks.removeMember),
@@ -988,5 +990,86 @@ describe("ChatRoomView", () => {
       }),
     );
     expect(await screen.findByText("更早的消息")).toBeInTheDocument();
+  });
+
+  it("renders archived rooms read-only with an archived hint and unarchive action", async () => {
+    state.room = makeRoom({ status: "archived" });
+    state.memories = [
+      {
+        id: "mem-1",
+        room_id: "room-1",
+        text: "已归档记忆",
+        origin: "manual",
+        protected: false,
+        version: 1,
+        created_at: NOW,
+        updated_at: NOW,
+      },
+    ];
+    renderRoom();
+    await screen.findByText("产品小队");
+    expect(screen.getByText("已归档")).toBeInTheDocument();
+    const textarea = screen.getByLabelText("群聊消息输入框") as HTMLTextAreaElement;
+    expect(textarea).toBeDisabled();
+    expect(textarea).toHaveAttribute("placeholder", "此对话已归档");
+    expect(screen.getByRole("button", { name: "成员" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+    // The header title is plain read-only text, not the inline rename button.
+    expect(screen.queryByRole("button", { name: "产品小队" })).not.toBeInTheDocument();
+
+    openRoomMenu();
+    expect(screen.getByRole("menuitem", { name: "取消归档" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "成员管理" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "群共享记忆" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "重命名群聊" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "群聊设置" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "关联项目" })).not.toBeInTheDocument();
+    clickMenuItem("取消归档");
+    await waitFor(() =>
+      expect(mocks.setArchived).toHaveBeenCalledWith({ roomId: "room-1", archived: false }),
+    );
+    expect(mocks.updateRoom).not.toHaveBeenCalled();
+    expect(mocks.send).not.toHaveBeenCalled();
+  });
+
+  it("disables member writes while an archived room is open", async () => {
+    state.room = makeRoom({ status: "archived" });
+    renderRoom();
+    await screen.findByText("产品小队");
+    openRoomMenu();
+    clickMenuItem("成员管理");
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByRole("button", { name: "移除" })).toBeDisabled();
+    expect(within(dialog).getByRole("combobox", { name: "添加成员" })).toBeDisabled();
+    expect(within(dialog).getByRole("button", { name: "加入群聊" })).toBeDisabled();
+    expect(within(dialog).getByRole("button", { name: /同步小队成员/ })).toBeDisabled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "移除" }));
+    expect(mocks.removeMember).not.toHaveBeenCalled();
+  });
+
+  it("disables memory writes while an archived room is open", async () => {
+    state.room = makeRoom({ status: "archived" });
+    state.memories = [
+      {
+        id: "mem-1",
+        room_id: "room-1",
+        text: "已归档记忆",
+        origin: "manual",
+        protected: false,
+        version: 1,
+        created_at: NOW,
+        updated_at: NOW,
+      },
+    ];
+    renderRoom();
+    await screen.findByText("产品小队");
+    openRoomMenu();
+    clickMenuItem("群共享记忆");
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByLabelText("新增群记忆")).toBeDisabled();
+    expect(within(dialog).getByRole("button", { name: "添加" })).toBeDisabled();
+    expect(within(dialog).getByRole("button", { name: "清空" })).toBeDisabled();
+    expect(within(dialog).getByLabelText("编辑记忆")).toBeDisabled();
+    expect(within(dialog).getByLabelText("删除记忆")).toBeDisabled();
   });
 });
