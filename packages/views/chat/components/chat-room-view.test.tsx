@@ -1,7 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { I18nProvider } from "@multica/core/i18n/react";
 import type { Agent, ChatRoom, ChatRoomMessage, Project } from "@multica/core/types";
+import zhChat from "../../locales/zh-Hans/chat.json";
+
+const TEST_RESOURCES = { "zh-Hans": { chat: zhChat } };
 
 const toastError = vi.hoisted(() => vi.fn());
 const toastSuccess = vi.hoisted(() => vi.fn());
@@ -123,7 +127,9 @@ function renderRoom(props: Partial<React.ComponentProps<typeof ChatRoomView>> = 
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
-      <ChatRoomView wsId="ws-1" roomId="room-1" agents={agents} projects={projects} {...props} />
+      <I18nProvider locale="zh-Hans" resources={TEST_RESOURCES}>
+        <ChatRoomView wsId="ws-1" roomId="room-1" agents={agents} projects={projects} {...props} />
+      </I18nProvider>
     </QueryClientProvider>,
   );
 }
@@ -137,7 +143,6 @@ beforeEach(() => {
   state.maxChars = 500;
   state.nextSequence = 10;
   for (const fn of Object.values(mocks)) fn.mockResolvedValue(undefined);
-  vi.spyOn(window, "confirm").mockReturnValue(true);
 });
 
 describe("ChatRoomView", () => {
@@ -234,7 +239,7 @@ describe("ChatRoomView", () => {
 
     expect(await screen.findByText("产品小队")).toBeInTheDocument();
     expect(screen.getByText(/项目：企业官网/)).toBeInTheDocument();
-    expect(screen.getByText("大王")).toBeInTheDocument();
+    expect(screen.getByText("你")).toBeInTheDocument();
     expect(screen.getAllByText("队长甲").length).toBeGreaterThan(0);
     expect(screen.getAllByText("队长").length).toBeGreaterThan(0);
     expect(screen.getByText("派活")).toBeInTheDocument();
@@ -274,7 +279,7 @@ describe("ChatRoomView", () => {
     renderRoom();
     await screen.findByText("产品小队");
 
-    fireEvent.click(screen.getByRole("button", { name: /@ 成员/ }));
+    fireEvent.click(screen.getByRole("button", { name: "成员" }));
     const picker = screen.getByRole("listbox", { name: "@成员选择器" });
     expect(picker).toBeInTheDocument();
     expect(screen.getByRole("option", { name: /@all/ })).toBeInTheDocument();
@@ -354,14 +359,17 @@ describe("ChatRoomView", () => {
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await waitFor(() => expect(mocks.updateMemory).toHaveBeenCalledWith({ id: "mem-1", text: "客户叫王先生" }));
 
-    // Delete memory
+    // Delete memory requires confirmation
     fireEvent.click(screen.getAllByLabelText("删除记忆")[1]!);
+    const deleteDialog = await screen.findByRole("alertdialog");
+    fireEvent.click(within(deleteDialog).getByRole("button", { name: "删除" }));
     await waitFor(() => expect(mocks.removeMemory).toHaveBeenCalledWith("mem-2"));
 
-    // Clear requires confirmation
+    // Clearing all memories also requires confirmation
     fireEvent.click(screen.getByRole("button", { name: "清空" }));
+    const clearDialog = await screen.findByRole("alertdialog");
+    fireEvent.click(within(clearDialog).getByRole("button", { name: "清空" }));
     await waitFor(() => expect(mocks.clearMemories).toHaveBeenCalled());
-    expect(window.confirm).toHaveBeenCalled();
   });
 
   it("does not clear memories when the confirmation is cancelled", async () => {
@@ -377,11 +385,12 @@ describe("ChatRoomView", () => {
         updated_at: NOW,
       },
     ];
-    vi.spyOn(window, "confirm").mockReturnValue(false);
     renderRoom();
     await screen.findByText("产品小队");
     fireEvent.click(screen.getByLabelText("群共享记忆"));
     fireEvent.click(await screen.findByRole("button", { name: "清空" }));
+    const dialog = await screen.findByRole("alertdialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
     expect(mocks.clearMemories).not.toHaveBeenCalled();
   });
 
@@ -398,6 +407,9 @@ describe("ChatRoomView", () => {
     expect(removeButtons).toHaveLength(1);
 
     fireEvent.click(removeButtons[0]!);
+    const removeDialog = await screen.findByRole("alertdialog");
+    expect(within(removeDialog).getByText("从群聊中移除「成员乙」？")).toBeInTheDocument();
+    fireEvent.click(within(removeDialog).getByRole("button", { name: "移除" }));
     await waitFor(() => expect(mocks.removeMember).toHaveBeenCalledWith("agent-2"));
 
     const addSelect = screen.getByLabelText("添加成员") as HTMLSelectElement;
@@ -450,6 +462,9 @@ describe("ChatRoomView", () => {
     );
 
     fireEvent.click(screen.getByRole("button", { name: /删除群聊/ }));
+    const deleteDialog = await screen.findByRole("alertdialog");
+    expect(within(deleteDialog).getByText(/删除群聊「产品小队」/)).toBeInTheDocument();
+    fireEvent.click(within(deleteDialog).getByRole("button", { name: "删除群聊" }));
     await waitFor(() => expect(mocks.deleteRoom).toHaveBeenCalledWith("room-1"));
     await waitFor(() => expect(onDeleted).toHaveBeenCalled());
   });

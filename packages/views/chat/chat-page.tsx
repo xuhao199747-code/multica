@@ -38,9 +38,9 @@ import { ChatSessionHeader } from "./components/chat-session-header";
 import { EmptyState } from "./components/chat-empty-state";
 import { ChatCreateMenu } from "./components/chat-create-menu";
 import { ChatRoomCreateDialog } from "./components/chat-room-create-dialog";
+import { ChatRoomListRow } from "./components/chat-room-list-row";
 import { ChatRoomView } from "./components/chat-room-view";
 import { chatRoomsOptions } from "@multica/core/chat/rooms";
-import { Users } from "@multica/ui/icons";
 import { useChatController } from "./components/use-chat-controller";
 import { useChatAnnotations } from "./components/use-chat-annotations";
 import { useChatSessionPrefetch } from "./components/use-chat-session-prefetch";
@@ -365,49 +365,17 @@ export function ChatPage() {
     (room) => !room.project_id || !projectIds.has(room.project_id),
   );
   const roomList = ungroupedRooms.length > 0 && (
-    <div className="shrink-0 space-y-0.5 border-b px-2 pb-2">
-      {/* eslint-disable-next-line i18next/no-literal-string -- DAWE-70 v1 group chat copy */}
-      <div className="px-2 py-1 text-[11px] font-medium text-muted-foreground">群聊</div>
+    <div className="mb-1 shrink-0 space-y-0.5 border-b pb-1">
+      <div className="px-2 py-1 text-caption font-medium text-muted-foreground">
+        {t(($) => $.room.section_title)}
+      </div>
       {ungroupedRooms.map((room) => (
-        <button
+        <ChatRoomListRow
           key={room.id}
-          type="button"
-          aria-current={activeRoomId === room.id ? "true" : undefined}
-          className={cn(
-            "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-body hover:bg-muted",
-            activeRoomId === room.id && "bg-muted",
-          )}
-          onClick={() => selectChatRoom(room.id)}
-        >
-          <Users className="size-3.5 shrink-0 text-muted-foreground" />
-          <span className="min-w-0 flex-1 truncate">{room.title}</span>
-          {room.active_tasks > 0 && (
-            <span
-              role="img"
-              aria-label="任务运行中"
-              title="任务运行中"
-              className="size-1.5 shrink-0 rounded-full bg-success"
-            />
-          )}
-          {room.pending_approvals > 0 && (
-            <span
-              aria-label={`${room.pending_approvals} 项待审批`}
-              title="有待审批事项"
-              className="rounded-full bg-warning px-1.5 text-[10px] font-medium text-foreground"
-            >
-              {room.pending_approvals}
-            </span>
-          )}
-          {room.unread_count > 0 && (
-            <span
-              aria-label={`${room.unread_count} 条未读`}
-              title="未读消息"
-              className="rounded-full bg-primary px-1.5 text-[10px] text-primary-foreground"
-            >
-              {room.unread_count}
-            </span>
-          )}
-        </button>
+          room={room}
+          active={activeRoomId === room.id}
+          onSelect={selectChatRoom}
+        />
       ))}
     </div>
   );
@@ -650,6 +618,7 @@ export function ChatPage() {
       roomId={activeRoomId}
       agents={c.availableAgents}
       projects={projects}
+      currentUserName={c.user?.name}
       onBack={isCompact ? backToList : undefined}
       onDeleted={() => {
         setActiveRoomId(null);

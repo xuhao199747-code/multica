@@ -1,7 +1,5 @@
 "use client";
 
-/* eslint-disable i18next/no-literal-string -- DAWE-70 v1 group chat menu item uses Chinese copy pending locale extraction */
-
 import { useState } from "react";
 import { FolderKanban, MessageSquare, MessagesSquare, Plus } from "@multica/ui/icons";
 import { IconButton } from "@multica/ui/components/common/icon-button";
@@ -80,7 +78,7 @@ export function ChatCreateMenu({
           {onStartGroupChat && (
             <DropdownMenuItem onClick={onStartGroupChat}>
               <MessagesSquare className="size-3.5" />
-              新建群聊
+              {t(($) => $.room.new_group_chat)}
             </DropdownMenuItem>
           )}
         </DropdownMenuContent>

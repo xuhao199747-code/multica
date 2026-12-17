@@ -437,13 +437,13 @@ describe("ChatThreadList project groups", () => {
     expect(onNewProjectChat).toHaveBeenCalledWith("project-empty", agent);
   });
 
-  it("offers 新建群聊 in the project menu and opens it for that project", () => {
+  it("offers a new group chat in the project menu and opens it for that project", () => {
     const { onNewProjectGroupChat } = renderList(null, {
       renderedSessions: [],
       projects: [projects[2]!],
     });
     const newGroupButton = within(screen.getByTestId("project-menu")).getByRole("button", {
-      name: "新建群聊",
+      name: enChat.room.new_group_chat,
     });
     fireEvent.click(newGroupButton);
     expect(onNewProjectGroupChat).toHaveBeenCalledWith("project-empty");
