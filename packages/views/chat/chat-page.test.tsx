@@ -72,11 +72,13 @@ vi.mock("./components/chat-thread-list", () => ({
     onSelectSession,
     onArchive,
     onNewProjectChat,
+    onSelectRoom,
   }: {
     activeSessionId: string | null;
     onSelectSession: (s: { id: string; agent_id: string }) => void;
     onArchive: (s: { id: string; agent_id: string }) => void;
     onNewProjectChat?: (projectId: string, agent: { id: string; name: string }) => void;
+    onSelectRoom?: (roomId: string) => void;
   }) => (
     <div>
       <button
@@ -99,8 +101,53 @@ vi.mock("./components/chat-thread-list", () => ({
       >
         new-project-chat
       </button>
+      <button type="button" onClick={() => onSelectRoom?.("room-1")}>
+        select-room
+      </button>
     </div>
   ),
+}));
+vi.mock("./components/chat-room-view", () => ({
+  ChatRoomView: ({
+    roomId,
+    onBack,
+  }: {
+    roomId: string;
+    onBack?: () => void;
+  }) => (
+    <div data-testid="chat-room-view">
+      <span>room-{roomId}</span>
+      {onBack && (
+        <button type="button" onClick={onBack}>
+          room-back
+        </button>
+      )}
+    </div>
+  ),
+}));
+vi.mock("@multica/core/chat/rooms", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@multica/core/chat/rooms")>()),
+  chatRoomsOptions: () => ({
+    queryKey: ["test-chat-rooms"],
+    queryFn: async () => [
+      {
+        id: "room-1",
+        workspace_id: "ws-1",
+        creator_id: "user-1",
+        lead_agent_id: "agent-1",
+        title: "Test Room",
+        instructions: "",
+        status: "active",
+        next_sequence: 1,
+        last_read_sequence: 1,
+        unread_count: 0,
+        pending_approvals: 0,
+        active_tasks: 0,
+        created_at: "2026-12-17T00:00:00Z",
+        updated_at: "2026-12-17T00:00:00Z",
+      },
+    ],
+  }),
 }));
 const mockCurrentSession = vi.hoisted(() => ({
   current: null as { id: string; agent_id: string } | null,
@@ -580,6 +627,23 @@ describe("ChatPage responsive layout", () => {
     ).not.toBeInTheDocument();
     expect(screen.getByText("chat-input")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Chat" })).toBeInTheDocument();
+  });
+
+  it("returns from a group chat room to the list on compact layout", async () => {
+    layout.width = FOLD_INNER_PORTRAIT;
+    renderPage("");
+
+    fireEvent.click(await screen.findByRole("button", { name: "select-room" }));
+    expect(screen.getByTestId("chat-room-view")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "select-thread" }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "room-back" }));
+    expect(screen.queryByTestId("chat-room-view")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "select-thread" }),
+    ).toBeInTheDocument();
   });
 
   it.each([TABLET, FOLD_INNER_LANDSCAPE])("keeps both panes at %spx", (width) => {

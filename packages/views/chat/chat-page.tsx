@@ -456,6 +456,7 @@ export function ChatPage() {
   );
   const backToList = () => {
     setSessionTransition(null);
+    setActiveRoomId(null);
     c.setActiveSession(null);
     setComposingNew(false);
   };

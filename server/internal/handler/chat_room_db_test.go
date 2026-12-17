@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -1015,6 +1016,137 @@ func stubRoomLLM(t *testing.T, content string) (*httptest.Server, *int, *string)
 	}))
 	t.Cleanup(srv.Close)
 	return srv, &calls, &lastPath
+}
+
+func setTestRuntimeMetadata(t *testing.T, runtimeID, metadata string) {
+	t.Helper()
+	var previous string
+	if err := testPool.QueryRow(context.Background(), `SELECT metadata::text FROM agent_runtime WHERE id = $1`, runtimeID).Scan(&previous); err != nil {
+		t.Fatalf("read runtime metadata: %v", err)
+	}
+	if _, err := testPool.Exec(context.Background(), `UPDATE agent_runtime SET metadata = $2::jsonb WHERE id = $1`, runtimeID, metadata); err != nil {
+		t.Fatalf("update runtime metadata: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), `UPDATE agent_runtime SET metadata = $2::jsonb WHERE id = $1`, runtimeID, previous)
+	})
+}
+
+func TestChatRoomDB_LegacyRuntimeFallbackPromptAndInternalSkip(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	runtimeID := handlerTestRuntimeID(t)
+	setTestRuntimeMetadata(t, runtimeID, `{"cli_version":"0.13.0","capabilities":["rpc-v1"]}`)
+	fx := newChatRoomTestFixture(t, "", 0)
+
+	_, tasks := sendRoomMessage(t, fx.RoomID, "你们好")
+	if len(tasks) != 1 {
+		t.Fatalf("send message tasks = %d", len(tasks))
+	}
+	claim := claimNextRoomTask(t, runtimeID)
+	if claim.ChatRoom != nil {
+		t.Fatalf("legacy runtime must not receive structured chat_room context: %+v", claim.ChatRoom)
+	}
+	if claim.ChatSessionID != fx.RoomID {
+		t.Fatalf("legacy fallback chat_session_id = %q, want room id %q", claim.ChatSessionID, fx.RoomID)
+	}
+	for _, want := range []string{"群聊", "你们好", "自动发送到群里"} {
+		if !strings.Contains(claim.ChatMessage, want) {
+			t.Fatalf("legacy fallback prompt missing %q:\n%s", want, claim.ChatMessage)
+		}
+	}
+	for _, forbidden := range []string{"multica room assign", "multica room result", "multica room reply"} {
+		if strings.Contains(claim.ChatMessage, forbidden) {
+			t.Fatalf("legacy fallback prompt leaked unsupported command %q:\n%s", forbidden, claim.ChatMessage)
+		}
+	}
+	// The DB task still must not be turned into a 1:1 chat task.
+	var dbChatSessionID *string
+	if err := testPool.QueryRow(ctx, `SELECT chat_session_id::text FROM agent_task_queue WHERE id = $1`, claim.ID).Scan(&dbChatSessionID); err != nil {
+		t.Fatalf("read task chat_session_id: %v", err)
+	}
+	if dbChatSessionID != nil {
+		t.Fatalf("legacy room task leaked DB chat_session_id = %s", *dbChatSessionID)
+	}
+	// A legacy daemon (understood here through the chat prompt shape it knows)
+	// must still get a usable chat prompt.
+	claimJSON, _ := json.Marshal(claim)
+	var daemonTask daemon.Task
+	if err := json.Unmarshal(claimJSON, &daemonTask); err != nil {
+		t.Fatalf("decode fallback claim: %v", err)
+	}
+	prompt := daemon.BuildPrompt(daemonTask, "opencode")
+	if !strings.Contains(prompt, "你们好") || !strings.Contains(prompt, "User message") {
+		t.Fatalf("legacy daemon prompt unusable:\n%s", prompt)
+	}
+
+	startRoomAgentTask(t, claim.ID)
+	completeRoomAgentTask(t, claim.ID, "老运行时也能正常回复", "sess-legacy-room")
+	foundReply := false
+	for _, m := range roomMessages(t, fx.RoomID) {
+		if m.SenderType == "agent" && strings.Contains(m.Content, "老运行时也能正常回复") {
+			foundReply = true
+		}
+	}
+	if !foundReply {
+		t.Fatalf("legacy runtime final output not written to room: %+v", roomMessages(t, fx.RoomID))
+	}
+	// Hidden maintenance tasks must be skipped for runtimes without internal
+	// capability, so the leader is not occupied by tasks it cannot render.
+	if internal := roomInternalTasks(t, fx.RoomID); len(internal) != 0 {
+		t.Fatalf("legacy runtime received internal maintenance tasks: %+v", internal)
+	}
+}
+
+func TestChatRoomDB_StaleRoomTaskAutoFailsWithNotice(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	runtimeID := handlerTestRuntimeID(t)
+	fx := newChatRoomTestFixture(t, "", 0)
+
+	_, tasks := sendRoomMessage(t, fx.RoomID, "会卡住的任务")
+	if len(tasks) != 1 {
+		t.Fatalf("send message tasks = %d", len(tasks))
+	}
+	claim := claimNextRoomTask(t, runtimeID)
+	startRoomAgentTask(t, claim.ID)
+	if _, err := testPool.Exec(ctx, `UPDATE chat_room_task SET updated_at = now() - interval '30 minutes' WHERE id = $1`, tasks[0].ID); err != nil {
+		t.Fatalf("make room task stale: %v", err)
+	}
+	if changed := testHandler.SweepStaleChatRoomTasks(ctx, 15*time.Minute, 100); changed < 1 {
+		t.Fatalf("stale sweep changed = %d, want >= 1", changed)
+	}
+	roomTask := roomTaskByID(t, tasks[0].ID)
+	if roomTask.State != "failed" || !roomTask.CompletedAt.Valid {
+		t.Fatalf("stale room task not failed: %+v", roomTask)
+	}
+	agentTask, err := testHandler.Queries.GetAgentTask(ctx, parseUUID(claim.ID))
+	if err != nil {
+		t.Fatalf("load agent task: %v", err)
+	}
+	if agentTask.Status != "cancelled" && agentTask.Status != "failed" {
+		t.Fatalf("stale agent task status = %q, want cancelled/failed", agentTask.Status)
+	}
+	foundNotice := false
+	for _, m := range roomMessages(t, fx.RoomID) {
+		if m.SenderType == "system" && strings.Contains(m.Content, "长时间无响应") {
+			foundNotice = true
+		}
+	}
+	if !foundNotice {
+		t.Fatalf("stale sweep did not post a clear system notice: %+v", roomMessages(t, fx.RoomID))
+	}
+	detail := getChatRoomDetail(t, fx.RoomID)
+	if detail.ActiveTasks != 0 {
+		t.Fatalf("room still reports active tasks after sweep: %d", detail.ActiveTasks)
+	}
+	// A late completion from the old task must not resurrect it.
+	completeRoomAgentTask(t, claim.ID, "迟到的回复", "sess-late")
+	for _, m := range roomMessages(t, fx.RoomID) {
+		if strings.Contains(m.Content, "迟到的回复") {
+			t.Fatalf("late completion leaked into room after timeout: %+v", m)
+		}
+	}
 }
 
 func withRoomStubLLM(t *testing.T, srv *httptest.Server) {

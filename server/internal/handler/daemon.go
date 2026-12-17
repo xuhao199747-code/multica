@@ -3531,7 +3531,7 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 	// Group chat room task: the room is its own scope (no issue / chat session
 	// / autopilot). Populate room context and project context from the room.
 	if roomTask, roomErr := h.Queries.GetChatRoomTaskByAgentTaskID(r.Context(), task.ID); roomErr == nil {
-		if failure := h.populateChatRoomClaim(r.Context(), task, roomTask, &resp, runtimeID, runtimeWorkspaceID); failure != nil {
+		if failure := h.populateChatRoomClaim(r.Context(), task, roomTask, &resp, runtimeID, runtimeWorkspaceID, runtime.Metadata); failure != nil {
 			return resp, deliveredCommentIDs, issueSnapshot, agentSkillCount, builtinSkillCount, failure
 		}
 	}

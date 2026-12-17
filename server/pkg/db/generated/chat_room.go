@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -501,6 +502,37 @@ func (q *Queries) UpdateChatRoomTaskState(ctx context.Context, id pgtype.UUID, s
 		    completed_at = CASE WHEN $2 IN ('completed','failed','cancelled') THEN now() ELSE completed_at END,
 		    updated_at = now()
 		WHERE id = $1 RETURNING `+chatRoomTaskColumns, id, state, resultMessageID, agentTaskID))
+}
+
+// ListStaleChatRoomTasks returns active room tasks whose last state
+// transition is older than staleBefore. Internal maintenance tasks are
+// normally finished quickly too, so the same backstop applies to them.
+func (q *Queries) ListStaleChatRoomTasks(ctx context.Context, staleBefore time.Time, limit int) ([]ChatRoomTask, error) {
+	rows, err := q.db.Query(ctx, `
+		SELECT `+chatRoomTaskColumns+` FROM chat_room_task
+		WHERE state IN ('queued', 'running') AND updated_at < $1
+		ORDER BY updated_at ASC LIMIT $2`, staleBefore, limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanChatRoomTasks(rows)
+}
+
+// FailStaleChatRoomTask atomically moves a room task to failed only when it
+// is still active and still stale, so a completion racing the sweeper wins.
+func (q *Queries) FailStaleChatRoomTask(ctx context.Context, id pgtype.UUID, staleBefore time.Time) (ChatRoomTask, bool, error) {
+	t, err := scanChatRoomTask(q.db.QueryRow(ctx, `
+		UPDATE chat_room_task
+		SET state = 'failed', completed_at = now(), updated_at = now()
+		WHERE id = $1 AND state IN ('queued', 'running') AND updated_at < $2
+		RETURNING `+chatRoomTaskColumns, id, staleBefore))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ChatRoomTask{}, false, nil
+	}
+	if err != nil {
+		return ChatRoomTask{}, false, err
+	}
+	return t, true, nil
 }
 
 func (q *Queries) UpdateChatRoomTaskPaused(ctx context.Context, id pgtype.UUID, reason string) (ChatRoomTask, error) {

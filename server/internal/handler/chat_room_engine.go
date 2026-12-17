@@ -17,6 +17,7 @@ import (
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/dbid"
 	"github.com/multica-ai/multica/server/pkg/protocol"
+	"github.com/multica-ai/multica/server/pkg/taskfailure"
 )
 
 // ChatRoomRunContext is the per-run group-chat context injected into the daemon
@@ -713,7 +714,7 @@ func chatRoomJSONBytes(v any) []byte {
 
 // ---- Claim context population ----
 
-func (h *Handler) populateChatRoomClaim(ctx context.Context, task *db.AgentTaskQueue, roomTask db.ChatRoomTask, resp *AgentTaskResponse, runtimeID, runtimeWorkspaceID string) *claimBuildFailure {
+func (h *Handler) populateChatRoomClaim(ctx context.Context, task *db.AgentTaskQueue, roomTask db.ChatRoomTask, resp *AgentTaskResponse, runtimeID, runtimeWorkspaceID string, runtimeMetadata []byte) *claimBuildFailure {
 	room, err := h.Queries.GetChatRoom(ctx, roomTask.RoomID)
 	if err != nil {
 		return &claimBuildFailure{outcome: "error_chat_room", status: http.StatusInternalServerError, message: "failed to load chat room"}
@@ -724,6 +725,18 @@ func (h *Handler) populateChatRoomClaim(ctx context.Context, task *db.AgentTaskQ
 	}
 	resp.ThreadName = room.Title
 	if service.IsInternalChatRoomKind(roomTask.Kind) {
+		if !runtimeSupportsChatRoomInternal(runtimeMetadata) {
+			// A stale hidden task created before capability gating should be
+			// discarded rather than handed to an old daemon that cannot render it.
+			_, _ = h.Queries.UpdateChatRoomTaskState(ctx, roomTask.ID, "failed", pgtype.UUID{}, pgtype.UUID{})
+			return h.failClaimedTaskBeforeLaunch(
+				ctx, task,
+				"当前运行时暂不支持群聊后台整理任务，已跳过。",
+				taskfailure.ReasonEnvironmentPrepareFailed,
+				"chat_room_internal_unsupported", http.StatusConflict,
+				"chat room internal task unsupported by runtime",
+			)
+		}
 		// Hidden maintenance task: lightweight context only. It must not resume
 		// or overwrite the leader's room session, advance its read cursor, or
 		// inject project/worktree context.
@@ -863,7 +876,17 @@ func (h *Handler) populateChatRoomClaim(ctx context.Context, task *db.AgentTaskQ
 			}
 		}
 	}
-	resp.ChatRoom = ctxRoom
+	if runtimeSupportsChatRoom(runtimeMetadata) {
+		resp.ChatRoom = ctxRoom
+	} else {
+		// Compatibility path for older daemons (e.g. 0.13.0 / 0.14.2 or a
+		// pre-restart process that ignores chat_room): deliver a self-contained
+		// room prompt through the chat fields the old daemon already renders.
+		// The server still writes the final output back into the room.
+		resp.ChatRoom = nil
+		resp.ChatSessionID = uuidToString(room.ID)
+		resp.ChatMessage = buildLegacyChatRoomPrompt(room, ctxRoom, roomTask)
+	}
 
 	// Project context inheritance (same as 1:1 web chat).
 	projectCtx, projectErr := h.resolveClaimProjectContext(ctx, room.ProjectID, room.WorkspaceID)
@@ -999,6 +1022,11 @@ func (h *Handler) chatRoomMaybeEnqueueInternal(ctx context.Context, roomID pgtyp
 	runtime, err := h.Queries.GetAgentRuntime(ctx, leader.RuntimeID)
 	if err != nil || runtime.Status != "online" {
 		slog.Debug("chat room internal task skipped: leader runtime unavailable",
+			"room_id", uuidToString(room.ID), "kind", kind)
+		return
+	}
+	if !runtimeSupportsChatRoomInternal(runtime.Metadata) {
+		slog.Debug("chat room internal task skipped: leader runtime lacks internal support",
 			"room_id", uuidToString(room.ID), "kind", kind)
 		return
 	}

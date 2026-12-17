@@ -787,6 +787,11 @@ func main() {
 	// work, so there is no separate queue TTL to tune: a busy runtime keeps its
 	// backlog, and a departed one retires everything it owned at once.
 	go h.RunQoderConnections(sweepCtx, pool, "http://localhost:"+port)
+	chatRoomTaskTimeout := envDuration("MULTICA_CHAT_ROOM_TASK_TIMEOUT", handler.DefaultChatRoomTaskTimeout)
+	if chatRoomTaskTimeout <= 0 {
+		chatRoomTaskTimeout = handler.DefaultChatRoomTaskTimeout
+	}
+	go runChatRoomSweeper(sweepCtx, h, chatRoomTaskTimeout)
 	go runRuntimeSweeper(sweepCtx, queries, liveness, taskSvc, bus, runtimeReconnectGrace)
 	if telemetryWorker != nil {
 		go telemetryWorker.Run(sweepCtx)

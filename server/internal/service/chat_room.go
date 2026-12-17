@@ -151,7 +151,7 @@ func (s *TaskService) completeChatRoomTaskTx(
 			return fmt.Errorf("update room member session: %w", err)
 		}
 	}
-	if roomTask.State == "completed" || roomTask.State == "cancelled" {
+	if roomTask.State == "completed" || roomTask.State == "cancelled" || roomTask.State == "failed" {
 		return nil
 	}
 	if internal {

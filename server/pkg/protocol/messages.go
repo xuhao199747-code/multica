@@ -113,6 +113,14 @@ const (
 	// PendingWorkKindLarkCLIEnsure notifications and reports companion lark-cli
 	// installation progress via POST /api/daemon/runtimes/{id}/cli-tools.
 	DaemonCapabilityLarkCLIAutoInstallV1 = "lark-cli-auto-install-v1"
+	// DaemonCapabilityChatRoomV1 advertises that the daemon understands
+	// ChatRoomRunContext and renders the group-chat prompt. Older daemons keep
+	// working for basic room turns via the server's legacy chat-prompt fallback.
+	DaemonCapabilityChatRoomV1 = "chat-room-v1"
+	// DaemonCapabilityChatRoomInternalV1 advertises that the daemon renders the
+	// hidden internal maintenance prompt (memory review / rolling summary).
+	// Daemons without it must never be queued those hidden room tasks.
+	DaemonCapabilityChatRoomInternalV1 = "chat-room-internal-v1"
 
 	TaskSupplementFailureTurnNotStarted   = "turn_not_started"
 	TaskSupplementFailureProviderRejected = "provider_rejected"
