@@ -63,6 +63,14 @@ func TestRoomMemberKeywordMatch(t *testing.T) {
 	if !strings.Contains(roomMemberProfile(dev), "代码") {
 		t.Fatal("profile helper lost description")
 	}
+	// Agent.Instructions is deliberately outside deterministic keyword matching.
+	instructionsOnly := roomMemberInfo{Agent: testRoomAgent("普通成员", "", "负责代码开发、报错排查和系统架构")}
+	if hits := roomMemberMatchedKeywords(instructionsOnly, "帮我看看这段代码的报错"); len(hits) != 0 {
+		t.Fatalf("instructions-only agent must not match deterministic keywords, got %v", hits)
+	}
+	if strings.Contains(roomMemberProfile(instructionsOnly), "代码") {
+		t.Fatalf("profile must not include Agent.Instructions: %q", roomMemberProfile(instructionsOnly))
+	}
 }
 
 func testRoomAgent(name, description, instructions string) db.Agent {
@@ -83,5 +91,114 @@ func TestManualRoomMentionsWithoutPicker(t *testing.T) {
 		if targets, all := matchRoomMentions(content, infos); !all || len(targets) != len(infos) {
 			t.Fatalf("%q match = %+v all=%v, want all members", content, targets, all)
 		}
+	}
+}
+
+func TestIsRoomNaturalAllCall(t *testing.T) {
+	cases := []struct {
+		input string
+		want  bool
+	}{
+		{"都出来嗨", true},
+		{"都出来嗨！", true},
+		{"大家都说说", true},
+		{"全员", true},
+		{"出来报到", true},
+		{"你们都在吗", true},
+		{"全体出来报到", true},
+		{"都别潜水了，都出来说说", true},
+		{"@all 都出来", true},
+		{"帮我看下全员大会的通知", false},
+		{"帮我写代码", false},
+		{"这个方案全员讨论过了吗", false},
+		{"让冬狮郎处理一下", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := isRoomNaturalAllCall(tc.input); got != tc.want {
+			t.Errorf("isRoomNaturalAllCall(%q) = %v, want %v", tc.input, got, tc.want)
+		}
+	}
+}
+
+func testRoomMemberInfo(agentID, name, description, instructions string) roomMemberInfo {
+	return roomMemberInfo{
+		Member: db.ChatRoomMember{AgentID: parseUUID(agentID)},
+		Agent:  testRoomAgent(name, description, instructions),
+	}
+}
+
+func TestMatchRoomMentionsSupportsFullNameAndShortAlias(t *testing.T) {
+	infos := []roomMemberInfo{
+		testRoomMemberInfo("11111111-1111-1111-1111-111111111111", "冬狮郎-研发", "", ""),
+		testRoomMemberInfo("22222222-2222-2222-2222-222222222222", "白哉-设计", "", ""),
+	}
+	for _, content := range []string{"@冬狮郎 你来看下", "@冬狮郎-研发 你来看下"} {
+		targets, all := matchRoomMentions(content, infos)
+		if all || len(targets) != 1 || uuidToString(targets[0].Member.AgentID) != "11111111-1111-1111-1111-111111111111" {
+			t.Fatalf("matchRoomMentions(%q) = %+v all=%v, want only 冬狮郎", content, targets, all)
+		}
+	}
+	if targets, all := matchRoomMentions("冬狮郎你来看下", infos); all || len(targets) != 0 {
+		t.Fatalf("plain name without @ must not match @mention path: %+v", targets)
+	}
+}
+
+func TestMatchRoomPlainNameCalloutsConservative(t *testing.T) {
+	infos := []roomMemberInfo{
+		testRoomMemberInfo("11111111-1111-1111-1111-111111111111", "冬狮郎-研发", "", ""),
+		testRoomMemberInfo("22222222-2222-2222-2222-222222222222", "白哉-设计", "", ""),
+	}
+	names := func(in []roomMemberInfo) string {
+		var out []string
+		for _, info := range in {
+			out = append(out, info.Agent.Name)
+		}
+		return strings.Join(out, ",")
+	}
+	cases := []struct {
+		input string
+		want  string
+	}{
+		{"冬狮郎、白哉出来报到", "冬狮郎-研发,白哉-设计"},
+		{"冬狮郎，你来看下这个问题", "冬狮郎-研发"},
+		{"让冬狮郎处理一下", "冬狮郎-研发"},
+		{"这件事冬狮郎已经做过了", ""},
+		{"团队里白哉做得很好", ""},
+		{"@冬狮郎 你来看下", ""},
+	}
+	for _, tc := range cases {
+		if got := names(matchRoomPlainNameCallouts(tc.input, infos)); got != tc.want {
+			t.Errorf("matchRoomPlainNameCallouts(%q) = %q, want %q", tc.input, got, tc.want)
+		}
+	}
+}
+
+func TestAmbiguousShortAliasesAreNotSelected(t *testing.T) {
+	infos := []roomMemberInfo{
+		testRoomMemberInfo("11111111-1111-1111-1111-111111111111", "研发-前端", "", ""),
+		testRoomMemberInfo("22222222-2222-2222-2222-222222222222", "研发-后端", "", ""),
+		testRoomMemberInfo("33333333-3333-3333-3333-333333333333", "设计-视觉", "", ""),
+	}
+	// Duplicate short alias "研发" must not select both members or guess one.
+	if targets, _ := matchRoomMentions("@研发 你来看下", infos); len(targets) != 0 {
+		t.Fatalf("@研发 ambiguous alias selected %+v, want none", targets)
+	}
+	if targets := matchRoomPlainNameCallouts("研发，你来看下", infos); len(targets) != 0 {
+		t.Fatalf("plain 研发 ambiguous alias selected %+v, want none", targets)
+	}
+	// Unique full names still resolve exactly one member.
+	targets, _ := matchRoomMentions("@研发-前端 你来看下", infos)
+	if len(targets) != 1 || uuidToString(targets[0].Member.AgentID) != "11111111-1111-1111-1111-111111111111" {
+		t.Fatalf("@研发-前端 targets = %+v, want only 研发-前端", targets)
+	}
+	plain := matchRoomPlainNameCallouts("研发-后端，你来看下", infos)
+	if len(plain) != 1 || uuidToString(plain[0].Member.AgentID) != "22222222-2222-2222-2222-222222222222" {
+		t.Fatalf("plain 研发-后端 targets = %+v, want only 研发-后端", plain)
+	}
+	// Unique alias stays usable.
+	targets, _ = matchRoomMentions("@设计 你来看下", infos)
+	if len(targets) != 1 || uuidToString(targets[0].Member.AgentID) != "33333333-3333-3333-3333-333333333333" {
+		t.Fatalf("@设计 targets = %+v, want only 设计-视觉", targets)
 	}
 }

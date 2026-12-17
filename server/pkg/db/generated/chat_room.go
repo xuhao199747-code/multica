@@ -701,6 +701,16 @@ func (q *Queries) IncrementChatRoomTaskAssignments(ctx context.Context, rootTask
 	return n, err
 }
 
+// DecrementChatRoomTaskAssignments rolls back a just-incremented assignment
+// counter when creating or enqueueing the assignment task failed.
+func (q *Queries) DecrementChatRoomTaskAssignments(ctx context.Context, rootTaskID pgtype.UUID) (int32, error) {
+	var n int32
+	err := q.db.QueryRow(ctx, `
+		UPDATE chat_room_task SET assignment_count = GREATEST(assignment_count - 1, 0), updated_at = now()
+		WHERE id = $1 RETURNING assignment_count`, rootTaskID).Scan(&n)
+	return n, err
+}
+
 func (q *Queries) IncrementChatRoomTaskReplies(ctx context.Context, rootTaskID pgtype.UUID) (int32, error) {
 	var n int32
 	err := q.db.QueryRow(ctx, `
@@ -973,6 +983,19 @@ func (q *Queries) ClaimChatRoomTaskTerminal(ctx context.Context, id pgtype.UUID)
 		return false, err
 	}
 	return tag.RowsAffected() > 0, nil
+}
+
+// HasActiveChatRoomTaskByKind reports whether a room currently has a
+// queued or running task of the given kind. Backed by an indexed SQL EXISTS
+// rather than scanning a recent task page in Go.
+func (q *Queries) HasActiveChatRoomTaskByKind(ctx context.Context, roomID pgtype.UUID, kind string) (bool, error) {
+	var exists bool
+	err := q.db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM chat_room_task
+			WHERE room_id = $1 AND kind = $2 AND state IN ('queued', 'running')
+		)`, roomID, kind).Scan(&exists)
+	return exists, err
 }
 
 // GetChatRoomTaskByID is a small helper to distinguish pgx no-rows cleanly.

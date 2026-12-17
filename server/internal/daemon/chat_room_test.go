@@ -92,6 +92,11 @@ func TestBuildPromptRoutesRoomTaskToRoomPrompt(t *testing.T) {
 	if !strings.Contains(out, "group chat room") {
 		t.Fatalf("expected room prompt, got:\n%s", out)
 	}
+	for _, want := range []string{"@成员名", "不要只写成员名字"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("leader room prompt missing explicit @成员名 rule %q:\n%s", want, out)
+		}
+	}
 	if strings.Contains(out, "Your assigned issue ID") {
 		t.Fatalf("room task must not render issue prompt:\n%s", out)
 	}
@@ -115,6 +120,58 @@ func TestBuildChatRoomPromptInternalMaintenanceOmitsRoomTools(t *testing.T) {
 	for _, forbidden := range []string{"multica room assign", "multica room result", "multica room reply", "Room collaboration rules"} {
 		if strings.Contains(out, forbidden) {
 			t.Errorf("internal room prompt leaked %q\n--- output ---\n%s", forbidden, out)
+		}
+	}
+}
+
+func TestBuildChatRoomPromptBindsEachMembersOwnIdentity(t *testing.T) {
+	members := []ChatRoomMemberData{
+		{AgentID: "lead-1", Name: "山本-指挥", Role: "leader", Description: "负责统筹协调"},
+		{AgentID: "a-kyo", Name: "京乐-验收", Role: "member", Description: "负责验收和回归检查"},
+		{AgentID: "a-byakuya", Name: "白哉-设计", Role: "member", Description: "负责界面视觉设计"},
+		{AgentID: "a-toshiro", Name: "冬狮郎-接单", Role: "member", Description: "负责接单和需求整理"},
+	}
+	for _, self := range members {
+		roleLabel := "成员"
+		if self.Role == "leader" {
+			roleLabel = "队长"
+		}
+		out := buildChatRoomPrompt(Task{ChatRoom: &ChatRoomRunContextData{
+			RoomID: "room-1", Title: "老六", Role: self.Role, IsLeader: self.Role == "leader",
+			AgentID: self.AgentID, AgentName: self.Name, AgentDescription: self.Description,
+			RoomTaskID: "rt-1", RootTaskID: "rt-1", TaskKind: "root",
+			Instruction: "报一下名字和职责", RoomLeadAgentID: "lead-1", MemoryLimit: 32,
+			Members: members,
+		}}, promptOpts{})
+		identityIdx := strings.Index(out, "你是群里的「"+self.Name+"」")
+		genericIdx := strings.Index(out, "You are running as an agent member")
+		if identityIdx < 0 || genericIdx < 0 || identityIdx > genericIdx {
+			t.Errorf("%s identity binding must appear at the very beginning of prompt", self.Name)
+		}
+		for _, want := range []string{
+			"你是群里的「" + self.Name + "」",
+			"Agent ID: " + self.AgentID,
+			"本群身份：" + roleLabel,
+			"职责：" + self.Description,
+			"成员名单（roster）里只有你自己是你「" + self.Name + "」",
+			"禁止自称、扮演或冒充其他成员",
+			"禁止替其他成员报到或作答",
+			"回复落款/自我介绍必须用你自己的名字与角色",
+			"回应群内点名时只用自己的身份",
+			"- 山本-指挥（队长；职责：负责统筹协调） [leader]",
+			"[你/当前成员]",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("%s prompt missing %q\n--- output ---\n%s", self.Name, want, out)
+			}
+		}
+		for _, other := range members {
+			if other.AgentID == self.AgentID {
+				continue
+			}
+			if strings.Contains(out, "你是群里的「"+other.Name+"」") {
+				t.Errorf("%s prompt labels self as other member %s", self.Name, other.Name)
+			}
 		}
 	}
 }

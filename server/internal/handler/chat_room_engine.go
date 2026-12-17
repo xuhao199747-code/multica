@@ -25,7 +25,9 @@ import (
 // claim payload (and rendered by BuildPrompt into the room prompt section).
 type ChatRoomRunContext struct {
 	RoomID                 string                `json:"room_id"`
+	AgentID                string                `json:"agent_id,omitempty"`
 	AgentName              string                `json:"agent_name,omitempty"`
+	AgentDescription       string                `json:"agent_description,omitempty"`
 	Title                  string                `json:"title"`
 	Instructions           string                `json:"instructions,omitempty"`
 	Role                   string                `json:"role"`
@@ -53,9 +55,10 @@ type ChatRoomRunContext struct {
 }
 
 type ChatRoomMemberView struct {
-	AgentID string `json:"agent_id"`
-	Name    string `json:"name"`
-	Role    string `json:"role"`
+	AgentID     string `json:"agent_id"`
+	Name        string `json:"name"`
+	Role        string `json:"role"`
+	Description string `json:"description,omitempty"`
 }
 
 type ChatRoomMessageView struct {
@@ -353,68 +356,57 @@ func (h *Handler) chatRoomOrchestrateCompletedTask(ctx context.Context, room db.
 		return
 	}
 	isLead := uuidToString(fresh.OwnerAgentID) == uuidToString(room.LeadAgentID)
-	hasActiveChildren := false
+	// One room-wide check for every completion path (including opening / @all,
+	// where the leader and members are separate root tasks): only the last
+	// active visible task in the room emits the final human notification.
+	otherVisibleActive := false
 	if tasks, terr := h.Queries.ListChatRoomTasks(ctx, room.ID, 100); terr == nil {
 		for _, t := range tasks {
-			if t.ID == fresh.ID || t.RootTaskID != fresh.RootTaskID {
+			if t.ID == fresh.ID || service.IsInternalChatRoomKind(t.Kind) {
 				continue
 			}
 			if t.State == "queued" || t.State == "running" {
-				hasActiveChildren = true
+				otherVisibleActive = true
 				break
 			}
 		}
 	}
-	// 成员回复就是普通群消息：不再固定为队长生成「汇总」任务或“请给最终汇总”
-	// 提示词。多条成员回复并行时，只在最后一条也结束后给大王发一次完成通知。
-	if !isLead {
-		otherActive := false
-		if tasks, terr := h.Queries.ListChatRoomTasks(ctx, room.ID, 100); terr == nil {
-			for _, t := range tasks {
-				if t.ID == fresh.ID || service.IsInternalChatRoomKind(t.Kind) {
-					continue
-				}
-				if t.State == "queued" || t.State == "running" {
-					otherActive = true
-					break
-				}
-			}
-		}
-		if !otherActive {
-			h.publishChatRoom(protocol.EventChatRoomNotification, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
-				"room_id":    uuidToString(room.ID),
-				"kind":       "final_summary",
-				"message_id": uuidToString(fresh.ResultMessageID),
-				"title":      room.Title,
-			})
-		}
+	publishListChanged := func() {
 		h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
 			"room_id": uuidToString(room.ID),
 		})
-		return
 	}
-	isFinal := fresh.Kind == "summary" || (isLead && (fresh.Kind == "root" || fresh.Kind == "reassign") && !hasActiveChildren)
-	if isFinal {
-		// Final answer of this round: notify the human only here.
+	publishFinalNotification := func() {
 		h.publishChatRoom(protocol.EventChatRoomNotification, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
 			"room_id":    uuidToString(room.ID),
 			"kind":       "final_summary",
 			"message_id": uuidToString(fresh.ResultMessageID),
 			"title":      room.Title,
 		})
-		h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
-			"room_id": uuidToString(room.ID),
-		})
+	}
+	// 成员回复就是普通群消息：不再固定为队长生成「汇总」任务或“请给最终汇总”
+	// 提示词。多条成员回复并行时，只在最后一条也结束后给大王发一次完成通知。
+	if !isLead {
+		if !otherVisibleActive {
+			publishFinalNotification()
+		}
+		publishListChanged()
+		return
+	}
+	isFinalKind := fresh.Kind == "summary" || fresh.Kind == "root" || fresh.Kind == "reassign"
+	if isFinalKind && !otherVisibleActive {
+		// Final answer of this round: notify the human only here.
+		publishFinalNotification()
+		publishListChanged()
 		// Hidden maintenance is intentionally not enqueued here: the periodic
 		// scheduler creates it only after the room stays quiet so consecutive
 		// chat turns are debounced and user messages never wait behind it.
 		return
 	}
-	// A lead-owned follow-up (e.g. replying to a member) stays inside the
-	// room and does not page the human.
-	h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
-		"room_id": uuidToString(room.ID),
-	})
+	// A lead-owned follow-up (e.g. replying to a member) or an answer that
+	// still has sibling replies in flight stays inside the room and does not
+	// page the human yet.
+	publishListChanged()
 }
 
 // ---- Task control (human) ----
@@ -839,16 +831,29 @@ func (h *Handler) populateChatRoomClaim(ctx context.Context, task *db.AgentTaskQ
 	}
 	memberNames := map[string]string{}
 	for _, m := range members {
-		name := uuidToString(m.AgentID)
+		agentID := uuidToString(m.AgentID)
+		name := agentID
+		description := ""
 		if agent, aerr := h.Queries.GetAgent(ctx, m.AgentID); aerr == nil {
 			name = agent.Name
+			description = truncateRoomRunes(strings.TrimSpace(agent.Description), 160)
 		}
-		memberNames[uuidToString(m.AgentID)] = name
+		memberNames[agentID] = name
 		ctxRoom.Members = append(ctxRoom.Members, ChatRoomMemberView{
-			AgentID: uuidToString(m.AgentID), Name: name, Role: m.Role,
+			AgentID: agentID, Name: name, Role: m.Role, Description: description,
 		})
+		if agentID == uuidToString(task.AgentID) {
+			ctxRoom.AgentID = agentID
+			ctxRoom.AgentName = name
+			ctxRoom.AgentDescription = description
+		}
 	}
-	ctxRoom.AgentName = memberNames[uuidToString(task.AgentID)]
+	if ctxRoom.AgentID == "" {
+		ctxRoom.AgentID = uuidToString(task.AgentID)
+	}
+	if ctxRoom.AgentName == "" {
+		ctxRoom.AgentName = memberNames[ctxRoom.AgentID]
+	}
 	// Trigger and reply-to quoted messages.
 	if roomTask.TriggerMessageID.Valid {
 		if msg, merr := h.Queries.GetChatRoomMessage(ctx, roomTask.TriggerMessageID); merr == nil {
@@ -1838,11 +1843,14 @@ func (h *Handler) AgentRoomTaskInfo(w http.ResponseWriter, r *http.Request) {
 	members, _ := h.Queries.ListChatRoomMembers(r.Context(), scope.Room.ID)
 	outMembers := make([]ChatRoomMemberView, 0, len(members))
 	for _, m := range members {
-		name := uuidToString(m.AgentID)
+		agentID := uuidToString(m.AgentID)
+		name := agentID
+		description := ""
 		if agent, aerr := h.Queries.GetAgent(r.Context(), m.AgentID); aerr == nil {
 			name = agent.Name
+			description = truncateRoomRunes(strings.TrimSpace(agent.Description), 160)
 		}
-		outMembers = append(outMembers, ChatRoomMemberView{AgentID: uuidToString(m.AgentID), Name: name, Role: m.Role})
+		outMembers = append(outMembers, ChatRoomMemberView{AgentID: agentID, Name: name, Role: m.Role, Description: description})
 	}
 	memories, _ := h.Queries.ListChatRoomMemories(r.Context(), scope.Room.ID)
 	writeJSON(w, http.StatusOK, map[string]any{

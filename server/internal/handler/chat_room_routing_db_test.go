@@ -3,15 +3,20 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/daemon"
+	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/testutil"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
+	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
 func setRoomAgentProfile(t *testing.T, agentID, description, instructions string) {
@@ -488,5 +493,385 @@ func TestChatRoomDB_ExplicitMultipleMentionsRouteToEach(t *testing.T) {
 	}
 	if !owners[a1] || !owners[a2] || owners[fx.LeadID] {
 		t.Fatalf("multi-mention owners = %+v", owners)
+	}
+}
+
+func TestChatRoomDB_LeaderKeywordDoesNotCompeteWithMatchingMember(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 2)
+	a1, a2 := fx.Members[1], fx.Members[2]
+	// Both the leader description and the dev member description carry the
+	// same keywords; only the non-leader member may be selected.
+	setRoomAgentProfile(t, fx.LeadID, "负责研发代码和报错处理的队长", "")
+	setRoomAgentProfile(t, a1, "负责研发和代码，排查报错", "")
+	setRoomAgentProfile(t, a2, "负责视觉设计、海报和界面配色", "")
+
+	_, tasks := sendRoomMessage(t, fx.RoomID, "帮我看看这段代码的报错")
+	if len(tasks) != 1 || tasks[0].OwnerAgentID != a1 {
+		t.Fatalf("leader-keyword routing tasks = %+v, want only member %s (leader %s must not be included)", tasks, a1, fx.LeadID)
+	}
+	if got := roomTaskCountByKind(t, fx.RoomID, "route"); got != 0 {
+		t.Fatalf("leader-keyword deterministic routing created %d hidden route tasks, want 0", got)
+	}
+
+	// When no non-leader member matches, the leader may still be the
+	// deterministic target for a leader-domain keyword.
+	fx2 := newChatRoomTestFixture(t, "", 2)
+	setRoomAgentProfile(t, fx2.LeadID, "负责项目排期和进度协调", "")
+	setRoomAgentProfile(t, fx2.Members[1], "负责研发和代码", "")
+	setRoomAgentProfile(t, fx2.Members[2], "负责视觉设计和海报", "")
+	_, tasks = sendRoomMessage(t, fx2.RoomID, "帮我安排一下项目排期和进度")
+	if len(tasks) != 1 || tasks[0].OwnerAgentID != fx2.LeadID {
+		t.Fatalf("leader fallback keyword routing tasks = %+v, want only leader %s", tasks, fx2.LeadID)
+	}
+}
+
+func TestChatRoomDB_ActiveRouteDoesNotStackQueue(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 2)
+	setRoomAgentProfile(t, fx.Members[1], "负责海外沟通协调", "")
+	setRoomAgentProfile(t, fx.Members[2], "负责用户访谈整理", "")
+
+	_, tasks := sendRoomMessage(t, fx.RoomID, "你怎么看这件事")
+	if len(tasks) != 0 {
+		t.Fatalf("first ambiguous message should create hidden route, got tasks %+v", tasks)
+	}
+	if got := roomTaskCountByKind(t, fx.RoomID, "route"); got != 1 {
+		t.Fatalf("route task count after first message = %d, want 1", got)
+	}
+	// Second ambiguous message while the first route is still active must not
+	// enqueue another hidden route task; it falls back to a visible leader reply.
+	_, tasks = sendRoomMessage(t, fx.RoomID, "那你再想想该怎么办")
+	if len(tasks) != 1 || tasks[0].OwnerAgentID != fx.LeadID {
+		t.Fatalf("second ambiguous message tasks = %+v, want single visible leader fallback", tasks)
+	}
+	if got := roomTaskCountByKind(t, fx.RoomID, "route"); got != 1 {
+		t.Fatalf("active route stacked queue: route task count = %d, want 1", got)
+	}
+	var mode struct {
+		RouteMode string `json:"route_mode"`
+	}
+	if err := json.Unmarshal([]byte(taskMetadataJSON(t, tasks[0].ID)), &mode); err != nil || mode.RouteMode != "leader_fallback" {
+		t.Fatalf("second message task metadata = %s (err=%v), want leader_fallback", taskMetadataJSON(t, tasks[0].ID), err)
+	}
+}
+
+func TestChatRoomDB_LeaderMentionEnqueueFailureRollsBackAssignmentCount(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	runtimeID := handlerTestRuntimeID(t)
+	fx := newChatRoomTestFixture(t, "", 1)
+	a1 := fx.Members[1]
+
+	_, tasks := sendRoomMessage(t, fx.RoomID, "处理一下")
+	if len(tasks) != 1 {
+		t.Fatalf("setup tasks = %d", len(tasks))
+	}
+	// Remove the member's runtime so enqueueing its assignment fails after the
+	// assignment counter has been incremented.
+	if _, err := testPool.Exec(ctx, `UPDATE agent SET runtime_id = NULL WHERE id = $1`, a1); err != nil {
+		t.Fatalf("clear member runtime: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), `UPDATE agent SET runtime_id = $2 WHERE id = $1`, a1, runtimeID)
+	})
+
+	leadClaim := claimNextRoomTask(t, runtimeID)
+	startRoomAgentTask(t, leadClaim.ID)
+	completeRoomAgentTask(t, leadClaim.ID, "@"+fx.Names[a1]+" 你来做这个", "")
+	root := roomTaskByID(t, leadClaim.ChatRoom.RoomTaskID)
+	if root.AssignmentCount != 0 {
+		t.Fatalf("assignment_count after failed enqueue = %d, want rolled back to 0", root.AssignmentCount)
+	}
+	assertNoPendingRoomApprovals(t, fx.RoomID)
+}
+
+func TestChatRoomDB_GreetingAndAtAllNotifyOnlyAfterLastVisibleReply(t *testing.T) {
+	requireDB(t)
+	runtimeID := handlerTestRuntimeID(t)
+
+	for _, tc := range []struct {
+		name    string
+		message string
+	}{
+		{"greeting_opening", "大家好"},
+		{"human_at_all", "@all 大家各自说一句"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newChatRoomTestFixture(t, "", 2)
+			var mu sync.Mutex
+			var notifications []events.Event
+			testHandler.Bus.Subscribe(protocol.EventChatRoomNotification, func(e events.Event) {
+				payload, _ := e.Payload.(map[string]any)
+				if payload["room_id"] != fx.RoomID {
+					return
+				}
+				mu.Lock()
+				notifications = append(notifications, e)
+				mu.Unlock()
+			})
+			_, tasks := sendRoomMessage(t, fx.RoomID, tc.message)
+			if len(tasks) != 3 {
+				t.Fatalf("%s created %d tasks, want 3", tc.message, len(tasks))
+			}
+			// Complete the leader's reply first while the members are still queued:
+			// it must not emit final_summary yet.
+			leadClaim := claimNextRoomTask(t, runtimeID)
+			if leadClaim.ChatRoom == nil || !leadClaim.ChatRoom.IsLeader {
+				t.Fatalf("expected leader first, got %+v", leadClaim.ChatRoom)
+			}
+			startRoomAgentTask(t, leadClaim.ID)
+			completeRoomAgentTask(t, leadClaim.ID, "大家好，我是队长", "")
+			mu.Lock()
+			if len(notifications) != 0 {
+				got := len(notifications)
+				mu.Unlock()
+				t.Fatalf("leader completion emitted final notification while member replies are still active: %d", got)
+			}
+			mu.Unlock()
+			// Complete the two member replies; only the last one notifies once.
+			for i := 0; i < 2; i++ {
+				claim := claimNextRoomTask(t, runtimeID)
+				startRoomAgentTask(t, claim.ID)
+				completeRoomAgentTask(t, claim.ID, "我是成员，大家好", "")
+				mu.Lock()
+				got := len(notifications)
+				mu.Unlock()
+				if i == 0 && got != 0 {
+					t.Fatalf("first member completion notified early: %d", got)
+				}
+				if i == 1 && got != 1 {
+					t.Fatalf("last visible completion notifications = %d, want 1", got)
+				}
+			}
+		})
+	}
+}
+
+func TestChatRoomDB_NaturalAllCallWithoutAtAllWakesEveryoneAndEachReplies(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	runtimeID := handlerTestRuntimeID(t)
+
+	cases := []struct {
+		name     string
+		message  string
+		metadata string
+		legacy   bool
+	}{
+		{
+			name:     "legacy_013_natural_all",
+			message:  "都出来嗨",
+			metadata: `{"cli_version":"0.13.0","capabilities":["rpc-v1"]}`,
+			legacy:   true,
+		},
+		{
+			name:     "new_runtime_dajia_doushuoshuo",
+			message:  "大家都说说",
+			metadata: `{"capabilities":["chat-room-v1","chat-room-internal-v1"]}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setTestRuntimeMetadata(t, runtimeID, tc.metadata)
+			fx := newChatRoomTestFixture(t, "", 2)
+			_, tasks := sendRoomMessage(t, fx.RoomID, tc.message)
+			if len(tasks) != 3 {
+				t.Fatalf("%q created %d tasks, want all 3 members", tc.message, len(tasks))
+			}
+			owners := map[string]bool{}
+			for _, task := range tasks {
+				owners[task.OwnerAgentID] = true
+				if !strings.Contains(task.ExpectedResult, "1–2 句") || !strings.Contains(task.ExpectedResult, "简短") {
+					t.Fatalf("natural all-call task expected_result = %q, want brief natural reply guidance", task.ExpectedResult)
+				}
+				var meta struct {
+					RouteMode string `json:"route_mode"`
+				}
+				if err := json.Unmarshal([]byte(taskMetadataJSON(t, task.ID)), &meta); err != nil || meta.RouteMode != "natural_all" {
+					t.Fatalf("natural all-call task metadata = %s (err=%v), want natural_all", taskMetadataJSON(t, task.ID), err)
+				}
+			}
+			for _, id := range fx.Members {
+				if !owners[id] {
+					t.Fatalf("natural all-call missed member %s: owners=%+v", id, owners)
+				}
+			}
+			if got := roomTaskCountByKind(t, fx.RoomID, "route"); got != 0 {
+				t.Fatalf("natural all-call created %d hidden route tasks, want 0", got)
+			}
+			// Every member must actually claim and reply with a normal short
+			// message, not just have the leader talk about calling them.
+			for i := 0; i < 3; i++ {
+				claim := claimNextRoomTask(t, runtimeID)
+				if tc.legacy {
+					if claim.ChatRoom != nil {
+						t.Fatalf("legacy runtime received structured room context: %+v", claim.ChatRoom)
+					}
+				} else if claim.ChatRoom == nil {
+					t.Fatal("new runtime claim missing chat_room context")
+				}
+				startRoomAgentTask(t, claim.ID)
+				completeRoomAgentTask(t, claim.ID, fmt.Sprintf("来啦，第%d个报到", i+1), "")
+			}
+			replies := map[string]int{}
+			for _, m := range roomMessages(t, fx.RoomID) {
+				if m.SenderType == "agent" && m.SenderID.Valid {
+					replies[uuidToString(m.SenderID)]++
+				}
+			}
+			for _, id := range fx.Members {
+				if replies[id] == 0 {
+					t.Fatalf("member %s did not post a natural reply for %q; replies=%+v", id, tc.message, replies)
+				}
+			}
+			_ = ctx
+		})
+	}
+}
+
+func TestChatRoomDB_LegacyLeaderPlainNameCalloutDispatchesMembers(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	runtimeID := handlerTestRuntimeID(t)
+	setTestRuntimeMetadata(t, runtimeID, `{"cli_version":"0.13.0","capabilities":["rpc-v1"]}`)
+	fx := newChatRoomTestFixture(t, "", 2)
+	a1, a2 := fx.Members[1], fx.Members[2]
+
+	_, tasks := sendRoomMessage(t, fx.RoomID, "帮我处理一个事情")
+	if len(tasks) != 1 || tasks[0].OwnerAgentID != fx.LeadID {
+		t.Fatalf("legacy setup tasks = %+v, want leader fallback", tasks)
+	}
+	leadClaim := claimNextRoomTask(t, runtimeID)
+	if leadClaim.ChatRoom != nil {
+		t.Fatalf("legacy runtime received structured room context: %+v", leadClaim.ChatRoom)
+	}
+	for _, want := range []string{"点名时必须带 @", "@成员名"} {
+		if !strings.Contains(leadClaim.ChatMessage, want) {
+			t.Fatalf("legacy leader prompt missing %q:\n%s", want, leadClaim.ChatMessage)
+		}
+	}
+	startRoomAgentTask(t, leadClaim.ID)
+	// Leader writes roster names WITHOUT @ in the screenshot style.
+	completeRoomAgentTask(t, leadClaim.ID, fx.Names[a1]+"、"+fx.Names[a2]+" 你们出来报到，看看这个问题", "")
+
+	var assignments int
+	if err := testPool.QueryRow(ctx, `SELECT count(*) FROM chat_room_task WHERE room_id = $1 AND kind = 'assignment'`, fx.RoomID).Scan(&assignments); err != nil {
+		t.Fatalf("count assignments: %v", err)
+	}
+	if assignments != 2 {
+		t.Fatalf("plain-name leader callout created %d assignments, want 2", assignments)
+	}
+	// Each called member is actually woken and posts a normal short reply.
+	for i := 0; i < 2; i++ {
+		claim := claimNextRoomTask(t, runtimeID)
+		if claim.ChatRoom != nil {
+			t.Fatalf("legacy member received structured room context: %+v", claim.ChatRoom)
+		}
+		startRoomAgentTask(t, claim.ID)
+		completeRoomAgentTask(t, claim.ID, fmt.Sprintf("收到，我来看看（%d）", i+1), "")
+	}
+	replies := map[string]int{}
+	for _, m := range roomMessages(t, fx.RoomID) {
+		if m.SenderType == "agent" && m.SenderID.Valid && strings.Contains(m.Content, "我来看看") {
+			replies[uuidToString(m.SenderID)]++
+		}
+	}
+	if replies[a1] == 0 || replies[a2] == 0 {
+		t.Fatalf("called members did not both reply naturally: %+v", replies)
+	}
+	if got := roomTaskCountByKind(t, fx.RoomID, "summary"); got != 0 {
+		t.Fatalf("plain-name leader callout created %d summary tasks, want 0", got)
+	}
+}
+
+func TestChatRoomDB_RoomClaimPromptBindsEachMembersOwnIdentity(t *testing.T) {
+	requireDB(t)
+	runtimeID := handlerTestRuntimeID(t)
+
+	cases := []struct {
+		name     string
+		metadata string
+		legacy   bool
+	}{
+		{"new_runtime", `{"capabilities":["chat-room-v1","chat-room-internal-v1"]}`, false},
+		{"legacy_013", `{"cli_version":"0.13.0","capabilities":["rpc-v1"]}`, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setTestRuntimeMetadata(t, runtimeID, tc.metadata)
+			fx := newChatRoomTestFixture(t, "", 2)
+			descriptions := map[string]string{
+				fx.LeadID:     "负责统筹协调",
+				fx.Members[1]: "负责代码研发和报错排查",
+				fx.Members[2]: "负责视觉设计和海报",
+			}
+			for id, desc := range descriptions {
+				setRoomAgentProfile(t, id, desc, "")
+			}
+			_, tasks := sendRoomMessage(t, fx.RoomID, "@all 请大家报一下名字和职责")
+			if len(tasks) != 3 {
+				t.Fatalf("@all tasks = %d, want 3", len(tasks))
+			}
+			for i := 0; i < 3; i++ {
+				claim := claimNextRoomTask(t, runtimeID)
+				selfID := claim.AgentID
+				selfName := fx.Names[selfID]
+				selfRole := "成员"
+				if selfID == fx.LeadID {
+					selfRole = "队长"
+				}
+				if selfName == "" || descriptions[selfID] == "" {
+					t.Fatalf("claim agent %q missing fixture name/description", selfID)
+				}
+				var prompt string
+				if tc.legacy {
+					if claim.ChatRoom != nil {
+						t.Fatalf("legacy runtime received structured room context: %+v", claim.ChatRoom)
+					}
+					prompt = claim.ChatMessage
+				} else {
+					if claim.ChatRoom == nil {
+						t.Fatal("new runtime claim missing chat_room context")
+					}
+					if claim.ChatRoom.AgentID != selfID || claim.ChatRoom.AgentName != selfName ||
+						claim.ChatRoom.AgentDescription != descriptions[selfID] {
+						t.Fatalf("claim identity context = agent_id %q name %q desc %q, want %q/%q/%q",
+							claim.ChatRoom.AgentID, claim.ChatRoom.AgentName, claim.ChatRoom.AgentDescription,
+							selfID, selfName, descriptions[selfID])
+					}
+					claimJSON, _ := json.Marshal(claim)
+					var daemonTask daemon.Task
+					if err := json.Unmarshal(claimJSON, &daemonTask); err != nil {
+						t.Fatalf("decode claim payload into daemon task: %v", err)
+					}
+					prompt = daemon.BuildPrompt(daemonTask, "claude")
+				}
+				for _, want := range []string{
+					"你是群里的「" + selfName + "」",
+					"Agent ID: " + selfID,
+					"本群身份：" + selfRole,
+					"职责：" + descriptions[selfID],
+					"成员名单（roster）里只有你自己是你「" + selfName + "」",
+					"禁止自称、扮演或冒充其他成员",
+					"回复落款/自我介绍必须用你自己的名字与角色",
+					"回应群内点名时只用自己的身份",
+				} {
+					if !strings.Contains(prompt, want) {
+						t.Fatalf("%s prompt missing identity %q\n--- prompt ---\n%s", selfName, want, prompt)
+					}
+				}
+				for otherID, otherName := range fx.Names {
+					if otherID == selfID {
+						continue
+					}
+					if strings.Contains(prompt, "你是群里的「"+otherName+"」") {
+						t.Fatalf("%s prompt labelled self as other member %s", selfName, otherName)
+					}
+				}
+				startRoomAgentTask(t, claim.ID)
+				completeRoomAgentTask(t, claim.ID, selfName+"："+selfRole+"报到", "")
+			}
+		})
 	}
 }
