@@ -63,6 +63,14 @@ func TestRoomMemberKeywordMatch(t *testing.T) {
 	if !strings.Contains(roomMemberProfile(dev), "代码") {
 		t.Fatal("profile helper lost description")
 	}
+	// Agent.Instructions is deliberately outside deterministic keyword matching.
+	instructionsOnly := roomMemberInfo{Agent: testRoomAgent("普通成员", "", "负责代码开发、报错排查和系统架构")}
+	if hits := roomMemberMatchedKeywords(instructionsOnly, "帮我看看这段代码的报错"); len(hits) != 0 {
+		t.Fatalf("instructions-only agent must not match deterministic keywords, got %v", hits)
+	}
+	if strings.Contains(roomMemberProfile(instructionsOnly), "代码") {
+		t.Fatalf("profile must not include Agent.Instructions: %q", roomMemberProfile(instructionsOnly))
+	}
 }
 
 func testRoomAgent(name, description, instructions string) db.Agent {

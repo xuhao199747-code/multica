@@ -5,13 +5,16 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/testutil"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
+	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
 func setRoomAgentProfile(t *testing.T, agentID, description, instructions string) {
@@ -488,5 +491,157 @@ func TestChatRoomDB_ExplicitMultipleMentionsRouteToEach(t *testing.T) {
 	}
 	if !owners[a1] || !owners[a2] || owners[fx.LeadID] {
 		t.Fatalf("multi-mention owners = %+v", owners)
+	}
+}
+
+func TestChatRoomDB_LeaderKeywordDoesNotCompeteWithMatchingMember(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 2)
+	a1, a2 := fx.Members[1], fx.Members[2]
+	// Both the leader description and the dev member description carry the
+	// same keywords; only the non-leader member may be selected.
+	setRoomAgentProfile(t, fx.LeadID, "负责研发代码和报错处理的队长", "")
+	setRoomAgentProfile(t, a1, "负责研发和代码，排查报错", "")
+	setRoomAgentProfile(t, a2, "负责视觉设计、海报和界面配色", "")
+
+	_, tasks := sendRoomMessage(t, fx.RoomID, "帮我看看这段代码的报错")
+	if len(tasks) != 1 || tasks[0].OwnerAgentID != a1 {
+		t.Fatalf("leader-keyword routing tasks = %+v, want only member %s (leader %s must not be included)", tasks, a1, fx.LeadID)
+	}
+	if got := roomTaskCountByKind(t, fx.RoomID, "route"); got != 0 {
+		t.Fatalf("leader-keyword deterministic routing created %d hidden route tasks, want 0", got)
+	}
+
+	// When no non-leader member matches, the leader may still be the
+	// deterministic target for a leader-domain keyword.
+	fx2 := newChatRoomTestFixture(t, "", 2)
+	setRoomAgentProfile(t, fx2.LeadID, "负责项目排期和进度协调", "")
+	setRoomAgentProfile(t, fx2.Members[1], "负责研发和代码", "")
+	setRoomAgentProfile(t, fx2.Members[2], "负责视觉设计和海报", "")
+	_, tasks = sendRoomMessage(t, fx2.RoomID, "帮我安排一下项目排期和进度")
+	if len(tasks) != 1 || tasks[0].OwnerAgentID != fx2.LeadID {
+		t.Fatalf("leader fallback keyword routing tasks = %+v, want only leader %s", tasks, fx2.LeadID)
+	}
+}
+
+func TestChatRoomDB_ActiveRouteDoesNotStackQueue(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 2)
+	setRoomAgentProfile(t, fx.Members[1], "负责海外沟通协调", "")
+	setRoomAgentProfile(t, fx.Members[2], "负责用户访谈整理", "")
+
+	_, tasks := sendRoomMessage(t, fx.RoomID, "你怎么看这件事")
+	if len(tasks) != 0 {
+		t.Fatalf("first ambiguous message should create hidden route, got tasks %+v", tasks)
+	}
+	if got := roomTaskCountByKind(t, fx.RoomID, "route"); got != 1 {
+		t.Fatalf("route task count after first message = %d, want 1", got)
+	}
+	// Second ambiguous message while the first route is still active must not
+	// enqueue another hidden route task; it falls back to a visible leader reply.
+	_, tasks = sendRoomMessage(t, fx.RoomID, "那你再想想该怎么办")
+	if len(tasks) != 1 || tasks[0].OwnerAgentID != fx.LeadID {
+		t.Fatalf("second ambiguous message tasks = %+v, want single visible leader fallback", tasks)
+	}
+	if got := roomTaskCountByKind(t, fx.RoomID, "route"); got != 1 {
+		t.Fatalf("active route stacked queue: route task count = %d, want 1", got)
+	}
+	var mode struct {
+		RouteMode string `json:"route_mode"`
+	}
+	if err := json.Unmarshal([]byte(taskMetadataJSON(t, tasks[0].ID)), &mode); err != nil || mode.RouteMode != "leader_fallback" {
+		t.Fatalf("second message task metadata = %s (err=%v), want leader_fallback", taskMetadataJSON(t, tasks[0].ID), err)
+	}
+}
+
+func TestChatRoomDB_LeaderMentionEnqueueFailureRollsBackAssignmentCount(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	runtimeID := handlerTestRuntimeID(t)
+	fx := newChatRoomTestFixture(t, "", 1)
+	a1 := fx.Members[1]
+
+	_, tasks := sendRoomMessage(t, fx.RoomID, "处理一下")
+	if len(tasks) != 1 {
+		t.Fatalf("setup tasks = %d", len(tasks))
+	}
+	// Remove the member's runtime so enqueueing its assignment fails after the
+	// assignment counter has been incremented.
+	if _, err := testPool.Exec(ctx, `UPDATE agent SET runtime_id = NULL WHERE id = $1`, a1); err != nil {
+		t.Fatalf("clear member runtime: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), `UPDATE agent SET runtime_id = $2 WHERE id = $1`, a1, runtimeID)
+	})
+
+	leadClaim := claimNextRoomTask(t, runtimeID)
+	startRoomAgentTask(t, leadClaim.ID)
+	completeRoomAgentTask(t, leadClaim.ID, "@"+fx.Names[a1]+" 你来做这个", "")
+	root := roomTaskByID(t, leadClaim.ChatRoom.RoomTaskID)
+	if root.AssignmentCount != 0 {
+		t.Fatalf("assignment_count after failed enqueue = %d, want rolled back to 0", root.AssignmentCount)
+	}
+	assertNoPendingRoomApprovals(t, fx.RoomID)
+}
+
+func TestChatRoomDB_GreetingAndAtAllNotifyOnlyAfterLastVisibleReply(t *testing.T) {
+	requireDB(t)
+	runtimeID := handlerTestRuntimeID(t)
+
+	for _, tc := range []struct {
+		name    string
+		message string
+	}{
+		{"greeting_opening", "大家好"},
+		{"human_at_all", "@all 大家各自说一句"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newChatRoomTestFixture(t, "", 2)
+			var mu sync.Mutex
+			var notifications []events.Event
+			testHandler.Bus.Subscribe(protocol.EventChatRoomNotification, func(e events.Event) {
+				payload, _ := e.Payload.(map[string]any)
+				if payload["room_id"] != fx.RoomID {
+					return
+				}
+				mu.Lock()
+				notifications = append(notifications, e)
+				mu.Unlock()
+			})
+			_, tasks := sendRoomMessage(t, fx.RoomID, tc.message)
+			if len(tasks) != 3 {
+				t.Fatalf("%s created %d tasks, want 3", tc.message, len(tasks))
+			}
+			// Complete the leader's reply first while the members are still queued:
+			// it must not emit final_summary yet.
+			leadClaim := claimNextRoomTask(t, runtimeID)
+			if leadClaim.ChatRoom == nil || !leadClaim.ChatRoom.IsLeader {
+				t.Fatalf("expected leader first, got %+v", leadClaim.ChatRoom)
+			}
+			startRoomAgentTask(t, leadClaim.ID)
+			completeRoomAgentTask(t, leadClaim.ID, "大家好，我是队长", "")
+			mu.Lock()
+			if len(notifications) != 0 {
+				got := len(notifications)
+				mu.Unlock()
+				t.Fatalf("leader completion emitted final notification while member replies are still active: %d", got)
+			}
+			mu.Unlock()
+			// Complete the two member replies; only the last one notifies once.
+			for i := 0; i < 2; i++ {
+				claim := claimNextRoomTask(t, runtimeID)
+				startRoomAgentTask(t, claim.ID)
+				completeRoomAgentTask(t, claim.ID, "我是成员，大家好", "")
+				mu.Lock()
+				got := len(notifications)
+				mu.Unlock()
+				if i == 0 && got != 0 {
+					t.Fatalf("first member completion notified early: %d", got)
+				}
+				if i == 1 && got != 1 {
+					t.Fatalf("last visible completion notifications = %d, want 1", got)
+				}
+			}
+		})
 	}
 }

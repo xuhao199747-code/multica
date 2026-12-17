@@ -655,6 +655,16 @@ func (q *Queries) IncrementChatRoomTaskAssignments(ctx context.Context, rootTask
 	return n, err
 }
 
+// DecrementChatRoomTaskAssignments rolls back a just-incremented assignment
+// counter when creating or enqueueing the assignment task failed.
+func (q *Queries) DecrementChatRoomTaskAssignments(ctx context.Context, rootTaskID pgtype.UUID) (int32, error) {
+	var n int32
+	err := q.db.QueryRow(ctx, `
+		UPDATE chat_room_task SET assignment_count = GREATEST(assignment_count - 1, 0), updated_at = now()
+		WHERE id = $1 RETURNING assignment_count`, rootTaskID).Scan(&n)
+	return n, err
+}
+
 func (q *Queries) IncrementChatRoomTaskReplies(ctx context.Context, rootTaskID pgtype.UUID) (int32, error) {
 	var n int32
 	err := q.db.QueryRow(ctx, `

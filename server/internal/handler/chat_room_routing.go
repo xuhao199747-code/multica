@@ -225,8 +225,11 @@ func isRoomContinueIntent(content string) bool {
 	return false
 }
 
+// roomMemberProfile is the only text deterministic keyword routing may match:
+// member Name + Description. Agent.Instructions is intentionally excluded so a
+// long system prompt cannot accidentally attract unrelated messages.
 func roomMemberProfile(info roomMemberInfo) string {
-	return strings.ToLower(strings.TrimSpace(info.Agent.Name + " " + info.Agent.Description + " " + info.Agent.Instructions))
+	return strings.ToLower(strings.TrimSpace(info.Agent.Name + " " + info.Agent.Description))
 }
 
 func roomMemberMatchedKeywords(info roomMemberInfo, message string) []string {
@@ -258,17 +261,41 @@ func roomHasRoleMetadata(infos []roomMemberInfo, room db.ChatRoom) bool {
 	return false
 }
 
-func deterministicRoomKeywordTargets(infos []roomMemberInfo, message string) []roomMemberInfo {
-	var targets []roomMemberInfo
+func deterministicRoomKeywordTargets(infos []roomMemberInfo, room db.ChatRoom, message string) []roomMemberInfo {
+	var memberTargets, leaderTargets []roomMemberInfo
 	for _, info := range infos {
-		if len(roomMemberMatchedKeywords(info, message)) > 0 {
-			targets = append(targets, info)
+		if len(roomMemberMatchedKeywords(info, message)) == 0 {
+			continue
 		}
+		if strings.EqualFold(uuidToString(info.Member.AgentID), uuidToString(room.LeadAgentID)) {
+			leaderTargets = append(leaderTargets, info)
+			continue
+		}
+		memberTargets = append(memberTargets, info)
+	}
+	// The leader never competes with a matching member: only when no
+	// non-leader member matches may the leader be the deterministic fallback.
+	targets := memberTargets
+	if len(targets) == 0 {
+		targets = leaderTargets
 	}
 	if len(targets) > chatRoomRouteMaxTargets {
 		targets = targets[:chatRoomRouteMaxTargets]
 	}
 	return targets
+}
+
+func (h *Handler) roomHasActiveRouteTask(ctx context.Context, roomID pgtype.UUID) bool {
+	tasks, err := h.Queries.ListChatRoomTasks(ctx, roomID, 100)
+	if err != nil {
+		return false
+	}
+	for _, t := range tasks {
+		if t.Kind == service.ChatRoomInternalKindRoute && (t.State == "queued" || t.State == "running") {
+			return true
+		}
+	}
+	return false
 }
 
 // roomLeaderSupportsRouting reports whether the leader runtime can execute the
@@ -336,17 +363,20 @@ func (h *Handler) resolveRoomMessageRoute(
 	if len(infos) == 1 {
 		return roomMessageRoute{Mode: "single", Targets: infos}, nil
 	}
-	if keywordTargets := deterministicRoomKeywordTargets(infos, content); len(keywordTargets) > 0 {
+	if keywordTargets := deterministicRoomKeywordTargets(infos, room, content); len(keywordTargets) > 0 {
 		mode := "deterministic"
 		if len(keywordTargets) > 1 {
 			mode = "deterministic_multi"
 		}
 		return roomMessageRoute{Mode: mode, Targets: keywordTargets}, nil
 	}
-	if roomHasRoleMetadata(infos, room) && h.roomLeaderSupportsRouting(ctx, room) {
-		return roomMessageRoute{Mode: "leader_route"}, nil
-	}
 	if info, ok := roomLeaderInfo(infos, room); ok {
+		// At most one hidden routing turn is active per room. If a previous
+		// ambiguous message is still being routed, answer the latest message
+		// directly as the leader instead of stacking endless route tasks.
+		if roomHasRoleMetadata(infos, room) && h.roomLeaderSupportsRouting(ctx, room) && !h.roomHasActiveRouteTask(ctx, room.ID) {
+			return roomMessageRoute{Mode: "leader_route"}, nil
+		}
 		return roomMessageRoute{Mode: "leader_fallback", Targets: []roomMemberInfo{info}}, nil
 	}
 	return roomMessageRoute{Mode: "leader_fallback", Targets: infos[:1]}, nil
@@ -889,6 +919,9 @@ func (h *Handler) chatRoomDispatchLeaderMentions(ctx context.Context, room db.Ch
 			if uuidToString(t.RootTaskID) != uuidToString(root.ID) || uuidToString(t.OwnerAgentID) != uuidToString(target.Member.AgentID) {
 				continue
 			}
+			if t.State == "failed" || t.State == "cancelled" {
+				continue
+			}
 			if t.Kind == "root" || t.Kind == "assignment" || t.Kind == "reply" || t.Kind == "reassign" {
 				duplicate = true
 				break
@@ -910,6 +943,14 @@ func (h *Handler) chatRoomDispatchLeaderMentions(ctx context.Context, room db.Ch
 			continue
 		}
 		assignmentCount++
+		rollbackAssignment := func(reason string) {
+			if _, derr := h.Queries.DecrementChatRoomTaskAssignments(ctx, root.ID); derr != nil {
+				slog.Warn("chat room leader mention: rollback assignments failed",
+					"room_id", uuidToString(room.ID), "reason", reason, "error", derr)
+				return
+			}
+			assignmentCount--
+		}
 		triggerMsgID := leaderTask.TriggerMessageID
 		if !triggerMsgID.Valid {
 			triggerMsgID = resultMsg.ID
@@ -933,11 +974,13 @@ func (h *Handler) chatRoomDispatchLeaderMentions(ctx context.Context, room db.Ch
 		})
 		if err != nil {
 			slog.Warn("chat room leader mention: create task failed", "room_id", uuidToString(room.ID), "error", err)
+			rollbackAssignment("create_task")
 			continue
 		}
 		if _, err := h.enqueueRoomTask(ctx, room, rt); err != nil {
 			slog.Warn("chat room leader mention: enqueue task failed", "room_id", uuidToString(room.ID), "error", err)
 			_, _ = h.Queries.UpdateChatRoomTaskState(ctx, rt.ID, "failed", pgtype.UUID{}, pgtype.UUID{})
+			rollbackAssignment("enqueue_task")
 			continue
 		}
 		existingTasks = append([]db.ChatRoomTask{rt}, existingTasks...)
