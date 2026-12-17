@@ -590,6 +590,15 @@ describe("ChatThreadList project groups", () => {
     expect(avatar).toHaveAttribute("data-actor-type", "squad");
     expect(avatar).toHaveAttribute("data-avatar-url", "https://example.com/squad-avatar.png");
 
+    // Right-click uses the same row menu as 1:1 chats.
+    fireEvent.contextMenu(screen.getByText("项目群聊").closest("button")!, {
+      clientX: 40,
+      clientY: 40,
+    });
+    expect(screen.getByRole("menuitem", { name: "Rename" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Delete group chat" })).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: "Escape" });
+
     fireEvent.click(screen.getByRole("button", { name: "Group chat actions" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "Rename" }));
     const renameInput = screen.getByLabelText("Rename group chat");

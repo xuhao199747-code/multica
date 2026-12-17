@@ -24,6 +24,15 @@ import { cn } from "@multica/ui/lib/utils";
 import type { ChatRoom, Squad } from "@multica/core/types";
 import { useDeleteChatRoom, useUpdateChatRoom } from "@multica/core/chat/rooms";
 import { ActorAvatar } from "../../common/actor-avatar";
+import {
+  RowActionsPointMenu,
+  type RowActionItem,
+} from "../../common/row-actions-menu";
+import {
+  CLOSED_ROW_MENU,
+  shouldOpenRowMenu,
+  type RowMenuState,
+} from "../../common/point-menu";
 import { useLocale, useT } from "../../i18n";
 import { SessionRenameInput } from "./session-rename-input";
 
@@ -69,6 +78,7 @@ export function ChatRoomListRow({
   const deleteRoom = useDeleteChatRoom();
   const [renaming, setRenaming] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [contextMenu, setContextMenu] = useState<RowMenuState>(CLOSED_ROW_MENU);
   const last = room.last_message;
   const unread = room.unread_count ?? 0;
   const pending = room.pending_approvals ?? 0;
@@ -88,6 +98,22 @@ export function ChatRoomListRow({
     }
   };
 
+  const rowActions: RowActionItem[] = [
+    {
+      key: "rename",
+      icon: <Pencil className="size-3.5" />,
+      label: t(($) => $.room.list.rename),
+      onSelect: () => setRenaming(true),
+    },
+    {
+      key: "delete",
+      icon: <Trash2 className="size-3.5" />,
+      label: t(($) => $.room.settings.delete),
+      danger: true,
+      onSelect: () => setConfirmDelete(true),
+    },
+  ];
+
   return (
     <div className={cn("group/row relative", className)}>
       <button
@@ -95,6 +121,14 @@ export function ChatRoomListRow({
         aria-current={active ? "true" : undefined}
         onClick={() => {
           if (!renaming) onSelect(room.id);
+        }}
+        onContextMenu={(e) => {
+          if (!shouldOpenRowMenu(e)) return;
+          e.preventDefault();
+          setContextMenu({
+            open: true,
+            point: { x: e.clientX, y: e.clientY },
+          });
         }}
         className={cn(
           "relative flex h-14 min-w-0 w-full items-center gap-3 rounded-md px-2 text-left outline-none transition-colors focus-visible:ring-1 focus-visible:ring-ring",
@@ -220,6 +254,14 @@ export function ChatRoomListRow({
           </DropdownMenu>
         </div>
       </div>
+
+      <RowActionsPointMenu
+        menu={contextMenu}
+        onOpenChange={(open) =>
+          setContextMenu((current) => ({ ...current, open }))
+        }
+        groups={[rowActions]}
+      />
 
       <AlertDialog open={confirmDelete} onOpenChange={setConfirmDelete}>
         <AlertDialogContent>
