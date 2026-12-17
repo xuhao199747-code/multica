@@ -25,7 +25,9 @@ import (
 // claim payload (and rendered by BuildPrompt into the room prompt section).
 type ChatRoomRunContext struct {
 	RoomID                 string                `json:"room_id"`
+	AgentID                string                `json:"agent_id,omitempty"`
 	AgentName              string                `json:"agent_name,omitempty"`
+	AgentDescription       string                `json:"agent_description,omitempty"`
 	Title                  string                `json:"title"`
 	Instructions           string                `json:"instructions,omitempty"`
 	Role                   string                `json:"role"`
@@ -53,9 +55,10 @@ type ChatRoomRunContext struct {
 }
 
 type ChatRoomMemberView struct {
-	AgentID string `json:"agent_id"`
-	Name    string `json:"name"`
-	Role    string `json:"role"`
+	AgentID     string `json:"agent_id"`
+	Name        string `json:"name"`
+	Role        string `json:"role"`
+	Description string `json:"description,omitempty"`
 }
 
 type ChatRoomMessageView struct {
@@ -803,16 +806,29 @@ func (h *Handler) populateChatRoomClaim(ctx context.Context, task *db.AgentTaskQ
 	}
 	memberNames := map[string]string{}
 	for _, m := range members {
-		name := uuidToString(m.AgentID)
+		agentID := uuidToString(m.AgentID)
+		name := agentID
+		description := ""
 		if agent, aerr := h.Queries.GetAgent(ctx, m.AgentID); aerr == nil {
 			name = agent.Name
+			description = truncateRoomRunes(strings.TrimSpace(agent.Description), 160)
 		}
-		memberNames[uuidToString(m.AgentID)] = name
+		memberNames[agentID] = name
 		ctxRoom.Members = append(ctxRoom.Members, ChatRoomMemberView{
-			AgentID: uuidToString(m.AgentID), Name: name, Role: m.Role,
+			AgentID: agentID, Name: name, Role: m.Role, Description: description,
 		})
+		if agentID == uuidToString(task.AgentID) {
+			ctxRoom.AgentID = agentID
+			ctxRoom.AgentName = name
+			ctxRoom.AgentDescription = description
+		}
 	}
-	ctxRoom.AgentName = memberNames[uuidToString(task.AgentID)]
+	if ctxRoom.AgentID == "" {
+		ctxRoom.AgentID = uuidToString(task.AgentID)
+	}
+	if ctxRoom.AgentName == "" {
+		ctxRoom.AgentName = memberNames[ctxRoom.AgentID]
+	}
 	// Trigger and reply-to quoted messages.
 	if roomTask.TriggerMessageID.Valid {
 		if msg, merr := h.Queries.GetChatRoomMessage(ctx, roomTask.TriggerMessageID); merr == nil {
@@ -1768,11 +1784,14 @@ func (h *Handler) AgentRoomTaskInfo(w http.ResponseWriter, r *http.Request) {
 	members, _ := h.Queries.ListChatRoomMembers(r.Context(), scope.Room.ID)
 	outMembers := make([]ChatRoomMemberView, 0, len(members))
 	for _, m := range members {
-		name := uuidToString(m.AgentID)
+		agentID := uuidToString(m.AgentID)
+		name := agentID
+		description := ""
 		if agent, aerr := h.Queries.GetAgent(r.Context(), m.AgentID); aerr == nil {
 			name = agent.Name
+			description = truncateRoomRunes(strings.TrimSpace(agent.Description), 160)
 		}
-		outMembers = append(outMembers, ChatRoomMemberView{AgentID: uuidToString(m.AgentID), Name: name, Role: m.Role})
+		outMembers = append(outMembers, ChatRoomMemberView{AgentID: agentID, Name: name, Role: m.Role, Description: description})
 	}
 	memories, _ := h.Queries.ListChatRoomMemories(r.Context(), scope.Room.ID)
 	writeJSON(w, http.StatusOK, map[string]any{

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/daemon"
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/testutil"
@@ -781,5 +782,94 @@ func TestChatRoomDB_LegacyLeaderPlainNameCalloutDispatchesMembers(t *testing.T) 
 	}
 	if got := roomTaskCountByKind(t, fx.RoomID, "summary"); got != 0 {
 		t.Fatalf("plain-name leader callout created %d summary tasks, want 0", got)
+	}
+}
+
+func TestChatRoomDB_RoomClaimPromptBindsEachMembersOwnIdentity(t *testing.T) {
+	requireDB(t)
+	runtimeID := handlerTestRuntimeID(t)
+
+	cases := []struct {
+		name     string
+		metadata string
+		legacy   bool
+	}{
+		{"new_runtime", `{"capabilities":["chat-room-v1","chat-room-internal-v1"]}`, false},
+		{"legacy_013", `{"cli_version":"0.13.0","capabilities":["rpc-v1"]}`, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setTestRuntimeMetadata(t, runtimeID, tc.metadata)
+			fx := newChatRoomTestFixture(t, "", 2)
+			descriptions := map[string]string{
+				fx.LeadID:     "负责统筹协调",
+				fx.Members[1]: "负责代码研发和报错排查",
+				fx.Members[2]: "负责视觉设计和海报",
+			}
+			for id, desc := range descriptions {
+				setRoomAgentProfile(t, id, desc, "")
+			}
+			_, tasks := sendRoomMessage(t, fx.RoomID, "@all 请大家报一下名字和职责")
+			if len(tasks) != 3 {
+				t.Fatalf("@all tasks = %d, want 3", len(tasks))
+			}
+			for i := 0; i < 3; i++ {
+				claim := claimNextRoomTask(t, runtimeID)
+				selfID := claim.AgentID
+				selfName := fx.Names[selfID]
+				selfRole := "成员"
+				if selfID == fx.LeadID {
+					selfRole = "队长"
+				}
+				if selfName == "" || descriptions[selfID] == "" {
+					t.Fatalf("claim agent %q missing fixture name/description", selfID)
+				}
+				var prompt string
+				if tc.legacy {
+					if claim.ChatRoom != nil {
+						t.Fatalf("legacy runtime received structured room context: %+v", claim.ChatRoom)
+					}
+					prompt = claim.ChatMessage
+				} else {
+					if claim.ChatRoom == nil {
+						t.Fatal("new runtime claim missing chat_room context")
+					}
+					if claim.ChatRoom.AgentID != selfID || claim.ChatRoom.AgentName != selfName ||
+						claim.ChatRoom.AgentDescription != descriptions[selfID] {
+						t.Fatalf("claim identity context = agent_id %q name %q desc %q, want %q/%q/%q",
+							claim.ChatRoom.AgentID, claim.ChatRoom.AgentName, claim.ChatRoom.AgentDescription,
+							selfID, selfName, descriptions[selfID])
+					}
+					claimJSON, _ := json.Marshal(claim)
+					var daemonTask daemon.Task
+					if err := json.Unmarshal(claimJSON, &daemonTask); err != nil {
+						t.Fatalf("decode claim payload into daemon task: %v", err)
+					}
+					prompt = daemon.BuildPrompt(daemonTask, "claude")
+				}
+				for _, want := range []string{
+					"你是群里的「" + selfName + "」",
+					"Agent ID: " + selfID,
+					"本群身份：" + selfRole,
+					"职责：" + descriptions[selfID],
+					"成员名单里只有你自己是「" + selfName + "」",
+					"禁止自称、扮演或冒充其他成员",
+				} {
+					if !strings.Contains(prompt, want) {
+						t.Fatalf("%s prompt missing identity %q\n--- prompt ---\n%s", selfName, want, prompt)
+					}
+				}
+				for otherID, otherName := range fx.Names {
+					if otherID == selfID {
+						continue
+					}
+					if strings.Contains(prompt, "你是群里的「"+otherName+"」") {
+						t.Fatalf("%s prompt labelled self as other member %s", selfName, otherName)
+					}
+				}
+				startRoomAgentTask(t, claim.ID)
+				completeRoomAgentTask(t, claim.ID, selfName+"："+selfRole+"报到", "")
+			}
+		})
 	}
 }

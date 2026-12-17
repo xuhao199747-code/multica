@@ -104,3 +104,50 @@ func TestChatRoomMessageResponseCarriesMetadata(t *testing.T) {
 		t.Fatalf("expected approval metadata to survive response conversion: %+v", msg)
 	}
 }
+
+func TestLegacyChatRoomPromptBindsEachMembersOwnIdentity(t *testing.T) {
+	room := db.ChatRoom{Title: "老六", Instructions: "回答简洁", CreatorID: parseUUID(testUserID), LeadAgentID: parseUUID(testUserID)}
+	members := []ChatRoomMemberView{
+		{AgentID: "lead-1", Name: "山本-指挥", Role: "leader", Description: "负责统筹协调"},
+		{AgentID: "a-kyo", Name: "京乐-验收", Role: "member", Description: "负责验收和回归检查"},
+		{AgentID: "a-byakuya", Name: "白哉-设计", Role: "member", Description: "负责界面视觉设计"},
+		{AgentID: "a-toshiro", Name: "冬狮郎-接单", Role: "member", Description: "负责接单和需求整理"},
+	}
+	for _, self := range members {
+		roleLabel := "成员"
+		if self.Role == "leader" {
+			roleLabel = "队长"
+		}
+		ctxRoom := &ChatRoomRunContext{
+			RoomID: "room-1", AgentID: self.AgentID, AgentName: self.Name,
+			AgentDescription: self.Description, Title: "老六",
+			Role: self.Role, IsLeader: self.Role == "leader",
+			RoomLeadAgentID: "lead-1", Members: members,
+		}
+		rt := db.ChatRoomTask{Instruction: "报一下名字和职责"}
+		out := buildLegacyChatRoomPrompt(room, ctxRoom, rt)
+		for _, want := range []string{
+			"你是群里的「" + self.Name + "」",
+			"Agent ID: " + self.AgentID,
+			"本群身份：" + roleLabel,
+			"职责：" + self.Description,
+			"成员名单里只有你自己是「" + self.Name + "」",
+			"禁止自称、扮演或冒充其他成员",
+			"禁止替其他成员报到或作答",
+			"- 山本-指挥（队长；职责：负责统筹协调） [队长]",
+			"[你/当前成员]",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("%s legacy prompt missing %q\n--- output ---\n%s", self.Name, want, out)
+			}
+		}
+		for _, other := range members {
+			if other.AgentID == self.AgentID {
+				continue
+			}
+			if strings.Contains(out, "你是群里的「"+other.Name+"」") {
+				t.Errorf("%s legacy prompt labels self as other member %s", self.Name, other.Name)
+			}
+		}
+	}
+}
