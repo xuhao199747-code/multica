@@ -67,7 +67,9 @@ func TestChatRoomMemoryLayersMigrationBackfillsPerRoomBudget(t *testing.T) {
 	roomA := "00000000-0000-4000-8000-00000000000a"
 	roomB := "00000000-0000-4000-8000-00000000000b"
 	roomC := "00000000-0000-4000-8000-00000000000c"
-	for id, seq := range map[string]int64{roomA: 11, roomB: 22, roomC: 33} {
+	roomD := "00000000-0000-4000-8000-00000000000d"
+	roomE := "00000000-0000-4000-8000-00000000000e"
+	for id, seq := range map[string]int64{roomA: 11, roomB: 22, roomC: 33, roomD: 44, roomE: 55} {
 		if _, err := conn.Exec(ctx, `INSERT INTO chat_room (id, next_sequence) VALUES ($1, $2)`, id, seq); err != nil {
 			t.Fatalf("insert room %s: %v", id, err)
 		}
@@ -104,6 +106,11 @@ func TestChatRoomMemoryLayersMigrationBackfillsPerRoomBudget(t *testing.T) {
 		}
 		add(fmt.Sprintf("30000000-0000-4000-8000-00000000000%d", i+1), roomC, fmt.Sprintf("自动%d%s", i, cn("字", 998)), "automatic", false, base.Add(time.Duration(i)*time.Second), want)
 	}
+	// Room D/E: reviewer's explicit scenario — room D's single manual memory
+	// alone exceeds 8000 bytes while room E has only one tiny automatic memory.
+	// Room E must still be essential under per-room budgeting.
+	add("40000000-0000-4000-8000-000000000001", roomD, cn("超", 3000), "manual", true, base, "essential")
+	add("50000000-0000-4000-8000-000000000001", roomE, "群E自动小记忆", "automatic", false, base.Add(2*time.Second), "essential")
 	for _, s := range seeds {
 		if _, err := conn.Exec(ctx, `
 			INSERT INTO chat_room_memory (id, room_id, text, origin, protected, created_at, updated_at)
@@ -113,16 +120,22 @@ func TestChatRoomMemoryLayersMigrationBackfillsPerRoomBudget(t *testing.T) {
 	}
 	applyMigrationFile(t, ctx, conn.Conn(), "847_chat_room_memory_layers.up.sql")
 
+	roomLabels := map[string]string{roomA: "A", roomB: "B", roomC: "C", roomD: "D", roomE: "E"}
+	roomCounts := map[string]map[string]int{}
 	for _, s := range seeds {
 		var gotLayer string
 		if err := conn.QueryRow(ctx, `SELECT layer FROM chat_room_memory WHERE id = $1`, s.id).Scan(&gotLayer); err != nil {
 			t.Fatalf("read layer for %s: %v", s.id, err)
 		}
+		if roomCounts[s.roomID] == nil {
+			roomCounts[s.roomID] = map[string]int{}
+		}
+		roomCounts[s.roomID][gotLayer]++
 		if gotLayer != s.wantLayer {
-			t.Errorf("memory %s (room %s, origin %s) layer = %q, want %q", s.id, s.roomID, s.origin, gotLayer, s.wantLayer)
+			t.Errorf("memory %s (room %s, origin %s) layer = %q, want %q", s.id, roomLabels[s.roomID], s.origin, gotLayer, s.wantLayer)
 		}
 	}
-	for room, wantSeq := range map[string]int64{roomA: 11, roomB: 22, roomC: 33} {
+	for room, wantSeq := range map[string]int64{roomA: 11, roomB: 22, roomC: 33, roomD: 44, roomE: 55} {
 		var got int64
 		if err := conn.QueryRow(ctx, `SELECT memory_reviewed_through FROM chat_room WHERE id = $1`, room).Scan(&got); err != nil {
 			t.Fatalf("read memory_reviewed_through for %s: %v", room, err)
@@ -130,6 +143,7 @@ func TestChatRoomMemoryLayersMigrationBackfillsPerRoomBudget(t *testing.T) {
 		if got != wantSeq {
 			t.Errorf("room %s memory_reviewed_through = %d, want %d", room, got, wantSeq)
 		}
+		t.Logf("room %s: memory_reviewed_through=%d layers=%v", roomLabels[room], got, roomCounts[room])
 	}
 
 	// Down migration removes both added columns cleanly.
