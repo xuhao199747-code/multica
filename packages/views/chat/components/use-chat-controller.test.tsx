@@ -71,6 +71,7 @@ const h = vi.hoisted(() => {
     appForeground: { value: true },
     consumeRestoreMutate: vi.fn(),
     setProjectMutate: vi.fn(),
+    updateModelSettingsMutate: vi.fn(async () => ({})),
     removeFromCaches: vi.fn(),
     // useQuery reads these so each test can vary the loaded data.
     sessions: [] as ChatSession[],
@@ -141,6 +142,10 @@ vi.mock("@multica/core/chat/mutations", () => ({
   useSetChatSessionArchived: () => ({ mutate: h.archivedMutate }),
   useSetChatSessionProject: () => ({
     mutate: h.setProjectMutate,
+    isPending: false,
+  }),
+  useUpdateChatSessionModelSettings: () => ({
+    mutateAsync: h.updateModelSettingsMutate,
     isPending: false,
   }),
   useConsumeChatDraftRestore: () => ({ mutate: h.consumeRestoreMutate }),
@@ -426,6 +431,77 @@ describe("useChatController project context", () => {
     expect(h.createSessionMutate).toHaveBeenCalledWith(
       expect.objectContaining({ project_id: project.id }),
     );
+  });
+
+  it("passes a new-chat model selection into session creation", async () => {
+    h.store.activeSessionId = null;
+    h.store.selectedAgentId = agentA.id;
+    h.sessions = [];
+    h.agents = [agentA];
+    h.projects = [];
+    h.updateModelSettingsMutate.mockClear();
+    vi.mocked(api.sendChatMessage).mockResolvedValue({
+      message_id: "message-1",
+      task_id: "task-1",
+      created_at: new Date(0).toISOString(),
+    } as Awaited<ReturnType<typeof api.sendChatMessage>>);
+
+    const { result } = renderHook(() => useChatController());
+    await act(async () => {
+      await result.current.handleModelSettingsChange({
+        model: "claude-opus-5",
+        thinking_level: "high",
+      });
+    });
+    expect(h.updateModelSettingsMutate).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await result.current.handleSend("hello", undefined, vi.fn());
+    });
+
+    expect(h.createSessionMutate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        agent_id: agentA.id,
+        model: "claude-opus-5",
+        thinking_level: "high",
+      }),
+    );
+  });
+
+  it("awaits an in-flight model PATCH before sending on an existing session", async () => {
+    const session = makeSession({ id: "s-model", agent_id: agentA.id });
+    h.store.activeSessionId = session.id;
+    h.sessions = [session];
+    h.agents = [agentA];
+    h.projects = [];
+    let resolvePatch!: () => void;
+    h.updateModelSettingsMutate.mockClear();
+    h.updateModelSettingsMutate.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePatch = () => resolve({});
+        }),
+    );
+    vi.mocked(api.sendChatMessage).mockClear();
+    vi.mocked(api.sendChatMessage).mockResolvedValue({
+      message_id: "message-1",
+      task_id: "task-1",
+      created_at: new Date(0).toISOString(),
+    } as Awaited<ReturnType<typeof api.sendChatMessage>>);
+
+    const { result } = renderHook(() => useChatController());
+    let sendPromise!: Promise<boolean>;
+    await act(async () => {
+      void result.current.handleModelSettingsChange({ thinking_level: "low" });
+      sendPromise = result.current.handleSend("hello", undefined, vi.fn());
+      await Promise.resolve();
+    });
+    expect(api.sendChatMessage).not.toHaveBeenCalled();
+    await act(async () => {
+      resolvePatch();
+      await sendPromise;
+    });
+    expect(api.sendChatMessage).toHaveBeenCalled();
   });
 
   it("creates the session untitled and refetches the list once the first send lands", async () => {

@@ -491,5 +491,35 @@
       "stop_all": "Parar tudo"
     },
     "badge": "Chat em grupo"
+  },
+  "model_picker": {
+    "trigger_aria": "Modelo e esforço de raciocínio: {{model}} · {{effort}}",
+    "trigger_aria_no_effort": "Modelo: {{model}}",
+    "model_default": "Modelo padrão",
+    "effort_label": "Esforço de raciocínio",
+    "effort_default": "Seguir config. da CLI",
+    "auto_tooltip": "Padrão (sem sobrescrever esforço)",
+    "model_search_placeholder": "Pesquisar modelos...",
+    "model_empty": "Nenhum modelo disponível",
+    "model_discovering": "Descobrindo modelos...",
+    "model_discovery_failed": "Não foi possível carregar os modelos; a entrada manual continua disponível",
+    "model_managed_by_runtime": "Gerenciado pelo runtime",
+    "section_model": "Modelo",
+    "section_effort": "Esforço de raciocínio",
+    "no_effort_support": "Este modelo não permite alterar o esforço de raciocínio",
+    "save_failed": "Não foi possível salvar as configurações do modelo",
+    "level": {
+      "off": "Desligado",
+      "minimal": "Mínimo",
+      "low": "Baixo",
+      "medium": "Médio",
+      "high": "Alto",
+      "xhigh": "Muito alto",
+      "max": "Máximo",
+      "ultra": "Ultra"
+    },
+    "back": "Voltar",
+    "refresh": "Atualizar modelos",
+    "use_custom_model": "Usar \"{{model}}\""
   }
 }

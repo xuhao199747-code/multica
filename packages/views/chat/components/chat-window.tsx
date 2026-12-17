@@ -53,6 +53,7 @@ import { useChatInputFocus } from "./use-chat-input-focus";
 import { useChatOpenReveal } from "./use-chat-open-reveal";
 import { ChatWindowMessages } from "./chat-window-messages";
 import { ChatInput } from "./chat-input";
+import { ChatModelPicker } from "./chat-model-picker";
 import { useChatAnnotations } from "./use-chat-annotations";
 import { ChatQueue } from "./chat-queue";
 import { ChatWakeupStrip, useChatWakeups } from "./chat-wakeups";
@@ -481,6 +482,21 @@ export function ChatWindow() {
         pageContext={pageContext}
         focusRequest={focusRequest}
         annotations={annotations}
+        rightAdornment={
+          <ChatModelPicker
+            agent={activeAgent}
+            runtime={c.activeRuntime}
+            sessionModel={c.chatModel}
+            sessionThinkingLevel={c.chatThinkingLevel}
+            onChange={c.handleModelSettingsChange}
+            disabled={
+              c.isSessionArchived ||
+              c.isAgentArchived ||
+              c.isAgentAccessRevoked ||
+              !c.isAgentRuntimeBound
+            }
+          />
+        }
       />
     </motion.div>
   );

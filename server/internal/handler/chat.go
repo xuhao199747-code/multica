@@ -23,6 +23,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/middleware"
 	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/util"
+	agentpkg "github.com/multica-ai/multica/server/pkg/agent"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/dbid"
 	"github.com/multica-ai/multica/server/pkg/protocol"
@@ -32,12 +33,114 @@ import (
 // meaningful summary, short enough to keep the dropdown row scannable.
 const chatSessionTitleMaxLen = 200
 
+// Per-chat model overrides are runtime-native tokens (catalog IDs / CLI effort
+// tokens). These bounds only stop abusive payloads; capability validation is
+// provider + discovered-catalog aware below.
+const (
+	chatSessionModelMaxLen         = 200
+	chatSessionThinkingLevelMaxLen = 64
+)
+
+// decodeNullableChatString decodes a PATCH/POST field that may be a JSON string
+// or explicit null. ok=false means malformed input (caller returns 400).
+func decodeNullableChatString(raw json.RawMessage) (text pgtype.Text, ok bool) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "null" {
+		return pgtype.Text{}, true
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return pgtype.Text{}, false
+	}
+	return pgtype.Text{String: value, Valid: true}, true
+}
+
+// normalizeChatSessionModelSettings validates and normalizes the model/reasoning
+// override pair before it is persisted on a chat_session row.
+//
+//   - model: null/empty clears the override (inherit the bound agent's model).
+//   - thinking_level: null inherits the agent's effort; an explicit string
+//     (including "") overrides it, with "" meaning "follow the CLI config".
+func (h *Handler) normalizeChatSessionModelSettings(
+	w http.ResponseWriter,
+	r *http.Request,
+	agentRow db.Agent,
+	modelRaw, thinkingRaw pgtype.Text,
+) (pgtype.Text, pgtype.Text, bool) {
+	model := pgtype.Text{}
+	if modelRaw.Valid {
+		value := strings.TrimSpace(modelRaw.String)
+		if len(value) > chatSessionModelMaxLen || strings.ContainsAny(value, "\r\n\t") {
+			writeError(w, http.StatusBadRequest, "model is invalid")
+			return pgtype.Text{}, pgtype.Text{}, false
+		}
+		if value != "" {
+			model = pgtype.Text{String: value, Valid: true}
+		}
+	}
+
+	thinking := pgtype.Text{}
+	if thinkingRaw.Valid {
+		value := strings.TrimSpace(thinkingRaw.String)
+		if len(value) > chatSessionThinkingLevelMaxLen || strings.ContainsAny(value, "\r\n\t") {
+			writeError(w, http.StatusBadRequest, "thinking_level is invalid")
+			return pgtype.Text{}, pgtype.Text{}, false
+		}
+		thinking = pgtype.Text{String: value, Valid: true}
+	}
+
+	if thinking.Valid && thinking.String != "" {
+		provider, ok := h.resolveAgentProvider(r, agentRow.WorkspaceID, agentRow.RuntimeID)
+		if !ok {
+			writeError(w, http.StatusBadRequest, "agent runtime not found")
+			return pgtype.Text{}, pgtype.Text{}, false
+		}
+		if !agentpkg.IsKnownThinkingValue(provider, thinking.String) {
+			writeError(w, http.StatusBadRequest, thinkingLevelRejection(provider, thinking.String))
+			return pgtype.Text{}, pgtype.Text{}, false
+		}
+		effectiveModel := agentRow.Model.String
+		if model.Valid {
+			effectiveModel = model.String
+		}
+		switch h.acpThinkingDecision(r.Context(), provider, agentRow.RuntimeID, effectiveModel, thinking.String) {
+		case acpEffortAbsent:
+			writeError(w, http.StatusBadRequest, thinkingCapabilityRejection(provider))
+			return pgtype.Text{}, pgtype.Text{}, false
+		case acpEffortUnknown:
+			writeError(w, http.StatusBadRequest, thinkingCapabilityUnknownRejection(provider))
+			return pgtype.Text{}, pgtype.Text{}, false
+		}
+		if agentpkg.ThinkingLevelRejectedWithoutModel(provider) && strings.TrimSpace(effectiveModel) == "" {
+			writeError(w, http.StatusBadRequest, thinkingNeedsExplicitModelRejection(provider))
+			return pgtype.Text{}, pgtype.Text{}, false
+		}
+	}
+
+	return model, thinking, true
+}
+
+// nullableChatTextPayload turns a nullable text column into the wire shape for
+// chat:session_updated: a pointer to nil marshals as JSON null (explicit
+// clear), while a pointer to a string marshals as that value.
+func nullableChatTextPayload(value pgtype.Text) **string {
+	if !value.Valid {
+		var nilValue *string
+		return &nilValue
+	}
+	s := value.String
+	p := &s
+	return &p
+}
+
 // Chat Sessions
 
 type CreateChatSessionRequest struct {
-	AgentID   string  `json:"agent_id"`
-	Title     string  `json:"title"`
-	ProjectID *string `json:"project_id"`
+	AgentID       string  `json:"agent_id"`
+	Title         string  `json:"title"`
+	ProjectID     *string `json:"project_id"`
+	Model         *string `json:"model"`
+	ThinkingLevel *string `json:"thinking_level"`
 }
 
 func (h *Handler) CreateChatSession(w http.ResponseWriter, r *http.Request) {
@@ -100,6 +203,19 @@ func (h *Handler) CreateChatSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	modelRaw := pgtype.Text{}
+	if req.Model != nil {
+		modelRaw = pgtype.Text{String: *req.Model, Valid: true}
+	}
+	thinkingRaw := pgtype.Text{}
+	if req.ThinkingLevel != nil {
+		thinkingRaw = pgtype.Text{String: *req.ThinkingLevel, Valid: true}
+	}
+	sessionModel, sessionThinking, ok := h.normalizeChatSessionModelSettings(w, r, agent, modelRaw, thinkingRaw)
+	if !ok {
+		return
+	}
+
 	// Create inside a tx that first takes a FOR KEY SHARE lock on the workspace
 	// row: it conflicts with DeleteWorkspace's FOR UPDATE, so a session cannot be
 	// created into a workspace whose delete is in progress and then be orphaned by
@@ -151,6 +267,18 @@ func (h *Handler) CreateChatSession(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to mark chat session explicit")
 		return
+	}
+	if req.Model != nil || req.ThinkingLevel != nil {
+		session, err = qtx.UpdateChatSessionModelSettings(r.Context(), db.UpdateChatSessionModelSettingsParams{
+			ID:            session.ID,
+			WorkspaceID:   session.WorkspaceID,
+			Model:         sessionModel,
+			ThinkingLevel: sessionThinking,
+		})
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to save chat model settings")
+			return
+		}
 	}
 
 	if err := tx.Commit(r.Context()); err != nil {
@@ -229,19 +357,21 @@ func (h *Handler) ListChatSessions(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			resp = append(resp, ChatSessionResponse{
-				ID:          uuidToString(s.ID),
-				WorkspaceID: uuidToString(s.WorkspaceID),
-				AgentID:     uuidToString(s.AgentID),
-				CreatorID:   uuidToString(s.CreatorID),
-				ProjectID:   uuidToPtr(s.ProjectID),
-				Title:       s.Title,
-				Status:      s.Status,
-				HasUnread:   s.UnreadCount > 0,
-				UnreadCount: int(s.UnreadCount),
-				LastMessage: buildChatLastMessage(s.LastMessageAt, s.LastMessageContent, s.LastMessageRole, s.LastMessageFailureReason, s.LastMessageKind),
-				Pinned:      s.PinnedAt.Valid,
-				CreatedAt:   timestampToString(s.CreatedAt),
-				UpdatedAt:   timestampToString(s.UpdatedAt),
+				ID:            uuidToString(s.ID),
+				WorkspaceID:   uuidToString(s.WorkspaceID),
+				AgentID:       uuidToString(s.AgentID),
+				CreatorID:     uuidToString(s.CreatorID),
+				ProjectID:     uuidToPtr(s.ProjectID),
+				Model:         textToPtr(s.Model),
+				ThinkingLevel: textToPtr(s.ThinkingLevel),
+				Title:         s.Title,
+				Status:        s.Status,
+				HasUnread:     s.UnreadCount > 0,
+				UnreadCount:   int(s.UnreadCount),
+				LastMessage:   buildChatLastMessage(s.LastMessageAt, s.LastMessageContent, s.LastMessageRole, s.LastMessageFailureReason, s.LastMessageKind),
+				Pinned:        s.PinnedAt.Valid,
+				CreatedAt:     timestampToString(s.CreatedAt),
+				UpdatedAt:     timestampToString(s.UpdatedAt),
 			})
 		}
 	} else {
@@ -259,19 +389,21 @@ func (h *Handler) ListChatSessions(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			resp = append(resp, ChatSessionResponse{
-				ID:          uuidToString(s.ID),
-				WorkspaceID: uuidToString(s.WorkspaceID),
-				AgentID:     uuidToString(s.AgentID),
-				CreatorID:   uuidToString(s.CreatorID),
-				ProjectID:   uuidToPtr(s.ProjectID),
-				Title:       s.Title,
-				Status:      s.Status,
-				HasUnread:   s.UnreadCount > 0,
-				UnreadCount: int(s.UnreadCount),
-				LastMessage: buildChatLastMessage(s.LastMessageAt, s.LastMessageContent, s.LastMessageRole, s.LastMessageFailureReason, s.LastMessageKind),
-				Pinned:      s.PinnedAt.Valid,
-				CreatedAt:   timestampToString(s.CreatedAt),
-				UpdatedAt:   timestampToString(s.UpdatedAt),
+				ID:            uuidToString(s.ID),
+				WorkspaceID:   uuidToString(s.WorkspaceID),
+				AgentID:       uuidToString(s.AgentID),
+				CreatorID:     uuidToString(s.CreatorID),
+				ProjectID:     uuidToPtr(s.ProjectID),
+				Model:         textToPtr(s.Model),
+				ThinkingLevel: textToPtr(s.ThinkingLevel),
+				Title:         s.Title,
+				Status:        s.Status,
+				HasUnread:     s.UnreadCount > 0,
+				UnreadCount:   int(s.UnreadCount),
+				LastMessage:   buildChatLastMessage(s.LastMessageAt, s.LastMessageContent, s.LastMessageRole, s.LastMessageFailureReason, s.LastMessageKind),
+				Pinned:        s.PinnedAt.Valid,
+				CreatedAt:     timestampToString(s.CreatedAt),
+				UpdatedAt:     timestampToString(s.UpdatedAt),
 			})
 		}
 	}
@@ -402,15 +534,18 @@ func (h *Handler) GetChatSession(w http.ResponseWriter, r *http.Request) {
 }
 
 type UpdateChatSessionRequest struct {
-	Title     *string         `json:"title"`
-	ProjectID json.RawMessage `json:"project_id"`
+	Title         *string         `json:"title"`
+	ProjectID     json.RawMessage `json:"project_id"`
+	Model         json.RawMessage `json:"model"`
+	ThinkingLevel json.RawMessage `json:"thinking_level"`
 }
 
-// UpdateChatSession updates one user-editable field on a chat session. Title
-// is surfaced by inline rename; project_id controls the project context used
-// by subsequent turns. Status and pinned keep their dedicated endpoints,
-// agent/creator/workspace are immutable, and the resume pointers
-// (session_id / work_dir / runtime_id) remain daemon-owned.
+// UpdateChatSession updates user-editable fields on a chat session. Title is
+// surfaced by inline rename; project_id controls the project context used by
+// subsequent turns; model/thinking_level select the per-chat model and
+// reasoning effort (null inherits the bound agent's setting). Status and pinned
+// keep their dedicated endpoints, agent/creator/workspace are immutable, and
+// the resume pointers (session_id / work_dir / runtime_id) remain daemon-owned.
 func (h *Handler) UpdateChatSession(w http.ResponseWriter, r *http.Request) {
 	userID, ok := requireUserID(w, r)
 	if !ok {
@@ -425,9 +560,18 @@ func (h *Handler) UpdateChatSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hasTitle := req.Title != nil
-	hasProjectID := req.ProjectID != nil
-	if hasTitle == hasProjectID {
-		writeError(w, http.StatusBadRequest, "exactly one of title or project_id is required")
+	hasProjectID := len(req.ProjectID) > 0
+	hasModel := len(req.Model) > 0
+	hasThinking := len(req.ThinkingLevel) > 0
+	hasSettings := hasModel || hasThinking
+	groups := 0
+	for _, present := range []bool{hasTitle, hasProjectID, hasSettings} {
+		if present {
+			groups++
+		}
+	}
+	if groups != 1 {
+		writeError(w, http.StatusBadRequest, "exactly one of title, project_id, or model settings is required")
 		return
 	}
 
@@ -441,6 +585,7 @@ func (h *Handler) UpdateChatSession(w http.ResponseWriter, r *http.Request) {
 		err     error
 	)
 	var projectIDChanged bool
+	var modelSettingsChanged bool
 	if hasTitle {
 		title := strings.TrimSpace(*req.Title)
 		if title == "" {
@@ -455,7 +600,7 @@ func (h *Handler) UpdateChatSession(w http.ResponseWriter, r *http.Request) {
 			ID:    session.ID,
 			Title: title,
 		})
-	} else {
+	} else if hasProjectID {
 		projectID := pgtype.UUID{Valid: false}
 		if string(req.ProjectID) != "null" {
 			var rawProjectID string
@@ -508,6 +653,39 @@ func (h *Handler) UpdateChatSession(w http.ResponseWriter, r *http.Request) {
 			err = tx.Commit(r.Context())
 		}
 		projectIDChanged = true
+	} else {
+		sessionAgent, agentErr := h.Queries.GetAgent(r.Context(), session.AgentID)
+		if agentErr != nil {
+			writeError(w, http.StatusInternalServerError, "failed to load chat agent")
+			return
+		}
+		modelRaw := session.Model
+		if hasModel {
+			modelRaw, ok = decodeNullableChatString(req.Model)
+			if !ok {
+				writeError(w, http.StatusBadRequest, "model must be a string or null")
+				return
+			}
+		}
+		thinkingRaw := session.ThinkingLevel
+		if hasThinking {
+			thinkingRaw, ok = decodeNullableChatString(req.ThinkingLevel)
+			if !ok {
+				writeError(w, http.StatusBadRequest, "thinking_level must be a string or null")
+				return
+			}
+		}
+		model, thinking, normalized := h.normalizeChatSessionModelSettings(w, r, sessionAgent, modelRaw, thinkingRaw)
+		if !normalized {
+			return
+		}
+		updated, err = h.Queries.UpdateChatSessionModelSettings(r.Context(), db.UpdateChatSessionModelSettingsParams{
+			ID:            session.ID,
+			WorkspaceID:   session.WorkspaceID,
+			Model:         model,
+			ThinkingLevel: thinking,
+		})
+		modelSettingsChanged = true
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to update chat session")
@@ -523,6 +701,10 @@ func (h *Handler) UpdateChatSession(w http.ResponseWriter, r *http.Request) {
 	if projectIDChanged {
 		projectID := uuidToPtr(updated.ProjectID)
 		payload.ProjectID = &projectID
+	}
+	if modelSettingsChanged {
+		payload.Model = nullableChatTextPayload(updated.Model)
+		payload.ThinkingLevel = nullableChatTextPayload(updated.ThinkingLevel)
 	}
 	h.publishChat(protocol.EventChatSessionUpdated, workspaceID, "member", userID, resolvedSessionID, payload)
 
@@ -2150,8 +2332,13 @@ type ChatSessionResponse struct {
 	AgentID     string  `json:"agent_id"`
 	CreatorID   string  `json:"creator_id"`
 	ProjectID   *string `json:"project_id"`
-	Title       string  `json:"title"`
-	Status      string  `json:"status"`
+	// Per-chat model/reasoning overrides. Null means "inherit the bound
+	// agent's setting"; an explicit empty thinking_level means "follow the
+	// CLI's own config".
+	Model         *string `json:"model"`
+	ThinkingLevel *string `json:"thinking_level"`
+	Title         string  `json:"title"`
+	Status        string  `json:"status"`
 	// Only populated by list endpoints — single-session fetches return 0/false/nil.
 	// HasUnread is kept as a convenience (== UnreadCount > 0) for existing consumers.
 	HasUnread   bool             `json:"has_unread"`
@@ -2318,16 +2505,18 @@ type ChatMessageResponse struct {
 
 func chatSessionToResponse(s db.ChatSession) ChatSessionResponse {
 	return ChatSessionResponse{
-		ID:          uuidToString(s.ID),
-		WorkspaceID: uuidToString(s.WorkspaceID),
-		AgentID:     uuidToString(s.AgentID),
-		CreatorID:   uuidToString(s.CreatorID),
-		ProjectID:   uuidToPtr(s.ProjectID),
-		Title:       s.Title,
-		Status:      s.Status,
-		Pinned:      s.PinnedAt.Valid,
-		CreatedAt:   timestampToString(s.CreatedAt),
-		UpdatedAt:   timestampToString(s.UpdatedAt),
+		ID:            uuidToString(s.ID),
+		WorkspaceID:   uuidToString(s.WorkspaceID),
+		AgentID:       uuidToString(s.AgentID),
+		CreatorID:     uuidToString(s.CreatorID),
+		ProjectID:     uuidToPtr(s.ProjectID),
+		Model:         textToPtr(s.Model),
+		ThinkingLevel: textToPtr(s.ThinkingLevel),
+		Title:         s.Title,
+		Status:        s.Status,
+		Pinned:        s.PinnedAt.Valid,
+		CreatedAt:     timestampToString(s.CreatedAt),
+		UpdatedAt:     timestampToString(s.UpdatedAt),
 	}
 }
 

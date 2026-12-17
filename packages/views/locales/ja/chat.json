@@ -483,5 +483,35 @@
       "stop_all": "すべて停止"
     },
     "badge": "グループチャット"
+  },
+  "model_picker": {
+    "trigger_aria": "モデルと推論の程度：{{model}} · {{effort}}",
+    "trigger_aria_no_effort": "モデル：{{model}}",
+    "model_default": "デフォルトモデル",
+    "effort_label": "推論の程度",
+    "effort_default": "CLI 設定に従う",
+    "auto_tooltip": "デフォルト（推論の程度を指定しない）",
+    "model_search_placeholder": "モデルを検索...",
+    "model_empty": "利用可能なモデルがありません",
+    "model_discovering": "モデルを取得中...",
+    "model_discovery_failed": "モデルを取得できませんでした。手動入力は引き続き可能です",
+    "model_managed_by_runtime": "ランタイムで管理",
+    "section_model": "モデル",
+    "section_effort": "推論の程度",
+    "no_effort_support": "このモデルは推論の程度を変更できません",
+    "save_failed": "モデル設定の保存に失敗しました",
+    "level": {
+      "off": "オフ",
+      "minimal": "最小",
+      "low": "低",
+      "medium": "中",
+      "high": "高",
+      "xhigh": "超高",
+      "max": "最大",
+      "ultra": "ウルトラ"
+    },
+    "back": "戻る",
+    "refresh": "モデルを更新",
+    "use_custom_model": "「{{model}}」を使用"
   }
 }

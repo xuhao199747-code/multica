@@ -184,11 +184,19 @@ export function useCreateChatSession() {
   const wsId = useWorkspaceId();
 
   return useMutation({
-    mutationFn: (data: { agent_id: string; title?: string; project_id?: string | null }) => {
+    mutationFn: (data: {
+      agent_id: string;
+      title?: string;
+      project_id?: string | null;
+      model?: string | null;
+      thinking_level?: string | null;
+    }) => {
       logger.info("createChatSession.start", {
         agent_id: data.agent_id,
         project_id: data.project_id,
         titleLength: data.title?.length ?? 0,
+        model: data.model ?? null,
+        thinking_level: data.thinking_level ?? null,
       });
       return api.createChatSession(data);
     },
@@ -325,6 +333,63 @@ export function useUpdateChatSession() {
     },
     onError: (err, vars, ctx) => {
       logger.error("updateChatSession.error.rollback", { sessionId: vars.sessionId, err });
+      if (ctx?.prevSessions) qc.setQueryData(chatKeys.sessions(wsId), ctx.prevSessions);
+    },
+    onSettled: () => {
+      qc.invalidateQueries({ queryKey: chatKeys.sessions(wsId) });
+    },
+  });
+}
+
+/**
+ * Changes the per-chat model / reasoning-effort override without touching the
+ * bound agent's own defaults. Optimistic patch keeps the picker pill steady
+ * while the server validates the runtime-native token; failures restore the
+ * previous row. Null clears the override (inherit the agent); thinking_level
+ * "" is an explicit "follow the CLI's own config" override.
+ */
+export function useUpdateChatSessionModelSettings() {
+  const qc = useQueryClient();
+  const wsId = useWorkspaceId();
+
+  return useMutation({
+    mutationFn: (data: {
+      sessionId: string;
+      model?: string | null;
+      thinking_level?: string | null;
+    }) => {
+      const { sessionId, ...body } = data;
+      logger.info("updateChatSessionModelSettings.start", {
+        sessionId,
+        model: body.model,
+        thinking_level: body.thinking_level,
+      });
+      return api.updateChatSession(sessionId, body);
+    },
+    onMutate: async ({ sessionId, model, thinking_level }) => {
+      await qc.cancelQueries({ queryKey: chatKeys.sessions(wsId) });
+
+      const prevSessions = qc.getQueryData<ChatSession[]>(chatKeys.sessions(wsId));
+
+      const patch = (old?: ChatSession[]) =>
+        old?.map((session) =>
+          session.id === sessionId
+            ? {
+                ...session,
+                ...(model !== undefined ? { model } : {}),
+                ...(thinking_level !== undefined ? { thinking_level } : {}),
+              }
+            : session,
+        );
+      qc.setQueryData<ChatSession[]>(chatKeys.sessions(wsId), patch);
+
+      return { prevSessions };
+    },
+    onError: (err, vars, ctx) => {
+      logger.error("updateChatSessionModelSettings.error.rollback", {
+        sessionId: vars.sessionId,
+        err,
+      });
       if (ctx?.prevSessions) qc.setQueryData(chatKeys.sessions(wsId), ctx.prevSessions);
     },
     onSettled: () => {

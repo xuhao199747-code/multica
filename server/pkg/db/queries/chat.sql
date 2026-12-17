@@ -250,6 +250,17 @@ SET project_id = sqlc.narg('project_id')
 WHERE id = sqlc.arg('id') AND workspace_id = sqlc.arg('workspace_id')
 RETURNING *;
 
+-- name: UpdateChatSessionModelSettings :one
+-- Per-chat model and reasoning-effort overrides. NULL means inherit the bound
+-- agent's setting; an explicit empty thinking_level means "follow the CLI's own
+-- config" (overriding an agent-level effort too). Not conversation activity,
+-- so updated_at stays untouched.
+UPDATE chat_session
+SET model = sqlc.narg('model'),
+    thinking_level = sqlc.narg('thinking_level')
+WHERE id = sqlc.arg('id') AND workspace_id = sqlc.arg('workspace_id')
+RETURNING *;
+
 -- name: UpdateChatSessionTitleIfCurrent :one
 -- Compare-and-swap the title: only overwrite it when it still equals the
 -- value the caller observed (@expected_title). This is the idempotency /

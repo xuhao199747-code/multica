@@ -138,6 +138,9 @@ interface ChatInputProps {
   slashSkills?: AgentSkillSummary[];
   /** Rendered at the bottom-left of the input bar — typically the agent picker. */
   leftAdornment?: ReactNode;
+  /** Rendered at the bottom-right of the input bar, before the mic/send
+   *  controls — the per-chat model + reasoning-effort picker. */
+  rightAdornment?: ReactNode;
   /** Chat @ suggestions: current/recent issue/project entries. */
   contextItems?: MentionItem[];
   /** The issue or project the page behind the composer shows. When set, the
@@ -197,6 +200,7 @@ export function ChatInput({
   agentName,
   slashSkills,
   leftAdornment,
+  rightAdornment,
   contextItems,
   pageContext,
   projects = [],
@@ -1010,6 +1014,7 @@ export function ChatInput({
             voice.showStrip && "pointer-events-none opacity-0",
           )}
         >
+          {rightAdornment}
           <VoiceMicButton voice={voice} />
           {pageContext && (
             <IconButton

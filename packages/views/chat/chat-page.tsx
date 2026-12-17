@@ -31,6 +31,7 @@ import {
   type ChatMessageEnterTransition,
 } from "./components/chat-message-list";
 import { ChatInput } from "./components/chat-input";
+import { ChatModelPicker } from "./components/chat-model-picker";
 import { ChatQueue } from "./components/chat-queue";
 import { ChatWakeupStrip, useChatWakeups } from "./components/chat-wakeups";
 import { ChatThreadList } from "./components/chat-thread-list";
@@ -590,6 +591,21 @@ export function ChatPage() {
         isProjectUpdating={c.isProjectUpdating}
         focusRequest={c.focusInputRequest}
         annotations={annotations}
+        rightAdornment={
+          <ChatModelPicker
+            agent={c.activeAgent}
+            runtime={c.activeRuntime}
+            sessionModel={c.chatModel}
+            sessionThinkingLevel={c.chatThinkingLevel}
+            onChange={c.handleModelSettingsChange}
+            disabled={
+              c.isSessionArchived ||
+              c.isAgentArchived ||
+              c.isAgentAccessRevoked ||
+              !c.isAgentRuntimeBound
+            }
+          />
+        }
       />
     </div>
   );

@@ -406,6 +406,8 @@ type ChatSessionUpdatedPayload = {
   chat_session_id: string;
   title?: string;
   project_id?: string | null;
+  model?: string | null;
+  thinking_level?: string | null;
   pinned?: boolean;
   status?: "active" | "archived";
   updated_at?: string;
@@ -441,6 +443,10 @@ export function applyChatSessionUpdatedToCache(
             ...s,
             title: payload.title ?? s.title,
             ...("project_id" in payload ? { project_id: payload.project_id } : {}),
+            ...("model" in payload ? { model: payload.model } : {}),
+            ...("thinking_level" in payload
+              ? { thinking_level: payload.thinking_level }
+              : {}),
             pinned: payload.pinned ?? s.pinned,
             status: payload.status ?? s.status,
             updated_at: payload.updated_at || s.updated_at,
