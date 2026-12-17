@@ -246,8 +246,11 @@ export function ChatModelPicker({
     const el = sliderRef.current;
     if (!el) return null;
     const rect = el.getBoundingClientRect();
-    if (rect.width <= 0) return 0;
-    const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+    // Stops sit 0.625rem inside the rail so the 20px thumb clears the pill ends.
+    const inset = 10;
+    const usable = rect.width - inset * 2;
+    if (usable <= 0) return 0;
+    const ratio = Math.min(1, Math.max(0, (clientX - rect.left - inset) / usable));
     if (levels.length <= 1) return 0;
     return Math.round(ratio * (levels.length - 1));
   };
@@ -299,8 +302,8 @@ export function ChatModelPicker({
   const effortAutoClass = cn(
     "flex h-8 w-8 shrink-0 items-center justify-center rounded-full border text-title-sm leading-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
     isAutoEffort && dragIndex === null
-      ? "border-brand bg-brand/10 text-brand"
-      : "border-border text-muted-foreground hover:bg-accent hover:text-foreground",
+      ? "border-brand bg-brand text-brand-foreground"
+      : "border-border bg-brand-foreground text-brand hover:bg-accent hover:text-foreground",
   );
 
   return (
@@ -340,124 +343,113 @@ export function ChatModelPicker({
         className="w-80 gap-0 overflow-hidden p-0"
       >
         {view === "main" ? (
-          <div className="flex flex-col">
-            <button
-              type="button"
-              onClick={() => setView("models")}
-              className="flex w-full items-center gap-2 px-3 py-2.5 text-left transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
-              aria-label={t(($) => $.model_picker.section_model)}
-            >
-              <span className="min-w-0 flex-1">
-                <span className="block text-micro text-muted-foreground">
-                  {t(($) => $.model_picker.section_model)}
-                </span>
-                <span className="block truncate text-caption font-medium text-foreground">
-                  {modelLabel}
-                </span>
+          <>
+            <div className="flex flex-col items-center gap-1 px-3 pt-3.5 pb-1 text-center">
+              <span
+                className={cn(
+                  "flex items-center gap-1.5 text-title-sm font-semibold",
+                  effectiveThinking !== "" || dragIndex !== null
+                    ? "text-brand"
+                    : "text-muted-foreground",
+                )}
+              >
+                {displayEffortLabel}
               </span>
-              <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-            </button>
-            <div className="h-px bg-border" role="separator" />
+              <button
+                type="button"
+                onClick={() => setView("models")}
+                className="flex max-w-full items-center gap-0.5 rounded-md px-1.5 py-0.5 text-caption text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                aria-label={t(($) => $.model_picker.section_model)}
+              >
+                <span className="truncate">{modelLabel}</span>
+                <ChevronRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              </button>
+            </div>
+
             {showEffortSlider ? (
-              <div className="px-3 pt-2.5 pb-3">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-caption text-muted-foreground">
-                    {t(($) => $.model_picker.effort_label)}
-                  </span>
-                  <span
-                    className={cn(
-                      "text-caption font-medium",
-                      effectiveThinking !== "" || dragIndex !== null
-                        ? "text-foreground"
-                        : "text-muted-foreground",
-                    )}
-                  >
-                    {displayEffortLabel}
-                  </span>
-                </div>
-                <div className="mt-1.5 flex items-center gap-2">
-                  <div
-                    ref={sliderRef}
-                    role="radiogroup"
-                    aria-label={t(($) => $.model_picker.effort_label)}
-                    className="relative mx-2 h-8 flex-1 cursor-pointer touch-none select-none"
-                    onPointerDown={startEffortDrag}
-                    onPointerMove={moveEffortDrag}
-                    onPointerUp={finishEffortDrag}
-                    onPointerCancel={cancelEffortDrag}
-                  >
-                    <div className="absolute inset-0 rounded-full bg-muted" />
-                    {displayIndex >= 0 && (
-                      <div
-                        className={cn(
-                          "absolute inset-y-0 left-0 rounded-full bg-brand",
-                          dragIndex === null &&
-                            "transition-[width] duration-150 motion-reduce:transition-none",
-                        )}
-                        style={{
-                          width: `${
-                            levels.length <= 1
-                              ? 100
-                              : (displayIndex / (levels.length - 1)) * 100
-                          }%`,
+              <div className="flex items-center gap-3 px-3 pt-1 pb-3.5">
+                <div
+                  ref={sliderRef}
+                  role="radiogroup"
+                  aria-label={t(($) => $.model_picker.effort_label)}
+                  className="relative mx-2 h-8 flex-1 cursor-pointer touch-none select-none"
+                  onPointerDown={startEffortDrag}
+                  onPointerMove={moveEffortDrag}
+                  onPointerUp={finishEffortDrag}
+                  onPointerCancel={cancelEffortDrag}
+                >
+                  <div className="absolute inset-0 rounded-full bg-muted" />
+                  {displayIndex >= 0 && (
+                    <div
+                      className={cn(
+                        "absolute inset-y-0 left-0 rounded-full bg-brand",
+                        dragIndex === null &&
+                          "transition-[width] duration-150 motion-reduce:transition-none",
+                      )}
+                      style={{
+                        width: `calc(0.625rem + (100% - 1.25rem) * ${
+                          levels.length <= 1
+                            ? 1
+                            : displayIndex / (levels.length - 1)
+                        })`,
+                      }}
+                    />
+                  )}
+                  {levels.map((level, index) => {
+                    const checked = level.value === effectiveThinking;
+                    const visualActive = displayIndex === index;
+                    const ratio =
+                      levels.length <= 1
+                        ? 0.5
+                        : index / (levels.length - 1);
+                    const left = `calc(0.625rem + (100% - 1.25rem) * ${ratio})`;
+                    const inFill = displayIndex >= 0 && index <= displayIndex;
+                    const label = levelLabel(level.value, level.label);
+                    return (
+                      <button
+                        key={level.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={checked}
+                        aria-label={label}
+                        title={level.description || label}
+                        onClick={() => {
+                          if (Date.now() < suppressClickUntilRef.current) return;
+                          void selectEffort(level.value);
                         }}
-                      />
-                    )}
-                    {levels.map((level, index) => {
-                      const checked = level.value === effectiveThinking;
-                      const visualActive = displayIndex === index;
-                      const left =
-                        levels.length <= 1
-                          ? 50
-                          : (index / (levels.length - 1)) * 100;
-                      const inFill = displayIndex >= 0 && index <= displayIndex;
-                      const label = levelLabel(level.value, level.label);
-                      return (
-                        <button
-                          key={level.value}
-                          type="button"
-                          role="radio"
-                          aria-checked={checked}
-                          aria-label={label}
-                          title={level.description || label}
-                          onClick={() => {
-                            if (Date.now() < suppressClickUntilRef.current) return;
-                            void selectEffort(level.value);
-                          }}
-                          className={effortStopClass}
-                          style={{ left: `${left}%` }}
-                        >
-                          {visualActive ? (
-                            <span className="h-5 w-5 rounded-full border-2 border-brand bg-background" />
-                          ) : (
-                            <span
-                              className={cn(
-                                "h-1.5 w-1.5 rounded-full transition-colors",
-                                inFill
-                                  ? "bg-brand-foreground/70"
-                                  : "bg-muted-foreground/40",
-                              )}
-                            />
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={isAutoEffort}
-                    aria-label={t(($) => $.model_picker.auto_tooltip)}
-                    title={t(($) => $.model_picker.auto_tooltip)}
-                    onClick={() => void selectEffort("")}
-                    className={effortAutoClass}
-                  >
-                    ∞
-                  </button>
+                        className={effortStopClass}
+                        style={{ left }}
+                      >
+                        {visualActive ? (
+                          <span className="h-5 w-5 rounded-full bg-brand-foreground shadow-surface" />
+                        ) : (
+                          <span
+                            className={cn(
+                              "h-1.5 w-1.5 rounded-full transition-colors",
+                              inFill
+                                ? "bg-brand-foreground/70"
+                                : "bg-muted-foreground/40",
+                            )}
+                          />
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={isAutoEffort}
+                  aria-label={t(($) => $.model_picker.auto_tooltip)}
+                  title={t(($) => $.model_picker.auto_tooltip)}
+                  onClick={() => void selectEffort("")}
+                  className={effortAutoClass}
+                >
+                  ∞
+                </button>
               </div>
             ) : (
-              <div className="px-3 pt-2.5 pb-3">
+              <div className="px-3 pb-3.5 text-center">
                 <p className="text-caption text-muted-foreground">
                   {t(($) => $.model_picker.no_effort_support)}
                 </p>
@@ -472,7 +464,7 @@ export function ChatModelPicker({
                 )}
               </div>
             )}
-          </div>
+          </>
         ) : (
           <div className="flex max-h-96 flex-col">
             <div className="flex items-center gap-1 border-b border-border p-1.5">

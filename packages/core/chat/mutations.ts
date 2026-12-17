@@ -3,7 +3,9 @@ import { api } from "../api";
 import { useWorkspaceId } from "../hooks";
 import { chatKeys, sortChatSessions, QUICK_ACTIONS_PENDING_TIMEOUT_MS } from "./queries";
 import { createLogger } from "../logger";
+import { workspaceKeys } from "../workspace/queries";
 import type {
+  Agent,
   ChatSession,
   ChatPinnedAgent,
   ChatWakeup,
@@ -342,58 +344,73 @@ export function useUpdateChatSession() {
 }
 
 /**
- * Changes the per-chat model / reasoning-effort override without touching the
- * bound agent's own defaults. Optimistic patch keeps the picker pill steady
- * while the server validates the runtime-native token; failures restore the
- * previous row. Null clears the override (inherit the agent); thinking_level
- * "" is an explicit "follow the CLI's own config" override.
+ * Changes the bound agent's default model / reasoning effort from the chat
+ * composer picker, so the chat pill and the agent settings page stay a single
+ * source of truth. Optimistic patch keeps the pill steady while the server
+ * validates the runtime-native token; failures restore the previous agent.
+ * `thinking_level: ""` clears the override ("follow CLI config").
  */
-export function useUpdateChatSessionModelSettings() {
+export function useUpdateAgentModelSettings() {
   const qc = useQueryClient();
   const wsId = useWorkspaceId();
 
   return useMutation({
     mutationFn: (data: {
-      sessionId: string;
+      agentId: string;
       model?: string | null;
       thinking_level?: string | null;
     }) => {
-      const { sessionId, ...body } = data;
-      logger.info("updateChatSessionModelSettings.start", {
-        sessionId,
+      const { agentId, model, thinking_level } = data;
+      const body: { model?: string; thinking_level?: string } = {};
+      if (model !== undefined && model !== null) body.model = model;
+      if (thinking_level !== undefined && thinking_level !== null) {
+        body.thinking_level = thinking_level;
+      }
+      logger.info("updateAgentModelSettings.start", {
+        agentId,
         model: body.model,
         thinking_level: body.thinking_level,
       });
-      return api.updateChatSession(sessionId, body);
+      return api.updateAgent(agentId, body);
     },
-    onMutate: async ({ sessionId, model, thinking_level }) => {
-      await qc.cancelQueries({ queryKey: chatKeys.sessions(wsId) });
-
-      const prevSessions = qc.getQueryData<ChatSession[]>(chatKeys.sessions(wsId));
-
-      const patch = (old?: ChatSession[]) =>
-        old?.map((session) =>
-          session.id === sessionId
-            ? {
-                ...session,
-                ...(model !== undefined ? { model } : {}),
-                ...(thinking_level !== undefined ? { thinking_level } : {}),
-              }
-            : session,
+    onMutate: async ({ agentId, model, thinking_level }) => {
+      await qc.cancelQueries({ queryKey: workspaceKeys.agents(wsId) });
+      const prevAgents = qc.getQueryData<Agent[]>(workspaceKeys.agents(wsId));
+      const prevDetail = qc.getQueryData<Agent>(workspaceKeys.agent(wsId, agentId));
+      const patchAgent = (agent: Agent): Agent => ({
+        ...agent,
+        ...(model !== undefined && model !== null ? { model } : {}),
+        ...(thinking_level !== undefined && thinking_level !== null
+          ? { thinking_level }
+          : {}),
+      });
+      if (prevAgents) {
+        qc.setQueryData<Agent[]>(workspaceKeys.agents(wsId), (old) =>
+          old?.map((agent) => (agent.id === agentId ? patchAgent(agent) : agent)),
         );
-      qc.setQueryData<ChatSession[]>(chatKeys.sessions(wsId), patch);
-
-      return { prevSessions };
+      }
+      if (prevDetail) {
+        qc.setQueryData<Agent>(workspaceKeys.agent(wsId, agentId), patchAgent(prevDetail));
+      }
+      return { prevAgents, prevDetail, agentId };
     },
     onError: (err, vars, ctx) => {
-      logger.error("updateChatSessionModelSettings.error.rollback", {
-        sessionId: vars.sessionId,
+      logger.error("updateAgentModelSettings.error.rollback", {
+        agentId: vars.agentId,
         err,
       });
-      if (ctx?.prevSessions) qc.setQueryData(chatKeys.sessions(wsId), ctx.prevSessions);
+      if (ctx?.prevAgents) {
+        qc.setQueryData(workspaceKeys.agents(wsId), ctx.prevAgents);
+      }
+      if (ctx?.prevDetail) {
+        qc.setQueryData(workspaceKeys.agent(wsId, vars.agentId), ctx.prevDetail);
+      }
     },
-    onSettled: () => {
-      qc.invalidateQueries({ queryKey: chatKeys.sessions(wsId) });
+    onSettled: (_data, _err, vars) => {
+      void qc.invalidateQueries({ queryKey: workspaceKeys.agents(wsId) });
+      void qc.invalidateQueries({
+        queryKey: workspaceKeys.agent(wsId, vars.agentId),
+      });
     },
   });
 }
