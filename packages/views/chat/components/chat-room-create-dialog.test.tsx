@@ -1,6 +1,10 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { I18nProvider } from "@multica/core/i18n/react";
+import zhChat from "../../locales/zh-Hans/chat.json";
+
+const TEST_RESOURCES = { "zh-Hans": { chat: zhChat } };
 
 const state = vi.hoisted(() => ({
   squads: [] as { id: string; name: string; archived_at?: string | null }[],
@@ -39,7 +43,9 @@ function renderDialog(props: Partial<React.ComponentProps<typeof ChatRoomCreateD
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const utils = render(
     <QueryClientProvider client={client}>
-      <ChatRoomCreateDialog open onClose={onClose} onCreated={onCreated} {...props} />
+      <I18nProvider locale="zh-Hans" resources={TEST_RESOURCES}>
+        <ChatRoomCreateDialog open onClose={onClose} onCreated={onCreated} {...props} />
+      </I18nProvider>
     </QueryClientProvider>,
   );
   return { ...utils, onClose, onCreated };
@@ -126,10 +132,13 @@ describe("ChatRoomCreateDialog", () => {
   it("closes on Escape and on backdrop click", async () => {
     const { onClose } = renderDialog();
     await screen.findByRole("option", { name: "产品小队" });
-    fireEvent.keyDown(document, { key: "Escape" });
+    fireEvent.keyDown(document.activeElement ?? document, { key: "Escape" });
     expect(onClose).toHaveBeenCalledTimes(1);
 
-    fireEvent.mouseDown(screen.getByRole("dialog").parentElement!);
+    const overlay = document.querySelector('[data-slot="dialog-overlay"]')!;
+    fireEvent.pointerDown(overlay, { pointerType: "mouse", button: 0 });
+    fireEvent.mouseDown(overlay);
+    fireEvent.click(overlay);
     expect(onClose).toHaveBeenCalledTimes(2);
   });
 

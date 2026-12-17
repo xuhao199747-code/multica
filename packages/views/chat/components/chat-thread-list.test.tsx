@@ -30,10 +30,29 @@ let pinnedItems: Array<{ item_type: string; item_id: string }> = [];
 let testFolders: Array<{ id: string; name: string }> = [];
 let testFolderOf = new Map<string, string>();
 const moveProject = vi.fn();
+const roomMutations = vi.hoisted(() => ({
+  update: vi.fn(),
+  remove: vi.fn(),
+}));
 
 vi.mock("../../common/actor-avatar", () => ({
-  ActorAvatar: ({ actorId }: { actorId: string }) => (
-    <span data-testid={`avatar-${actorId}`} />
+  ActorAvatar: ({
+    actorId,
+    actorType,
+    avatarUrl,
+    name,
+  }: {
+    actorId: string;
+    actorType?: string;
+    avatarUrl?: string | null;
+    name?: string;
+  }) => (
+    <span
+      data-testid={`avatar-${actorId}`}
+      data-actor-type={actorType ?? ""}
+      data-avatar-url={avatarUrl ?? ""}
+      data-name={name ?? ""}
+    />
   ),
 }));
 
@@ -65,6 +84,11 @@ vi.mock("@multica/core/chat/mutations", () => ({
   useSetChatSessionProject: () => ({ mutate: setProjectMutate, isPending: false }),
   useSetChatSessionArchived: () => ({ mutate: archiveMutate, isPending: false }),
   useUpdateChatSession: () => ({ mutate: vi.fn(), isPending: false }),
+}));
+
+vi.mock("@multica/core/chat/rooms", () => ({
+  useUpdateChatRoom: () => ({ mutateAsync: roomMutations.update, isPending: false }),
+  useDeleteChatRoom: () => ({ mutateAsync: roomMutations.remove, isPending: false }),
 }));
 
 vi.mock("@multica/core/issues/sidebar-project-prefs", () => ({
@@ -231,7 +255,9 @@ type RenderListOptions = {
   onNewProjectChat?: Mock<(projectId: string, agent: Agent) => void>;
   onNewProjectGroupChat?: Mock<(projectId: string) => void>;
   onSelectRoom?: Mock<(roomId: string) => void>;
+  onRoomDeleted?: Mock<(roomId: string) => void>;
   rooms?: import("@multica/core/types").ChatRoom[];
+  squads?: import("@multica/core/types").Squad[];
   activeRoomId?: string | null;
   renderedSessions?: ChatSession[];
   renderedAgents?: Agent[];
@@ -247,7 +273,9 @@ function renderList(
     onNewProjectChat = vi.fn(),
     onNewProjectGroupChat = vi.fn(),
     onSelectRoom = vi.fn(),
+    onRoomDeleted = vi.fn(),
     rooms = [],
+    squads = [],
     activeRoomId = null,
     renderedSessions = sessions,
     renderedAgents = [agent],
@@ -268,7 +296,9 @@ function renderList(
           onNewProjectChat={onNewProjectChat}
           onNewProjectGroupChat={onNewProjectGroupChat}
           onSelectRoom={onSelectRoom}
+          onRoomDeleted={onRoomDeleted}
           rooms={rooms}
+          squads={squads}
           activeRoomId={activeRoomId}
         />
       </I18nProvider>
@@ -282,6 +312,7 @@ function renderList(
     onNewProjectChat,
     onNewProjectGroupChat,
     onSelectRoom,
+    onRoomDeleted,
     rerenderList: (list: ChatSession[], activeId: string | null = activeSessionId) =>
       view.rerender(makeUi(list, activeId)),
   };
@@ -437,13 +468,76 @@ describe("ChatThreadList project groups", () => {
     expect(onNewProjectChat).toHaveBeenCalledWith("project-empty", agent);
   });
 
-  it("offers 新建群聊 in the project menu and opens it for that project", () => {
+  it("mixes ungrouped rooms into the conversation history section instead of a separate box", () => {
+    const room = {
+      id: "room-history",
+      workspace_id: "ws-1",
+      squad_id: "squad-1",
+      project_id: null,
+      creator_id: "user-1",
+      lead_agent_id: "agent-lead",
+      title: "临时群聊",
+      instructions: "",
+      status: "active",
+      next_sequence: 0,
+      last_read_sequence: 0,
+      unread_count: 0,
+      pending_approvals: 0,
+      active_tasks: 0,
+      created_at: new Date(0).toISOString(),
+      updated_at: new Date(0).toISOString(),
+    } as unknown as import("@multica/core/types").ChatRoom;
+    renderList(null, {
+      renderedSessions: [sessions[0]!],
+      rooms: [room],
+      activeRoomId: "room-history",
+    });
+    const history = screen.getByTestId("chat-section-history");
+    expect(within(history).getByText("临时群聊")).toBeInTheDocument();
+    expect(screen.queryByText("Group chats")).not.toBeInTheDocument();
+  });
+
+  it("collapses mixed room + session history with the shared toggle", () => {
+    const rooms = Array.from({ length: 7 }, (_, index) =>
+      ({
+        id: `room-history-${index}`,
+        workspace_id: "ws-1",
+        squad_id: "squad-1",
+        project_id: null,
+        creator_id: "user-1",
+        lead_agent_id: "agent-lead",
+        title: `历史群聊 ${index}`,
+        instructions: "",
+        status: "active",
+        next_sequence: 0,
+        last_read_sequence: 0,
+        unread_count: 0,
+        pending_approvals: 0,
+        active_tasks: 0,
+        created_at: new Date(0).toISOString(),
+        updated_at: new Date(index * 1000).toISOString(),
+      }) as unknown as import("@multica/core/types").ChatRoom,
+    );
+    renderList(null, {
+      renderedSessions: [sessions[0]!],
+      rooms,
+    });
+    const toggle = screen.getByRole("button", { name: /Show 2 more/ });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("历史群聊 0")).not.toBeInTheDocument();
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("历史群聊 0")).toBeInTheDocument();
+    expect(screen.getByText("历史群聊 6")).toBeInTheDocument();
+  });
+
+  it("offers a new group chat in the project menu and opens it for that project", () => {
     const { onNewProjectGroupChat } = renderList(null, {
       renderedSessions: [],
       projects: [projects[2]!],
     });
     const newGroupButton = within(screen.getByTestId("project-menu")).getByRole("button", {
-      name: "新建群聊",
+      name: enChat.room.new_group_chat,
     });
     fireEvent.click(newGroupButton);
     expect(onNewProjectGroupChat).toHaveBeenCalledWith("project-empty");
@@ -478,10 +572,91 @@ describe("ChatThreadList project groups", () => {
       "aria-expanded",
       "true",
     );
-    const roomButton = screen.getByText("项目群聊").closest("button")!;
-    expect(roomButton).toHaveAttribute("data-chat-project-room", "room-1");
-    fireEvent.click(roomButton);
+    const roomRow = screen.getByText("项目群聊").closest("[data-chat-project-room]")!;
+    expect(roomRow).toHaveAttribute("data-chat-project-room", "room-1");
+    expect(roomRow).toHaveAttribute("tabindex", "0");
+    expect(roomRow).toHaveAttribute("aria-current", "true");
+    fireEvent.click(roomRow);
     expect(onSelectRoom).toHaveBeenCalledWith("room-1");
+    onSelectRoom.mockClear();
+    fireEvent.keyDown(roomRow, { key: "Enter" });
+    expect(onSelectRoom).toHaveBeenCalledWith("room-1");
+  });
+
+  it("uses the squad avatar on room rows and exposes row rename/delete actions", async () => {
+    roomMutations.update.mockResolvedValue({});
+    roomMutations.remove.mockResolvedValue(undefined);
+    const room = {
+      id: "room-actions",
+      workspace_id: "ws-1",
+      squad_id: "squad-1",
+      project_id: "project-empty",
+      creator_id: "user-1",
+      lead_agent_id: "agent-lead",
+      title: "项目群聊",
+      instructions: "",
+      status: "active",
+      next_sequence: 0,
+      last_read_sequence: 0,
+      unread_count: 0,
+      pending_approvals: 0,
+      active_tasks: 0,
+      created_at: new Date(0).toISOString(),
+      updated_at: new Date(0).toISOString(),
+    } as unknown as import("@multica/core/types").ChatRoom;
+    const squad = {
+      id: "squad-1",
+      workspace_id: "ws-1",
+      name: "产品小队",
+      description: "",
+      instructions: "",
+      avatar_url: "https://example.com/squad-avatar.png",
+      leader_id: "agent-lead",
+      creator_id: "user-1",
+      created_at: new Date(0).toISOString(),
+      updated_at: new Date(0).toISOString(),
+      archived_at: null,
+      archived_by: null,
+    } as unknown as import("@multica/core/types").Squad;
+    const { onSelectRoom, onRoomDeleted } = renderList(null, {
+      renderedSessions: [],
+      projects: [projects[2]!],
+      rooms: [room],
+      squads: [squad],
+      activeRoomId: "room-actions",
+    });
+    const avatar = screen.getByTestId("avatar-squad-1");
+    expect(avatar).toHaveAttribute("data-actor-type", "squad");
+    expect(avatar).toHaveAttribute("data-avatar-url", "https://example.com/squad-avatar.png");
+    const badges = screen.getAllByRole("img", { name: "Group chat" });
+    expect(badges).toHaveLength(1);
+    expect(badges[0]).toHaveAttribute("data-chat-room-badge");
+
+    // Right-click uses the same row menu as 1:1 chats.
+    fireEvent.contextMenu(screen.getByText("项目群聊").closest("[data-chat-project-room]")!, {
+      clientX: 40,
+      clientY: 40,
+    });
+    expect(screen.getByRole("menuitem", { name: "Rename" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Delete group chat" })).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Group chat actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Rename" }));
+    expect(onSelectRoom).not.toHaveBeenCalled();
+    const renameInput = screen.getByLabelText("Rename group chat");
+    fireEvent.change(renameInput, { target: { value: "改后的群聊" } });
+    fireEvent.keyDown(renameInput, { key: "Enter" });
+    await waitFor(() =>
+      expect(roomMutations.update).toHaveBeenCalledWith({ title: "改后的群聊" }),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Group chat actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete group chat" }));
+    const dialog = await screen.findByRole("alertdialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete group chat" }));
+    await waitFor(() => expect(roomMutations.remove).toHaveBeenCalledWith("room-actions"));
+    await waitFor(() => expect(onRoomDeleted).toHaveBeenCalledWith("room-actions"));
   });
 
   it("folds project chats after six unpinned chats while keeping pinned chats visible", async () => {

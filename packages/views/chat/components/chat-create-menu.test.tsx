@@ -106,7 +106,7 @@ describe("ChatCreateMenu group chat entry", () => {
       </I18nProvider>,
     );
     fireEvent.click(screen.getByRole("button", { name: enChat.window.new_chat_tooltip }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "新建群聊" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: enChat.room.new_group_chat }));
     expect(onStartGroupChat).toHaveBeenCalledTimes(1);
   });
 });
