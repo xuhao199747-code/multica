@@ -477,12 +477,8 @@
       "load_older_failed": "Falha ao carregar mensagens mais antigas"
     },
     "composer": {
-      "mention_aria": "Seletor de @menção",
-      "mention_all": "@all (acordar todos)",
-      "leader": "Líder",
       "input_aria": "Mensagem do chat em grupo",
-      "placeholder": "Escreva para o grupo… (sem @, o líder responde primeiro; @membro chama um agente; @all acorda todos)",
-      "mention_button": "Mencionar",
+      "placeholder": "Escreva para o grupo…",
       "send": "Enviar",
       "reply_to": "Respondendo a {{name}}",
       "reply_cancel": "Cancelar resposta"

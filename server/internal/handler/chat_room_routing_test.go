@@ -68,3 +68,20 @@ func TestRoomMemberKeywordMatch(t *testing.T) {
 func testRoomAgent(name, description, instructions string) db.Agent {
 	return db.Agent{Name: name, Description: description, Instructions: instructions}
 }
+func TestManualRoomMentionsWithoutPicker(t *testing.T) {
+	lead := roomMemberInfo{Member: db.ChatRoomMember{AgentID: parseUUID("00000000-0000-0000-0000-000000000001"), Role: "leader"}, Agent: db.Agent{Name: "产品队长"}}
+	dev := roomMemberInfo{Member: db.ChatRoomMember{AgentID: parseUUID("00000000-0000-0000-0000-000000000002"), Role: "member"}, Agent: db.Agent{Name: "研发同学"}}
+	design := roomMemberInfo{Member: db.ChatRoomMember{AgentID: parseUUID("00000000-0000-0000-0000-000000000003"), Role: "member"}, Agent: db.Agent{Name: "设计同学"}}
+	infos := []roomMemberInfo{lead, dev, design}
+
+	// Hand-typed plain-text mentions must route even though the composer has no
+	// mention picker or auto-completion.
+	if targets, all := matchRoomMentions("@研发同学 看下接口报错", infos); all || len(targets) != 1 || targets[0].Agent.Name != "研发同学" {
+		t.Fatalf("plain @member match = %+v all=%v", targets, all)
+	}
+	for _, content := range []string{"@all 都出来", "@全体 都出来", "@everyone roll call"} {
+		if targets, all := matchRoomMentions(content, infos); !all || len(targets) != len(infos) {
+			t.Fatalf("%q match = %+v all=%v, want all members", content, targets, all)
+		}
+	}
+}

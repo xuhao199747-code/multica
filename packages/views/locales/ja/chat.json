@@ -469,12 +469,8 @@
       "load_older_failed": "以前のメッセージを読み込めませんでした"
     },
     "composer": {
-      "mention_aria": "@メンション選択",
-      "mention_all": "@all（全員を呼ぶ）",
-      "leader": "リーダー",
       "input_aria": "グループチャットのメッセージ",
-      "placeholder": "グループにメッセージ…（@なしはリーダーへ、@メンバーで特定のエージェントへ、@all で全員へ）",
-      "mention_button": "メンション",
+      "placeholder": "グループにメッセージ…",
       "send": "送信",
       "reply_to": "{{name}} に返信",
       "reply_cancel": "引用をキャンセル"

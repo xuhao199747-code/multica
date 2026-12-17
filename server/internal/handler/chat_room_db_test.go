@@ -392,6 +392,18 @@ func TestChatRoomDB_RoutingMentions(t *testing.T) {
 	if !owners[fx.LeadID] || !owners[a1] || !owners[a2] {
 		t.Fatalf("@all owners = %+v, want all 3", owners)
 	}
+	// @全体 is the Chinese all-members alias and routes the same way.
+	_, tasks = sendRoomMessage(t, fx.RoomID, "@全体 大家各自说一句")
+	if len(tasks) != 3 {
+		t.Fatalf("@全体 created %d tasks, want 3", len(tasks))
+	}
+	owners = map[string]bool{}
+	for _, task := range tasks {
+		owners[task.OwnerAgentID] = true
+	}
+	if !owners[fx.LeadID] || !owners[a1] || !owners[a2] {
+		t.Fatalf("@全体 owners = %+v, want all 3", owners)
+	}
 	// Messages have monotonically increasing sequences.
 	msgs := roomMessages(t, fx.RoomID)
 	for i := 1; i < len(msgs); i++ {
@@ -1138,6 +1150,33 @@ func TestChatRoomDB_LegacyRuntimeFallbackPromptAndInternalSkip(t *testing.T) {
 	if internal := roomInternalTasks(t, fx.RoomID); len(internal) != 0 {
 		t.Fatalf("legacy runtime scheduler created internal tasks: %+v", internal)
 	}
+}
+
+func TestChatRoomDB_LegacyRuntimeManualMentionsRoute(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	runtimeID := handlerTestRuntimeID(t)
+	setTestRuntimeMetadata(t, runtimeID, `{"cli_version":"0.13.0","capabilities":["rpc-v1"]}`)
+	fx := newChatRoomTestFixture(t, "", 1)
+	a1 := fx.Members[1]
+
+	_, tasks := sendRoomMessage(t, fx.RoomID, "@"+fx.Names[a1]+" 看下接口")
+	if len(tasks) != 1 || tasks[0].OwnerAgentID != a1 {
+		t.Fatalf("legacy @member tasks = %+v, want only %s", tasks, a1)
+	}
+	claim := claimNextRoomTask(t, runtimeID)
+	if claim.ChatRoom != nil {
+		t.Fatalf("legacy runtime must not receive structured chat_room context: %+v", claim.ChatRoom)
+	}
+	if !strings.Contains(claim.ChatMessage, "@"+fx.Names[a1]) {
+		t.Fatalf("legacy fallback prompt lost hand-typed mention %q: %s", fx.Names[a1], claim.ChatMessage)
+	}
+	for _, forbidden := range []string{"multica room assign", "multica room result", "multica room reply"} {
+		if strings.Contains(claim.ChatMessage, forbidden) {
+			t.Fatalf("legacy fallback prompt leaked unsupported command %q: %s", forbidden, claim.ChatMessage)
+		}
+	}
+	_ = ctx
 }
 
 func TestChatRoomDB_CompletionPublishesResultMessageImmediately(t *testing.T) {

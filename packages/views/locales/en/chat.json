@@ -477,12 +477,8 @@
       "load_older_failed": "Failed to load older messages"
     },
     "composer": {
-      "mention_aria": "@mention picker",
-      "mention_all": "@all (wake everyone)",
-      "leader": "Leader",
       "input_aria": "Group chat message",
-      "placeholder": "Message the group… (no @ mentions the leader first; @member calls one agent; @all wakes everyone)",
-      "mention_button": "Mention",
+      "placeholder": "Message the group…",
       "send": "Send",
       "reply_to": "Replying to {{name}}",
       "reply_cancel": "Cancel reply"

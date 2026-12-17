@@ -477,12 +477,8 @@
       "load_older_failed": "No se pudieron cargar los mensajes anteriores"
     },
     "composer": {
-      "mention_aria": "Selector de @mención",
-      "mention_all": "@all (despertar a todos)",
-      "leader": "Líder",
       "input_aria": "Mensaje del chat grupal",
-      "placeholder": "Escribe al grupo… (sin @ responde el líder; @miembro llama a un agente; @all despierta a todos)",
-      "mention_button": "Mencionar",
+      "placeholder": "Escribe al grupo…",
       "send": "Enviar",
       "reply_to": "Respondiendo a {{name}}",
       "reply_cancel": "Cancelar respuesta"

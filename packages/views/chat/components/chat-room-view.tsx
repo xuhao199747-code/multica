@@ -14,7 +14,6 @@ import { isImeComposing } from "@multica/core/utils";
 import { useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
-  AtSign,
   Brain,
   Check,
   Clock,
@@ -229,8 +228,6 @@ export function ChatRoomView({
     },
   });
 
-  const [mentionOpen, setMentionOpen] = useState(false);
-  const [mentionIndex, setMentionIndex] = useState(0);
   const [replyTo, setReplyTo] = useState<ChatRoomMessage | null>(null);
   const [olderMessages, setOlderMessages] = useState<ChatRoomMessage[]>([]);
   const previousLatestRef = useRef<ChatRoomMessage[]>([]);
@@ -282,7 +279,6 @@ export function ChatRoomView({
   const [addAgentId, setAddAgentId] = useState("");
   const listRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
-  const composerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const stickToBottomRef = useRef(true);
   const forceScrollRef = useRef(false);
@@ -358,17 +354,6 @@ export function ChatRoomView({
     markRead(sequence);
   }, [room, messagesQuery.data?.next_sequence, markRead]);
 
-  useEffect(() => {
-    if (!mentionOpen) return;
-    const onPointerDown = (e: MouseEvent | TouchEvent) => {
-      if (composerRef.current && !composerRef.current.contains(e.target as Node)) {
-        setMentionOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    return () => document.removeEventListener("mousedown", onPointerDown);
-  }, [mentionOpen]);
-
   const agentById = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
   const memberName = (id?: string) => {
     if (!id) return "";
@@ -418,26 +403,6 @@ export function ChatRoomView({
     (a) => !a.archived_at && !memberById.has(a.id),
   );
   const linkedProject = projects.find((p) => p.id === room?.project_id);
-
-  const mentionOptions = useMemo(
-    () => [
-      { name: "all", label: t(($) => $.room.composer.mention_all), isLeader: false },
-      ...(room?.members ?? []).map((m) => ({
-        name: m.name ?? "",
-        label: m.name ?? m.agent_id.slice(0, 8),
-        isLeader: m.role === "leader",
-      })),
-    ],
-    [room?.members, t],
-  );
-
-  const insertMention = (name: string) => {
-    const base = draft.endsWith("@") ? draft.slice(0, -1) : draft;
-    const needsSpace = base.length > 0 && !/\s$/.test(base);
-    setInputDraft(draftKey, `${base}${needsSpace ? " " : ""}@${name} `);
-    setMentionOpen(false);
-    setMentionIndex(0);
-  };
 
   const messageSenderName = (m: ChatRoomMessage) => {
     if (m.sender_type === "member") {
@@ -508,8 +473,6 @@ export function ChatRoomView({
     const previousUploads = draftUploads;
     forceScrollRef.current = true;
     clearInputDraft(draftKey);
-    setMentionOpen(false);
-    setMentionIndex(0);
     try {
       await sendMessage.mutateAsync({
         content,
@@ -904,46 +867,7 @@ export function ChatRoomView({
 
       <div className={cn(CHAT_GUTTER, "relative z-10 pb-3 pt-0")}>
         <div className={CHAT_COLUMN}>
-          <div
-            ref={composerRef}
-            className="relative"
-            onKeyDown={(e) => {
-              if (e.key === "Escape" && mentionOpen) {
-                e.stopPropagation();
-                setMentionOpen(false);
-              }
-            }}
-          >
-            {mentionOpen && (
-              <div
-                role="listbox"
-                aria-label={t(($) => $.room.composer.mention_aria)}
-                className="absolute bottom-full left-0 z-10 mb-1 w-60 overflow-hidden rounded-lg border border-surface-border bg-popover p-1 shadow-menu"
-              >
-                {mentionOptions.map((option, index) => (
-                  <button
-                    type="button"
-                    role="option"
-                    aria-selected={index === mentionIndex}
-                    key={`${option.name}-${index}`}
-                    className={cn(
-                      "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-body transition-colors hover:bg-accent",
-                      index === mentionIndex && "bg-accent",
-                    )}
-                    onMouseEnter={() => setMentionIndex(index)}
-                    onClick={() => insertMention(option.name)}
-                  >
-                    <AtSign className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                    <span className="min-w-0 flex-1 truncate">{option.label}</span>
-                    {option.isLeader && (
-                      <span className="ml-auto shrink-0 text-micro text-muted-foreground">
-                        {t(($) => $.room.composer.leader)}
-                      </span>
-                    )}
-                  </button>
-                ))}
-              </div>
-            )}
+          <div className="relative">
             <div
               {...dropZoneProps}
               className="relative rounded-lg border border-surface-border bg-surface transition-[border-color,box-shadow] focus-within:border-brand focus-within:ring-2 focus-within:ring-ring/20"
@@ -991,34 +915,9 @@ export function ChatRoomView({
                 placeholder={t(($) => $.room.composer.placeholder)}
                 value={draft}
                 onPaste={attachPastedFiles}
-                onChange={(e) => {
-                  const next = e.target.value;
-                  setInputDraft(draftKey, next);
-                  if (next.endsWith("@")) {
-                    setMentionOpen(true);
-                    setMentionIndex(0);
-                  } else if (mentionOpen && !next.includes("@")) {
-                    setMentionOpen(false);
-                  }
-                }}
+                onChange={(e) => setInputDraft(draftKey, e.target.value)}
                 onKeyDown={(e) => {
                   if (isImeComposing(e)) return;
-                  if (mentionOpen && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
-                    e.preventDefault();
-                    setMentionIndex((index) =>
-                      mentionOptions.length === 0
-                        ? 0
-                        : (index + (e.key === "ArrowDown" ? 1 : -1) + mentionOptions.length) %
-                          mentionOptions.length,
-                    );
-                    return;
-                  }
-                  if (mentionOpen && e.key === "Enter" && !e.shiftKey) {
-                    e.preventDefault();
-                    const option = mentionOptions[mentionIndex] ?? mentionOptions[0];
-                    if (option) insertMention(option.name);
-                    return;
-                  }
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
                     void handleSend();
@@ -1037,18 +936,6 @@ export function ChatRoomView({
                   <ChatAddMenu
                     onSelectFile={(file) => void handleUpload(file)}
                   />
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    aria-expanded={mentionOpen}
-                    onClick={() => {
-                      setMentionOpen((v) => !v);
-                      setMentionIndex(0);
-                    }}
-                  >
-                    <AtSign className="size-3.5" />
-                    {t(($) => $.room.composer.mention_button)}
-                  </Button>
                 </div>
                 <Button
                   size="sm"

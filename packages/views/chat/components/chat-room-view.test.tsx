@@ -415,35 +415,45 @@ describe("ChatRoomView", () => {
     await waitFor(() => expect(markRead).toHaveBeenCalledWith(12));
   });
 
-  it("inserts @mentions from the picker including @all and sends the draft", async () => {
+  it("keeps plain text input without mention UI and reuses the single-chat plus menu", async () => {
     renderRoom();
     await screen.findByText("产品小队");
 
-    fireEvent.click(screen.getByRole("button", { name: "成员" }));
-    const picker = screen.getByRole("listbox", { name: "@成员选择器" });
-    expect(picker).toBeInTheDocument();
-    expect(screen.getByRole("option", { name: /@all/ })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("option", { name: /成员乙/ }));
-
+    // The old mention button and autocomplete picker are gone.
+    expect(screen.queryByRole("button", { name: "成员" })).not.toBeInTheDocument();
     const textarea = screen.getByLabelText("群聊消息输入框") as HTMLTextAreaElement;
-    expect(textarea.value).toBe("@成员乙 ");
-    expect(screen.queryByRole("listbox", { name: "@成员选择器" })).not.toBeInTheDocument();
+    expect(textarea).toHaveAttribute("placeholder", "在群里说点什么…");
 
-    fireEvent.change(textarea, { target: { value: "@成员乙 请看下接口" } });
-    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    fireEvent.change(textarea, { target: { value: "hello @" } });
+    expect(
+      screen.queryByRole("listbox", { name: "@成员选择器" }),
+    ).not.toBeInTheDocument();
+    // Arrow keys/Enter no longer rewrite the draft with a picked @name.
+    fireEvent.keyDown(textarea, { key: "ArrowDown" });
+    expect(textarea.value).toBe("hello @");
+
+    // The bottom-left plus menu is the shared single-chat ChatAddMenu: it
+    // offers file/image upload and omits per-message project context because a
+    // group room's project is bound in room settings.
+    fireEvent.click(screen.getByRole("button", { name: "添加" }));
+    expect(
+      await screen.findByRole("menuitem", { name: "图片或文件" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("menuitem", { name: /项目上下文/ }),
+    ).not.toBeInTheDocument();
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    // Manually typed @member / @all text is sent verbatim for server routing.
+    fireEvent.change(textarea, { target: { value: "@成员乙 请看下接口 @all" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
     await waitFor(() =>
       expect(mocks.send).toHaveBeenCalledWith({
-        content: "@成员乙 请看下接口",
+        content: "@成员乙 请看下接口 @all",
         replyToMessageId: undefined,
         attachmentIds: undefined,
       }),
     );
-
-    // Typing "@" opens the picker and Escape closes it.
-    fireEvent.change(textarea, { target: { value: "hello @" } });
-    expect(screen.getByRole("listbox", { name: "@成员选择器" })).toBeInTheDocument();
-    fireEvent.keyDown(textarea, { key: "Escape" });
-    expect(screen.queryByRole("listbox", { name: "@成员选择器" })).not.toBeInTheDocument();
   });
 
   it("restores the draft and shows a toast when sending fails", async () => {

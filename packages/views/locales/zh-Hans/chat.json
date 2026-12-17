@@ -469,12 +469,8 @@
       "load_older_failed": "加载更早消息失败"
     },
     "composer": {
-      "mention_aria": "@成员选择器",
-      "mention_all": "@all（唤醒全体）",
-      "leader": "队长",
       "input_aria": "群聊消息输入框",
-      "placeholder": "在群里说点什么…（不 @ 默认队长先接，@成员 只叫它，@all 唤醒全体）",
-      "mention_button": "成员",
+      "placeholder": "在群里说点什么…",
       "send": "发送",
       "reply_to": "回复 {{name}}",
       "reply_cancel": "取消引用"

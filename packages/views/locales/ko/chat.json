@@ -469,12 +469,8 @@
       "load_older_failed": "이전 메시지를 불러오지 못했습니다"
     },
     "composer": {
-      "mention_aria": "@멘션 선택",
-      "mention_all": "@all(모두 깨우기)",
-      "leader": "리더",
       "input_aria": "그룹 채팅 메시지",
-      "placeholder": "그룹에 메시지… (@ 없으면 리더가 먼저 받고, @멤버는 해당 에이전트만, @all은 모두를 깨웁니다)",
-      "mention_button": "멘션",
+      "placeholder": "그룹에 메시지…",
       "send": "보내기",
       "reply_to": "{{name}}에게 답장",
       "reply_cancel": "답장 취소"

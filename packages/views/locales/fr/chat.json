@@ -477,12 +477,8 @@
       "load_older_failed": "Échec du chargement des messages plus anciens"
     },
     "composer": {
-      "mention_aria": "Sélecteur de @mention",
-      "mention_all": "@all (réveiller tout le monde)",
-      "leader": "Chef",
       "input_aria": "Message de la discussion de groupe",
-      "placeholder": "Écrivez au groupe… (sans @, le chef répond en premier ; @membre appelle un agent ; @all réveille tout le monde)",
-      "mention_button": "Mentionner",
+      "placeholder": "Écrivez au groupe…",
       "send": "Envoyer",
       "reply_to": "Répondre à {{name}}",
       "reply_cancel": "Annuler la réponse"
