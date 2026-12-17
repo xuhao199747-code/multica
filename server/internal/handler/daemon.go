@@ -4079,6 +4079,17 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 		}
 		resp.ChatSessionID = uuidToString(cs.ID)
 		resp.ThreadName = cs.Title
+		// Per-chat model/reasoning overrides apply to every turn in this
+		// conversation without mutating the bound agent's own defaults. NULL
+		// columns inherit the agent values already copied into resp.Agent.
+		if resp.Agent != nil {
+			if cs.Model.Valid && strings.TrimSpace(cs.Model.String) != "" {
+				resp.Agent.Model = cs.Model.String
+			}
+			if cs.ThinkingLevel.Valid {
+				resp.Agent.ThinkingLevel = cs.ThinkingLevel.String
+			}
+		}
 		// Legacy compatibility: agent creation no longer creates intro chats,
 		// but historical is_agent_intro sessions can still be resumed. Such a
 		// session carries no user message on its opening turn, so flag it for

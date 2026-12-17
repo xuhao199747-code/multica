@@ -692,6 +692,8 @@ type ChatSession struct {
 	PinnedAt            pgtype.Timestamptz `json:"pinned_at"`
 	ProjectID           pgtype.UUID        `json:"project_id"`
 	ExplicitlyCreatedAt pgtype.Timestamptz `json:"explicitly_created_at"`
+	Model               pgtype.Text        `json:"model"`
+	ThinkingLevel       pgtype.Text        `json:"thinking_level"`
 }
 
 type ChatSubmissionReceipt struct {

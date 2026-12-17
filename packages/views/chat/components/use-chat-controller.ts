@@ -32,7 +32,9 @@ import {
   useMarkChatSessionRead,
   useSetChatSessionProject,
   useSetChatSessionArchived,
+  useUpdateChatSessionModelSettings,
 } from "@multica/core/chat/mutations";
+import { runtimeListOptions } from "@multica/core/runtimes";
 import { useChatStore } from "@multica/core/chat";
 import { upsertChatMessageToCaches } from "@multica/core/chat/message-cache";
 import { refetchChatSessionsAfterCommit } from "@multica/core/chat/session-list";
@@ -210,6 +212,10 @@ export function useChatController(opts?: { isActive?: boolean }) {
   const { data: projects = [], isSuccess: projectsLoaded } = useQuery(
     projectListOptions(wsId),
   );
+  const { data: runtimes = [] } = useQuery({
+    ...runtimeListOptions(wsId ?? ""),
+    enabled: !!wsId,
+  });
   const {
     data: rawMessagePages,
     isLoading: messagesLoading,
@@ -328,6 +334,16 @@ export function useChatController(opts?: { isActive?: boolean }) {
   const markRead = useMarkChatSessionRead();
   const setSessionProject = useSetChatSessionProject();
   const setArchived = useSetChatSessionArchived();
+  const updateModelSettings = useUpdateChatSessionModelSettings();
+  // Per-chat model / effort selection for a brand-new chat (no session row
+  // exists yet to PATCH). Captured into the session's create request so the
+  // first turn already runs with the chosen model instead of racing a PATCH.
+  const [newChatModelSettings, setNewChatModelSettings] = useState<{
+    agentId: string;
+    model?: string | null;
+    thinking_level?: string | null;
+  } | null>(null);
+  const pendingModelSaveRef = useRef<Promise<unknown> | null>(null);
 
   const currentMember = members.find((m) => m.user_id === user?.id);
   const memberRole = currentMember?.role;
@@ -363,6 +379,54 @@ export function useChatController(opts?: { isActive?: boolean }) {
     availableAgents[0] ??
     null;
   const isAgentRuntimeBound = !!activeAgent && hasAgentRuntime(activeAgent);
+  const activeRuntime = activeAgent
+    ? runtimes.find((r) => r.id === activeAgent.runtime_id) ?? null
+    : null;
+  // A brand-new chat has no session row yet: hold its model/effort override
+  // locally until createSession persists it with the session. Switching agent
+  // or landing on a real session discards the stale draft selection.
+  useEffect(() => {
+    if (activeSessionId) setNewChatModelSettings(null);
+  }, [activeSessionId]);
+  useEffect(() => {
+    setNewChatModelSettings(null);
+  }, [activeAgent?.id]);
+  const draftModelSettings =
+    !activeSessionId && activeAgent && newChatModelSettings?.agentId === activeAgent.id
+      ? newChatModelSettings
+      : null;
+  const chatModel = currentSession
+    ? currentSession.model ?? null
+    : draftModelSettings?.model ?? null;
+  const chatThinkingLevel = currentSession
+    ? currentSession.thinking_level
+    : draftModelSettings?.thinking_level;
+  const handleModelSettingsChange = useCallback(
+    async (update: { model?: string | null; thinking_level?: string | null }) => {
+      if (!activeAgent) return;
+      if (!activeSessionId) {
+        setNewChatModelSettings((prev) => ({
+          ...(prev && prev.agentId === activeAgent.id
+            ? prev
+            : { agentId: activeAgent.id }),
+          ...update,
+        }));
+        return;
+      }
+      const run = updateModelSettings
+        .mutateAsync({ sessionId: activeSessionId, ...update })
+        .catch((err) => {
+          uiLogger.error("updateChatSettings.error", {
+            sessionId: activeSessionId,
+            err,
+          });
+          toast.error(t(($) => $.model_picker.save_failed));
+        });
+      pendingModelSaveRef.current = run;
+      await run;
+    },
+    [activeAgent, activeSessionId, updateModelSettings, t],
+  );
 
   // A session outlives the permission that created it. The agent can be flipped
   // to personal, change owner, or drop this member from its allow-list, and the
@@ -456,9 +520,19 @@ export function useChatController(opts?: { isActive?: boolean }) {
         try {
           // Untitled on purpose: the server derives the title from the first
           // message it accepts, the same rule for every client and channel.
+          const draftSettings =
+            activeAgent && newChatModelSettings?.agentId === activeAgent.id
+              ? newChatModelSettings
+              : null;
           const session = await createSession.mutateAsync({
             agent_id: activeAgent.id,
             project_id: activeProjectId,
+            ...(draftSettings?.model != null
+              ? { model: draftSettings.model }
+              : {}),
+            ...(draftSettings?.thinking_level != null
+              ? { thinking_level: draftSettings.thinking_level }
+              : {}),
           });
           return session.id;
         } finally {
@@ -473,6 +547,7 @@ export function useChatController(opts?: { isActive?: boolean }) {
       activeAgent,
       activeProjectId,
       createSession,
+      newChatModelSettings,
       sessions,
       sessionsLoaded,
       qc,
@@ -556,6 +631,12 @@ export function useChatController(opts?: { isActive?: boolean }) {
 
       let sessionId: string | null = null;
       try {
+        // A model/effort PATCH fired moments before Send must land before the
+        // task is created, otherwise the run could claim the old session
+        // settings and answer with the previous model.
+        if (pendingModelSaveRef.current) {
+          await pendingModelSaveRef.current;
+        }
         sessionId = await ensureSession();
       } catch (err) {
         apiLogger.error("sendChatMessage.ensureSession.error", err);
@@ -914,9 +995,13 @@ export function useChatController(opts?: { isActive?: boolean }) {
     isAgentAccessRevoked,
     isAgentRuntimeBound,
     activeAgent,
+    activeRuntime,
     slashSkills,
     noAgent,
     availability,
+    chatModel,
+    chatThinkingLevel,
+    handleModelSettingsChange,
     // messages
     messages,
     pendingTask,

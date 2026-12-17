@@ -96,6 +96,11 @@ export interface ChatSession {
   /** Durable project context for every turn in this session. Null when the
    *  conversation uses workspace context only; optional for older servers. */
   project_id?: string | null;
+  /** Per-chat model override. Null/undefined inherits the bound agent's model. */
+  model?: string | null;
+  /** Per-chat reasoning/effort override. Null/undefined inherits the bound
+   *  agent's thinking_level; "" explicitly means "follow the CLI's own config". */
+  thinking_level?: string | null;
   title: string;
   status: "active" | "archived";
   /** True when the session has any unread assistant replies. List-only.

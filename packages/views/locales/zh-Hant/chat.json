@@ -483,5 +483,35 @@
       "stop_all": "全部停止"
     },
     "badge": "群聊"
+  },
+  "model_picker": {
+    "trigger_aria": "模型與推理程度：{{model}} · {{effort}}",
+    "trigger_aria_no_effort": "模型：{{model}}",
+    "model_default": "預設模型",
+    "effort_label": "推理程度",
+    "effort_default": "跟隨 CLI 設定",
+    "auto_tooltip": "預設（不指定推理程度）",
+    "model_search_placeholder": "搜尋模型...",
+    "model_empty": "沒有可用模型",
+    "model_discovering": "正在取得模型...",
+    "model_discovery_failed": "模型取得失敗，仍可手動選擇",
+    "model_managed_by_runtime": "由執行環境管理",
+    "section_model": "模型",
+    "section_effort": "推理程度",
+    "no_effort_support": "目前模型不支援調整推理程度",
+    "save_failed": "儲存模型設定失敗",
+    "level": {
+      "off": "關閉",
+      "minimal": "最低",
+      "low": "低",
+      "medium": "中",
+      "high": "高",
+      "xhigh": "超高",
+      "max": "最高",
+      "ultra": "極限"
+    },
+    "back": "返回",
+    "refresh": "重新整理模型",
+    "use_custom_model": "使用「{{model}}」"
   }
 }

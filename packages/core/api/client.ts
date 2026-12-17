@@ -4988,6 +4988,8 @@ export class ApiClient {
       agent_id: string;
       title?: string;
       project_id?: string | null;
+      model?: string | null;
+      thinking_level?: string | null;
     },
     workspaceSlug?: string,
   ): Promise<ChatSession> {
@@ -5024,7 +5026,10 @@ export class ApiClient {
 
   async updateChatSession(
     id: string,
-    data: { title: string } | { project_id: string | null },
+    data:
+      | { title: string }
+      | { project_id: string | null }
+      | { model?: string | null; thinking_level?: string | null },
   ): Promise<ChatSession> {
     return this.fetch(`/api/chat/sessions/${id}`, {
       method: "PATCH",

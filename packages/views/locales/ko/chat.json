@@ -483,5 +483,35 @@
       "stop_all": "모두 중지"
     },
     "badge": "그룹 채팅"
+  },
+  "model_picker": {
+    "trigger_aria": "모델 및 추론 수준: {{model}} · {{effort}}",
+    "trigger_aria_no_effort": "모델: {{model}}",
+    "model_default": "기본 모델",
+    "effort_label": "추론 수준",
+    "effort_default": "CLI 설정 따르기",
+    "auto_tooltip": "기본값 (추론 수준 지정 안 함)",
+    "model_search_placeholder": "모델 검색...",
+    "model_empty": "사용 가능한 모델 없음",
+    "model_discovering": "모델 가져오는 중...",
+    "model_discovery_failed": "모델을 불러오지 못했지만 수동 입력은 계속 가능합니다",
+    "model_managed_by_runtime": "런타임에서 관리",
+    "section_model": "모델",
+    "section_effort": "추론 수준",
+    "no_effort_support": "이 모델은 추론 수준을 변경할 수 없습니다",
+    "save_failed": "모델 설정을 저장하지 못했습니다",
+    "level": {
+      "off": "끄기",
+      "minimal": "최소",
+      "low": "낮음",
+      "medium": "중간",
+      "high": "높음",
+      "xhigh": "매우 높음",
+      "max": "최대",
+      "ultra": "울트라"
+    },
+    "back": "뒤로",
+    "refresh": "모델 새로고침",
+    "use_custom_model": "\"{{model}}\" 사용"
   }
 }

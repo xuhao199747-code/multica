@@ -491,5 +491,35 @@
       "stop_all": "Stop all"
     },
     "badge": "Group chat"
+  },
+  "model_picker": {
+    "trigger_aria": "Model and reasoning effort: {{model}} · {{effort}}",
+    "trigger_aria_no_effort": "Model: {{model}}",
+    "model_default": "Default model",
+    "effort_label": "Reasoning effort",
+    "effort_default": "Follow CLI config",
+    "auto_tooltip": "Default (no reasoning effort override)",
+    "model_search_placeholder": "Search models...",
+    "model_empty": "No models available",
+    "model_discovering": "Discovering models...",
+    "model_discovery_failed": "Couldn't load models; manual entry still works",
+    "model_managed_by_runtime": "Managed by runtime",
+    "section_model": "Model",
+    "section_effort": "Reasoning effort",
+    "no_effort_support": "This model doesn't support changing reasoning effort",
+    "save_failed": "Failed to save model settings",
+    "level": {
+      "off": "Off",
+      "minimal": "Minimal",
+      "low": "Low",
+      "medium": "Medium",
+      "high": "High",
+      "xhigh": "Extra high",
+      "max": "Max",
+      "ultra": "Ultra"
+    },
+    "back": "Back",
+    "refresh": "Refresh models",
+    "use_custom_model": "Use \"{{model}}\""
   }
 }

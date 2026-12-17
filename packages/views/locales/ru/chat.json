@@ -507,5 +507,35 @@
       "stop_all": "Остановить все"
     },
     "badge": "Групповой чат"
+  },
+  "model_picker": {
+    "trigger_aria": "Модель и уровень рассуждений: {{model}} · {{effort}}",
+    "trigger_aria_no_effort": "Модель: {{model}}",
+    "model_default": "Модель по умолчанию",
+    "effort_label": "Уровень рассуждений",
+    "effort_default": "Как в конфиге CLI",
+    "auto_tooltip": "По умолчанию (без переопределения)",
+    "model_search_placeholder": "Поиск моделей...",
+    "model_empty": "Нет доступных моделей",
+    "model_discovering": "Получение моделей...",
+    "model_discovery_failed": "Не удалось загрузить модели; ручной ввод по-прежнему доступен",
+    "model_managed_by_runtime": "Управляется средой выполнения",
+    "section_model": "Модель",
+    "section_effort": "Уровень рассуждений",
+    "no_effort_support": "Эта модель не поддерживает изменение уровня рассуждений",
+    "save_failed": "Не удалось сохранить настройки модели",
+    "level": {
+      "off": "Выкл.",
+      "minimal": "Минимальный",
+      "low": "Низкий",
+      "medium": "Средний",
+      "high": "Высокий",
+      "xhigh": "Очень высокий",
+      "max": "Максимальный",
+      "ultra": "Ультра"
+    },
+    "back": "Назад",
+    "refresh": "Обновить модели",
+    "use_custom_model": "Использовать «{{model}}»"
   }
 }
