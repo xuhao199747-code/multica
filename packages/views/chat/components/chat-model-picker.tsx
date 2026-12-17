@@ -339,7 +339,7 @@ export function ChatModelPicker({
         align="end"
         side="top"
         sideOffset={8}
-        className="w-72 gap-0 overflow-hidden p-0"
+        className="w-80 gap-0 overflow-hidden p-0"
       >
         {view === "main" ? (
           <div className="flex flex-col">
