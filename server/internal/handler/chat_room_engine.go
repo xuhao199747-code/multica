@@ -1066,9 +1066,9 @@ func (h *Handler) chatRoomMaybeEnqueueInternalAt(ctx context.Context, room db.Ch
 		instruction, through, err = h.buildChatRoomSummaryInstruction(ctx, room)
 		expectedResult = "Compact plain-text rolling summary with source sequence numbers."
 		meta = map[string]any{"through_sequence": through}
-		if err == nil && through > 0 && chatRoomInternalThroughSequence(recent, kind) >= through {
-			return false
-		}
+		// Dedupe is based on the actual chat_room_summary.through_sequence
+		// checked inside buildChatRoomSummaryInstruction, never on a prior
+		// task row's metadata.
 	default:
 		return false
 	}
@@ -1265,7 +1265,15 @@ func (h *Handler) chatRoomAfterInternalTaskTerminal(ctx context.Context, room db
 	case service.ChatRoomInternalKindRoomSummary:
 		output = cleanChatRoomSummaryOutput(output)
 		through := chatRoomTaskMetadataInt64(rt.Metadata, "through_sequence")
-		if through <= 0 || output == "" {
+		if through <= 0 {
+			failTask("invalid_summary_through", errors.New("summary task missing through_sequence"))
+			return
+		}
+		if output == "" {
+			// An empty summary is a failed maintenance attempt, not a successful
+			// no-op: mark it failed so backoff applies and a later quiet tick can
+			// retry instead of suppressing this sequence window forever.
+			failTask("empty_summary_output", errors.New("summary task returned empty output"))
 			return
 		}
 		if cur, serr := h.Queries.GetChatRoomSummary(ctx, room.ID); serr == nil && cur.ThroughSequence >= through {

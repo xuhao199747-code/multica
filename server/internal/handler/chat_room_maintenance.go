@@ -167,7 +167,13 @@ func chatRoomInternalBackoff(tasks []db.ChatRoomTask, kind string, now time.Time
 		}
 		switch t.State {
 		case "completed":
-			return 0, false
+			// A completion only resets failures that are older than it. If we
+			// already counted a newer failure, stop here and keep that failure's
+			// backoff active.
+			if failures == 0 {
+				return 0, false
+			}
+			goto backoff
 		case "failed":
 			if failures == 0 {
 				if t.CompletedAt.Valid {
@@ -179,6 +185,7 @@ func chatRoomInternalBackoff(tasks []db.ChatRoomTask, kind string, now time.Time
 			failures++
 		}
 	}
+backoff:
 	if failures == 0 {
 		return 0, false
 	}
@@ -237,7 +244,7 @@ func (h *Handler) chatRoomTaskWaitReason(ctx context.Context, t db.ChatRoomTask)
 		if agentRunning > 0 || runtimeActive > 0 {
 			return "当前电脑运行的是旧版 Multica，一次只能执行一个任务；等前一个任务结束后会自动开始。"
 		}
-		return "当前电脑运行的是旧版 Multica，任务会逐个串行执行。"
+		return "等待运行环境接收任务"
 	}
 	if agentRunning > 0 {
 		return "该 Agent 正在处理上一条消息，完成后会自动开始。"
@@ -248,5 +255,5 @@ func (h *Handler) chatRoomTaskWaitReason(ctx context.Context, t db.ChatRoomTask)
 	if runtimeActive > 0 {
 		return "运行环境正在执行其他任务，空出并发名额后会自动开始。"
 	}
-	return "等待运行环境接收任务，稍后会自动开始。"
+	return "等待运行环境接收任务"
 }

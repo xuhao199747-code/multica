@@ -2,6 +2,8 @@ package handler
 
 import (
 	"context"
+	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -10,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/service"
+	"github.com/multica-ai/multica/server/internal/testutil"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/protocol"
 )
@@ -327,9 +330,29 @@ func TestChatRoomDB_QueuedTaskWaitReasonExplainsLegacySerialRuntime(t *testing.T
 	if detail.Tasks[0].State != "queued" {
 		t.Fatalf("task state = %q, want queued", detail.Tasks[0].State)
 	}
-	if !strings.Contains(detail.Tasks[0].WaitReason, "旧版 Multica") {
-		t.Fatalf("queued task wait_reason = %q, want legacy runtime explanation", detail.Tasks[0].WaitReason)
+	// Without any active work we cannot claim the legacy runtime is serial;
+	// keep the copy neutral.
+	if detail.Tasks[0].WaitReason != "等待运行环境接收任务" {
+		t.Fatalf("idle queued task wait_reason = %q, want neutral waiting text", detail.Tasks[0].WaitReason)
 	}
+	// Once another task is actually running on that runtime, explain the
+	// legacy serial limitation.
+	firstClaim := claimNextRoomTask(t, runtimeID)
+	startRoomAgentTask(t, firstClaim.ID)
+	_, secondTasks := sendRoomMessage(t, fx.RoomID, "第二条为什么还在排队")
+	if len(secondTasks) != 1 {
+		t.Fatalf("second message tasks = %d", len(secondTasks))
+	}
+	detail = getChatRoomDetail(t, fx.RoomID)
+	for _, task := range detail.Tasks {
+		if task.ID == secondTasks[0].ID {
+			if !strings.Contains(task.WaitReason, "旧版 Multica") {
+				t.Fatalf("legacy busy wait_reason = %q, want serial explanation", task.WaitReason)
+			}
+			return
+		}
+	}
+	t.Fatalf("second task missing from detail: %+v", detail.Tasks)
 }
 
 func TestChatRoomDB_QueuedTaskWaitReasonExplainsBusyAgent(t *testing.T) {
@@ -356,6 +379,143 @@ func TestChatRoomDB_QueuedTaskWaitReasonExplainsBusyAgent(t *testing.T) {
 		}
 	}
 	t.Fatalf("second task missing from detail: %+v", detail.Tasks)
+}
+
+func TestChatRoomDB_InternalFailureBackoffBlocksSchedulerAfterEarlierSuccess(t *testing.T) {
+	requireDB(t)
+	runtimeID := handlerTestRuntimeID(t)
+	fx := newChatRoomTestFixture(t, "", 0)
+
+	// First maintenance succeeds, establishing a historical completed row.
+	_, _ = sendRoomMessage(t, fx.RoomID, "第一轮对话")
+	leadTask := claimNextRoomTask(t, runtimeID)
+	startRoomAgentTask(t, leadTask.ID)
+	completeRoomAgentTask(t, leadTask.ID, "第一轮回复", "")
+	if !scheduleRoomInternal(t, fx.RoomID) {
+		t.Fatal("quiet scheduler did not enqueue first memory_review")
+	}
+	first := roomInternalTasks(t, fx.RoomID)
+	if len(first) != 1 || first[0].Kind != service.ChatRoomInternalKindMemoryReview {
+		t.Fatalf("first internal tasks = %+v", first)
+	}
+	firstClaim := claimNextRoomTask(t, runtimeID)
+	startRoomAgentTask(t, firstClaim.ID)
+	completeRoomAgentTask(t, firstClaim.ID, `{"add":[{"text":"第一条记忆"}],"update":[],"forget":[]}`, "")
+	if got := roomTaskByID(t, uuidToString(first[0].ID)).State; got != "completed" {
+		t.Fatalf("first memory_review state = %q, want completed", got)
+	}
+
+	// New room activity makes a second review eligible; it fails after the
+	// earlier completion exists, so backoff must still apply.
+	seedRoomMessage(t, fx.RoomID, "第二轮新消息")
+	if !scheduleRoomInternal(t, fx.RoomID) {
+		t.Fatal("quiet scheduler did not enqueue second memory_review")
+	}
+	second := roomInternalTasks(t, fx.RoomID)
+	if len(second) != 2 {
+		t.Fatalf("expected completed + queued internal tasks, got %+v", second)
+	}
+	secondClaim := claimNextRoomTask(t, runtimeID)
+	if secondClaim.ChatRoom == nil || secondClaim.ChatRoom.InternalKind != service.ChatRoomInternalKindMemoryReview {
+		t.Fatalf("expected second memory_review claim, got %+v", secondClaim.ChatRoom)
+	}
+	startRoomAgentTask(t, secondClaim.ID)
+	failReq := withURLParam(newOwnerDaemonRequest(http.MethodPost, "/fail", map[string]any{
+		"error": "temporary failure", "failure_reason": "runtime_offline",
+	}), "taskId", secondClaim.ID)
+	testutil.Call(t, testHandler.FailTask, failReq).Want(http.StatusOK)
+	// The newest task of this kind is the failed one created last.
+	var failedRoomTaskID string
+	for _, task := range second {
+		if task.Kind == service.ChatRoomInternalKindMemoryReview && task.AgentTaskID.Valid && uuidToString(task.AgentTaskID) == secondClaim.ID {
+			failedRoomTaskID = uuidToString(task.ID)
+		}
+	}
+	if failedRoomTaskID == "" {
+		t.Fatalf("failed room task not found in %+v", second)
+	}
+	if got := roomTaskByID(t, failedRoomTaskID).State; got != "failed" {
+		t.Fatalf("second memory_review state = %q, want failed", got)
+	}
+
+	// During backoff the scheduler must not create another internal task even
+	// though the room is quiet and the failed review never advanced through.
+	if scheduleRoomInternal(t, fx.RoomID) {
+		t.Fatal("scheduler enqueued internal work during failure backoff")
+	}
+	all := roomInternalTasks(t, fx.RoomID)
+	if len(all) != 2 {
+		t.Fatalf("backoff created extra internal tasks: %+v", all)
+	}
+	for _, task := range all {
+		if task.State == "queued" || task.State == "running" {
+			t.Fatalf("backoff left an active internal task: %+v", task)
+		}
+	}
+}
+
+func TestChatRoomDB_EmptySummaryOutputFailsAndRetriesUsingSummaryTable(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	runtimeID := handlerTestRuntimeID(t)
+	fx := newChatRoomTestFixture(t, "", 0)
+	roomUUID := parseUUID(fx.RoomID)
+	for i := 0; i < 45; i++ {
+		seedRoomMessage(t, fx.RoomID, fmt.Sprintf("旧消息 %d", i+1))
+	}
+
+	testHandler.chatRoomMaybeEnqueueInternal(ctx, roomUUID, service.ChatRoomInternalKindRoomSummary)
+	internal := roomInternalTasks(t, fx.RoomID)
+	if len(internal) != 1 || internal[0].Kind != service.ChatRoomInternalKindRoomSummary {
+		t.Fatalf("summary internal tasks = %+v", internal)
+	}
+	firstClaim := claimNextRoomTask(t, runtimeID)
+	if firstClaim.ChatRoom == nil || firstClaim.ChatRoom.InternalKind != service.ChatRoomInternalKindRoomSummary {
+		t.Fatalf("expected room_summary claim, got %+v", firstClaim.ChatRoom)
+	}
+	startRoomAgentTask(t, firstClaim.ID)
+	// Whitespace-only output must be treated as a failed summary attempt.
+	completeRoomAgentTask(t, firstClaim.ID, "   ", "")
+	if got := roomTaskByID(t, uuidToString(internal[0].ID)).State; got != "failed" {
+		t.Fatalf("empty summary task state = %q, want failed", got)
+	}
+	if summary, err := testHandler.Queries.GetChatRoomSummary(ctx, roomUUID); err == nil && strings.TrimSpace(summary.Content) != "" {
+		t.Fatalf("empty summary wrote summary row: %+v", summary)
+	}
+
+	// Backoff prevents an immediate retry on the next trigger.
+	testHandler.chatRoomMaybeEnqueueInternal(ctx, roomUUID, service.ChatRoomInternalKindRoomSummary)
+	if got := roomInternalTasks(t, fx.RoomID); len(got) != 1 {
+		t.Fatalf("empty summary retried before backoff elapsed: %+v", got)
+	}
+	// Once backoff elapsed, the missing summary table row allows a retry.
+	past := time.Now().Add(-3 * time.Minute)
+	if _, err := testPool.Exec(ctx, `UPDATE chat_room_task SET updated_at = $2, completed_at = $2 WHERE id = $1`, internal[0].ID, past); err != nil {
+		t.Fatalf("backdate failed summary task: %v", err)
+	}
+	testHandler.chatRoomMaybeEnqueueInternal(ctx, roomUUID, service.ChatRoomInternalKindRoomSummary)
+	tasks := roomInternalTasks(t, fx.RoomID)
+	if len(tasks) != 2 {
+		t.Fatalf("expected retry summary task after backoff, got %+v", tasks)
+	}
+	retryClaim := claimNextRoomTask(t, runtimeID)
+	if retryClaim.ChatRoom == nil || retryClaim.ChatRoom.InternalKind != service.ChatRoomInternalKindRoomSummary {
+		t.Fatalf("expected retry room_summary claim, got %+v", retryClaim.ChatRoom)
+	}
+	startRoomAgentTask(t, retryClaim.ID)
+	completeRoomAgentTask(t, retryClaim.ID, "恢复的滚动摘要", "")
+	summary, err := testHandler.Queries.GetChatRoomSummary(ctx, roomUUID)
+	if err != nil {
+		t.Fatalf("load summary after retry: %v", err)
+	}
+	if summary.ThroughSequence != 25 || !strings.Contains(summary.Content, "恢复的滚动摘要") {
+		t.Fatalf("summary after retry = %+v, want through 25", summary)
+	}
+	// Dedupe now follows the actual summary table: no further summary task.
+	testHandler.chatRoomMaybeEnqueueInternal(ctx, roomUUID, service.ChatRoomInternalKindRoomSummary)
+	if got := roomInternalTasks(t, fx.RoomID); len(got) != 2 {
+		t.Fatalf("current summary table did not dedupe summary task: %+v", got)
+	}
 }
 
 func TestChatRoomInternalBackoffExpandsAndResets(t *testing.T) {
@@ -391,6 +551,13 @@ func TestChatRoomInternalBackoffExpandsAndResets(t *testing.T) {
 		mk(kind, "failed", 20*time.Second),
 	}, kind, now); active {
 		t.Fatal("completion after failure must reset backoff")
+	}
+	// A failure newer than an older completion must still trigger backoff.
+	if remaining, active := chatRoomInternalBackoff([]db.ChatRoomTask{
+		mk(kind, "failed", 10*time.Second),
+		mk(kind, "completed", 10*time.Minute),
+	}, kind, now); !active || remaining <= 0 {
+		t.Fatalf("failure newer than completion backoff = (%v, %v), want active", remaining, active)
 	}
 	// Preempted/cancelled rows are not failures.
 	if _, active := chatRoomInternalBackoff([]db.ChatRoomTask{
