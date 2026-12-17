@@ -126,7 +126,8 @@ export function ChatPage() {
   // conversation pane is always mounted so it only needs to reset itself once a
   // real session takes over.
   const [composingNew, setComposingNew] = useState(false);
-  const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
+  const activeRoomId = useChatStore((s) => s.activeRoomId);
+  const setActiveRoomId = useChatStore((s) => s.setActiveRoomId);
   const [roomDialogOpen, setRoomDialogOpen] = useState(false);
   const [roomDialogProjectId, setRoomDialogProjectId] = useState<string | null>(null);
   const { data: chatRooms = [] } = useQuery({

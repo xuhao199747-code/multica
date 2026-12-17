@@ -355,6 +355,8 @@ export interface ChatState {
   /** Settings preference: is the floating chat window available at all. */
   floatingChatEnabled: boolean;
   activeSessionId: string | null;
+  /** Group room currently open in the Chat tab; transient (not persisted). */
+  activeRoomId: string | null;
   selectedAgentId: string | null;
   /** Project context for the next session. Existing sessions remain bound to
    *  their server-persisted project_id. */
@@ -384,6 +386,7 @@ export interface ChatState {
   toggle: () => void;
   setFloatingChatEnabled: (enabled: boolean) => void;
   setActiveSession: (id: string | null) => void;
+  setActiveRoomId: (id: string | null) => void;
   setSelectedAgentId: (id: string) => void;
   setSelectedProjectId: (id: string | null) => void;
   setQuickChatAgentId: (id: string | null) => void;
@@ -459,6 +462,7 @@ export function createChatStore(options: ChatStoreOptions) {
     isOpen: initialIsOpen,
     floatingChatEnabled: initialFloatingEnabled,
     activeSessionId: storage.getItem(wsKey(SESSION_STORAGE_KEY)),
+    activeRoomId: null,
     selectedAgentId: initialAgentId,
     selectedProjectId: storage.getItem(wsKey(PROJECT_STORAGE_KEY)),
     quickChatAgentId: storage.getItem(wsKey(QUICK_CHAT_AGENT_KEY)),
@@ -499,6 +503,10 @@ export function createChatStore(options: ChatStoreOptions) {
         storage.removeItem(wsKey(SESSION_STORAGE_KEY));
       }
       set({ activeSessionId: id });
+    },
+    setActiveRoomId: (id) => {
+      logger.info("setActiveRoomId", { from: get().activeRoomId, to: id });
+      set({ activeRoomId: id });
     },
     setSelectedAgentId: (id) => {
       logger.info("setSelectedAgentId", { from: get().selectedAgentId, to: id });

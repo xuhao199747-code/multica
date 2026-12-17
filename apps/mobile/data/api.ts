@@ -20,7 +20,6 @@ import type {
   ChatMessage,
   ChatPendingTask,
   ChatSession,
-  ChatRoom,
   Comment,
   CreateIssueRequest,
   CreateLabelRequest,
@@ -1128,13 +1127,6 @@ class ApiClient {
       EMPTY_CHAT_SESSION_LIST,
       { endpoint: "GET /api/chat/sessions" },
     );
-  }
-
-  async listChatRooms(opts?: { signal?: AbortSignal }): Promise<ChatRoom[]> {
-    const raw = await this.fetch<unknown>("/api/chat/rooms", {
-      signal: opts?.signal,
-    });
-    return Array.isArray(raw) ? (raw as ChatRoom[]) : [];
   }
 
   async createChatSession(

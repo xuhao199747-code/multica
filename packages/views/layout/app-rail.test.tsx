@@ -22,7 +22,7 @@ const state = vi.hoisted(() => ({
   inboxUnread: 0,
   chatSessions: [] as { id: string; unread_count?: number }[],
   chatRooms: [] as { id: string; status?: string; unread_count?: number }[],
-  chat: { activeSessionId: null as string | null, isOpen: false },
+  chat: { activeSessionId: null as string | null, activeRoomId: null as string | null | undefined, isOpen: false } as { activeSessionId: string | null; activeRoomId?: string | null; isOpen: boolean },
   stuck: [] as unknown[],
   desktop: false,
   markAllInboxRead: vi.fn(),
@@ -159,7 +159,7 @@ beforeEach(() => {
   state.inboxUnread = 0;
   state.chatSessions = [];
   state.chatRooms = [];
-  state.chat = { activeSessionId: null, isOpen: false };
+  state.chat = { activeSessionId: null, activeRoomId: null, isOpen: false };
   state.stuck = [];
   state.desktop = false;
   state.markAllInboxRead.mockReset();
@@ -422,6 +422,26 @@ describe("AppRail chat badge", () => {
       { id: "r1", status: "active", unread_count: 4 },
       { id: "r2", status: "archived", unread_count: 9 },
     ];
+    renderRail();
+    expect(chatBadge()).toHaveAttribute("aria-label", "6");
+  });
+
+  it("excludes the room being viewed on the chat route", () => {
+    state.chatSessions = [{ id: "a", unread_count: 2 }];
+    state.chatRooms = [
+      { id: "r1", status: "active", unread_count: 4 },
+      { id: "r2", status: "active", unread_count: 3 },
+    ];
+    state.pathname = "/acme/chat";
+    state.chat = { activeSessionId: null, activeRoomId: "r1", isOpen: false };
+    renderRail();
+    expect(chatBadge()).toHaveAttribute("aria-label", "5");
+  });
+
+  it("counts a remembered room off the chat route while a room is not on screen", () => {
+    state.chatSessions = [{ id: "a", unread_count: 2 }];
+    state.chatRooms = [{ id: "r1", status: "active", unread_count: 4 }];
+    state.chat = { activeSessionId: null, activeRoomId: "r1", isOpen: false };
     renderRail();
     expect(chatBadge()).toHaveAttribute("aria-label", "6");
   });
