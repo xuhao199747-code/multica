@@ -1007,23 +1007,6 @@ func (h *Handler) SendChatRoomMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "content is required")
 		return
 	}
-	// Refuse ids that are not the caller's own still-unbound uploads before
-	// creating the message, so a bad id cannot leave a half-bound message.
-	var eligibleAttachments []db.Attachment
-	if len(attachmentIDs) > 0 {
-		var aerr error
-		eligibleAttachments, aerr = h.Queries.ListEligibleChatRoomAttachments(
-			r.Context(), parseUUID(workspaceID), "member", parseUUID(userID), attachmentIDs,
-		)
-		if aerr != nil {
-			writeError(w, http.StatusInternalServerError, "failed to validate attachment_ids")
-			return
-		}
-		if len(eligibleAttachments) != len(attachmentIDs) {
-			writeError(w, http.StatusBadRequest, "invalid attachment_ids")
-			return
-		}
-	}
 	var replyTo *db.ChatRoomMessage
 	var replyToID pgtype.UUID
 	if strings.TrimSpace(req.ReplyToMessageID) != "" {
@@ -1039,42 +1022,72 @@ func (h *Handler) SendChatRoomMessage(w http.ResponseWriter, r *http.Request) {
 		replyTo = &quoted
 		replyToID = rid
 	}
-	// Persist the human message first.
-	seq, err := h.Queries.NextChatRoomSequence(r.Context(), room.ID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to allocate room sequence")
-		return
-	}
-	msg, err := h.Queries.CreateChatRoomMessage(r.Context(), db.CreateChatRoomMessageParams{
-		ID:               dbid.NewV7(),
-		RoomID:           room.ID,
-		Sequence:         seq,
-		SenderType:       "member",
-		SenderID:         parseUUID(userID),
-		Content:          content,
-		ReplyToMessageID: replyToID,
-		MessageKind:      "message",
-	})
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to send chat room message")
-		return
+	// Validate attachments, allocate the sequence, create the message and bind
+	// its attachments in one transaction. If a concurrent send claims one of
+	// the same uploads, the unique attachment id constraint trips the link and
+	// the rollback removes both the message and any partially inserted links.
+	var msg db.ChatRoomMessage
+	var eligibleAttachments []db.Attachment
+	{
+		tx, err := h.TxStarter.Begin(r.Context())
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to send chat room message")
+			return
+		}
+		defer tx.Rollback(r.Context())
+		qtx := h.Queries.WithTx(tx)
+		if len(attachmentIDs) > 0 {
+			eligibleAttachments, err = qtx.ListEligibleChatRoomAttachments(
+				r.Context(), parseUUID(workspaceID), "member", parseUUID(userID), attachmentIDs,
+			)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "failed to validate attachment_ids")
+				return
+			}
+			if len(eligibleAttachments) != len(attachmentIDs) {
+				writeError(w, http.StatusBadRequest, "invalid attachment_ids")
+				return
+			}
+		}
+		seq, err := qtx.NextChatRoomSequence(r.Context(), room.ID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to allocate room sequence")
+			return
+		}
+		msg, err = qtx.CreateChatRoomMessage(r.Context(), db.CreateChatRoomMessageParams{
+			ID:               dbid.NewV7(),
+			RoomID:           room.ID,
+			Sequence:         seq,
+			SenderType:       "member",
+			SenderID:         parseUUID(userID),
+			Content:          content,
+			ReplyToMessageID: replyToID,
+			MessageKind:      "message",
+		})
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to send chat room message")
+			return
+		}
+		if len(attachmentIDs) > 0 {
+			linked, lerr := qtx.LinkChatRoomMessageAttachments(r.Context(), msg.ID, room.ID, attachmentIDs)
+			if lerr != nil || int(linked) != len(attachmentIDs) {
+				writeError(w, http.StatusBadRequest, "invalid attachment_ids")
+				return
+			}
+		}
+		if err := tx.Commit(r.Context()); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to send chat room message")
+			return
+		}
 	}
 	var attachmentResponses []AttachmentResponse
 	if len(attachmentIDs) > 0 {
-		linked, lerr := h.Queries.LinkChatRoomMessageAttachments(r.Context(), msg.ID, room.ID, attachmentIDs)
-		if lerr != nil || int(linked) != len(attachmentIDs) {
-			// Another request claimed one of these uploads between validation
-			// and link; drop the message so nothing points at unbound files.
-			_ = h.Queries.DeleteChatRoomMessage(r.Context(), msg.ID)
-			writeError(w, http.StatusBadRequest, "invalid attachment_ids")
-			return
-		}
 		attachmentResponses = make([]AttachmentResponse, 0, len(eligibleAttachments))
 		for _, a := range eligibleAttachments {
 			attachmentResponses = append(attachmentResponses, h.attachmentToResponse(a, attachmentURLModeSigned))
 		}
 	}
-	_, _ = h.Queries.MarkChatRoomRead(r.Context(), room.ID, seq)
+	_, _ = h.Queries.MarkChatRoomRead(r.Context(), room.ID, msg.Sequence)
 
 	// A human message always wins: cancel queued/running hidden maintenance
 	// tasks for this room before enqueueing user work so internal upkeep can

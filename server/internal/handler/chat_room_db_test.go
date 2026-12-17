@@ -2495,6 +2495,72 @@ func TestChatRoomDB_MessagePaginationHasMore(t *testing.T) {
 	}
 }
 
+func TestChatRoomDB_MessageAttachmentLinkFailureRollsBack(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 0)
+	attA := insertRoomTestAttachment(t, testUserID, "first.png")
+	attB := insertRoomTestAttachment(t, testUserID, "second.png")
+	suffix := strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
+	fn := "fx_room_link_conflict_" + suffix
+	trigger := "trg_room_link_conflict_" + suffix
+
+	// Simulate a concurrent sender claiming attB just after the handler's
+	// eligibility check: the AFTER INSERT trigger on our room's new message
+	// inserts a join row for attB, so the subsequent link statement can bind
+	// only attA and reports a partial count. The handler must roll back the
+	// whole transaction, leaving neither the message nor any join rows.
+	if _, err := testPool.Exec(context.Background(), fmt.Sprintf(`
+		CREATE OR REPLACE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			IF NEW.room_id = '%s'::uuid AND NEW.sender_type = 'member' THEN
+				INSERT INTO chat_room_message_attachment (message_id, attachment_id, room_id)
+				VALUES (NEW.id, '%s'::uuid, NEW.room_id)
+				ON CONFLICT DO NOTHING;
+			END IF;
+			RETURN NEW;
+		END $$;
+		CREATE TRIGGER %s AFTER INSERT ON chat_room_message
+		FOR EACH ROW EXECUTE FUNCTION %s();
+	`, fn, fx.RoomID, attB, trigger, fn)); err != nil {
+		t.Fatalf("install link-conflict trigger: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx := context.Background()
+		testPool.Exec(ctx, `DROP TRIGGER IF EXISTS `+trigger+` ON chat_room_message`)
+		testPool.Exec(ctx, `DROP FUNCTION IF EXISTS `+fn+`()`)
+		// Remove the fixture message if the handler unexpectedly left it.
+		testPool.Exec(ctx, `DELETE FROM chat_room_message_attachment WHERE room_id = $1`, fx.RoomID)
+		testPool.Exec(ctx, `DELETE FROM chat_room_message WHERE room_id = $1 AND content = '并发绑定失败测试'`, fx.RoomID)
+	})
+
+	w := callChatRoomHandler(t, testHandler.SendChatRoomMessage, http.MethodPost,
+		"/api/chat/rooms/"+fx.RoomID+"/messages",
+		map[string]any{"content": "并发绑定失败测试", "attachment_ids": []string{attA, attB}},
+		map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("send with link conflict: expected 400, got %d: %s", w.Code, w.Body.String())
+	}
+	var msgCount, linkCount int
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT count(*) FROM chat_room_message WHERE room_id = $1 AND content = '并发绑定失败测试'`,
+		fx.RoomID).Scan(&msgCount); err != nil || msgCount != 0 {
+		t.Fatalf("rolled-back message rows = %d (err %v), want 0", msgCount, err)
+	}
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT count(*) FROM chat_room_message_attachment WHERE room_id = $1`,
+		fx.RoomID).Scan(&linkCount); err != nil || linkCount != 0 {
+		t.Fatalf("rolled-back attachment links = %d (err %v), want 0", linkCount, err)
+	}
+	// Both uploads are still unbound and eligible for a later send.
+	eligible, err := testHandler.Queries.ListEligibleChatRoomAttachments(
+		context.Background(), parseUUID(testWorkspaceID), "member", parseUUID(testUserID),
+		[]pgtype.UUID{parseUUID(attA), parseUUID(attB)},
+	)
+	if err != nil || len(eligible) != 2 {
+		t.Fatalf("eligible attachments after rollback = %d (err %v), want 2", len(eligible), err)
+	}
+}
+
 func TestChatRoomDB_MessageCopyReplyQuoteFields(t *testing.T) {
 	requireDB(t)
 	fx := newChatRoomTestFixture(t, "", 1)

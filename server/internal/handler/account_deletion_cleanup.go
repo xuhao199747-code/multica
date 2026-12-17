@@ -388,22 +388,8 @@ func (h *Handler) accountDeletionPersonalData(ctx context.Context, deletionID, u
 		report.ChatSessionsDeleted++
 	}
 
-	for _, stmt := range []string{
-		`DELETE FROM attachment WHERE id IN (
-			SELECT m.attachment_id FROM chat_room_message_attachment m
-			JOIN chat_room r ON r.id = m.room_id WHERE r.creator_id = $1)`,
-		`DELETE FROM chat_room_message_attachment WHERE room_id IN (SELECT id FROM chat_room WHERE creator_id = $1)`,
-		`DELETE FROM chat_room_approval WHERE room_id IN (SELECT id FROM chat_room WHERE creator_id = $1)`,
-		`DELETE FROM chat_room_summary WHERE room_id IN (SELECT id FROM chat_room WHERE creator_id = $1)`,
-		`DELETE FROM chat_room_memory WHERE room_id IN (SELECT id FROM chat_room WHERE creator_id = $1)`,
-		`DELETE FROM chat_room_message WHERE room_id IN (SELECT id FROM chat_room WHERE creator_id = $1)`,
-		`DELETE FROM chat_room_task WHERE room_id IN (SELECT id FROM chat_room WHERE creator_id = $1)`,
-		`DELETE FROM chat_room_member WHERE room_id IN (SELECT id FROM chat_room WHERE creator_id = $1)`,
-		`DELETE FROM chat_room WHERE creator_id = $1`,
-	} {
-		if _, err := h.DB.Exec(ctx, stmt, userID); err != nil {
-			return err
-		}
+	if err := h.deleteAccountChatRooms(ctx, deletionID, userID); err != nil {
+		return fmt.Errorf("delete chat rooms: %w", err)
 	}
 
 	if err := h.Queries.DeletePersonalDataByUser(ctx, userID); err != nil {
@@ -433,6 +419,43 @@ func (h *Handler) accountDeletionPersonalData(ctx context.Context, deletionID, u
 		return fmt.Errorf("remote cleanup pending for %d Qoder connection(s)", len(remaining))
 	}
 	return nil
+}
+
+// deleteAccountChatRooms deletes the group rooms the account created together
+// with their messages, tasks, memories and attachments. Attachment storage
+// URLs are recorded as pending objects in the same transaction, matching the
+// 1:1 chat deletion path, so the objects step removes them and retries.
+func (h *Handler) deleteAccountChatRooms(ctx context.Context, deletionID, userID pgtype.UUID) error {
+	tx, err := h.TxStarter.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	qtx := h.Queries.WithTx(tx)
+	attachmentURLs, err := qtx.DeleteChatRoomAttachmentsByCreator(ctx, userID)
+	if err != nil {
+		return err
+	}
+	keys := h.storedObjectKeys(attachmentURLs)
+	if len(keys) > 0 {
+		if err := qtx.AppendAccountDeletionPendingObjects(ctx, db.AppendAccountDeletionPendingObjectsParams{ID: deletionID, Keys: keys}); err != nil {
+			return err
+		}
+	}
+	for _, stmt := range []string{
+		`DELETE FROM chat_room_approval WHERE room_id IN (SELECT id FROM chat_room WHERE creator_id = $1)`,
+		`DELETE FROM chat_room_summary WHERE room_id IN (SELECT id FROM chat_room WHERE creator_id = $1)`,
+		`DELETE FROM chat_room_memory WHERE room_id IN (SELECT id FROM chat_room WHERE creator_id = $1)`,
+		`DELETE FROM chat_room_message WHERE room_id IN (SELECT id FROM chat_room WHERE creator_id = $1)`,
+		`DELETE FROM chat_room_task WHERE room_id IN (SELECT id FROM chat_room WHERE creator_id = $1)`,
+		`DELETE FROM chat_room_member WHERE room_id IN (SELECT id FROM chat_room WHERE creator_id = $1)`,
+		`DELETE FROM chat_room WHERE creator_id = $1`,
+	} {
+		if _, err := tx.Exec(ctx, stmt, userID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 // deleteAccountChatSession deletes one of the account's chats with the rows

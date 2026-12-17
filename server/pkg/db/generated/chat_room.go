@@ -1129,3 +1129,37 @@ func (q *Queries) DeleteChatRoomAttachments(ctx context.Context, roomID pgtype.U
 	}
 	return urls, rows.Err()
 }
+
+// DeleteChatRoomAttachmentsByCreator deletes every attachment bound to a
+// group room created by the user (and its join rows) and returns the storage
+// URLs so account deletion can queue them for object cleanup.
+func (q *Queries) DeleteChatRoomAttachmentsByCreator(ctx context.Context, creatorID pgtype.UUID) ([]string, error) {
+	rows, err := q.db.Query(ctx, `
+		WITH doomed AS (
+			SELECT m.attachment_id
+			FROM chat_room_message_attachment m
+			JOIN chat_room r ON r.id = m.room_id
+			WHERE r.creator_id = $1
+		), deleted AS (
+			DELETE FROM attachment WHERE id IN (SELECT attachment_id FROM doomed)
+			RETURNING url
+		), gone AS (
+			DELETE FROM chat_room_message_attachment
+			WHERE room_id IN (SELECT id FROM chat_room WHERE creator_id = $1)
+			RETURNING attachment_id
+		)
+		SELECT url FROM deleted`, creatorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var urls []string
+	for rows.Next() {
+		var u string
+		if err := rows.Scan(&u); err != nil {
+			return nil, err
+		}
+		urls = append(urls, u)
+	}
+	return urls, rows.Err()
+}
