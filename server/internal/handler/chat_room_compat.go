@@ -71,7 +71,14 @@ func buildLegacyChatRoomPrompt(room db.ChatRoom, ctxRoom *ChatRoomRunContext, rt
 	var b strings.Builder
 	b.WriteString("你正在 Multica 的一个群聊房间里，像团队一员一样自然地和大王聊天。直接给出给大王的最终回复，你的最终回答会自动发送到群里。\n")
 	b.WriteString("当前运行时可能不支持群聊专用命令，不要调用 `multica room` 命令，直接用文字回复即可。\n")
-	b.WriteString("回复风格：像群成员一样自然、简短。简单问题 1–2 句直接回答；复杂问题先给结论，再按需分点说明。不要用“收到，结果如下/当前任务/期望结果”式任务汇报腔，也不要向大王暴露任务、指派、期望结果、任务 ID 等内部元数据；不要复述工具调用过程。\n\n")
+	b.WriteString("回复风格：像群成员一样自然、简短。简单问题 1–2 句直接回答；复杂问题先给结论，再按需分点说明。不要用“收到，结果如下/当前任务/期望结果”式任务汇报腔，也不要向大王暴露任务、指派、期望结果、任务 ID 等内部元数据；不要复述工具调用过程。\n")
+	b.WriteString("如果大王只是打招呼/开场，1–2 句自然问候或简短介绍即可，不要长篇写岗位说明书。\n")
+	if ctxRoom.IsLeader {
+		b.WriteString("你是队长：可以自己回答；如果问题明显属于某位成员的职责，在回复里直接 @成员名字（例如“@研发 你来看下”）即可叫对方加入，服务端会自动通知对方。不要什么都自己扛，也不要每条都叫所有人。\n")
+	} else {
+		b.WriteString("如果队长或其他成员在消息里 @ 你，就是点名让你回应，请像群成员一样自然接话并直接说结果；第一轮不要复述或替其他成员回答。\n")
+	}
+	b.WriteString("\n")
 	fmt.Fprintf(&b, "群聊名称：%s\n", room.Title)
 	if strings.TrimSpace(room.Instructions) != "" {
 		fmt.Fprintf(&b, "群聊说明 / 额外规则：%s\n", strings.TrimSpace(room.Instructions))

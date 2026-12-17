@@ -22,7 +22,11 @@ const (
 	// room_summary tasks much more tightly than visible user tasks so a stuck
 	// background task releases the runtime quickly.
 	DefaultChatRoomInternalTaskTimeout = 2 * time.Minute
-	chatRoomSweepBatchSize             = 100
+	// DefaultChatRoomRouteTaskTimeout bounds the hidden leader routing turn.
+	// Routing must stay short; a timed-out route falls back to a visible leader
+	// reply instead of leaving the user waiting.
+	DefaultChatRoomRouteTaskTimeout = 25 * time.Second
+	chatRoomSweepBatchSize          = 100
 )
 
 // SweepStaleChatRoomTasks fails queued/running room tasks whose last state
@@ -49,7 +53,14 @@ func (h *Handler) SweepStaleChatRoomTasksWithTimeouts(ctx context.Context, timeo
 	now := time.Now()
 	staleBefore := now.Add(-timeout)
 	internalBefore := now.Add(-internalTimeout)
-	tasks, err := h.Queries.ListStaleChatRoomTasks(ctx, internalBefore, staleBefore, limit)
+	// Routing shares the short internal timeout when tests/deployments set a
+	// tighter one, otherwise uses its own short default.
+	routeTimeout := DefaultChatRoomRouteTaskTimeout
+	if internalTimeout < routeTimeout {
+		routeTimeout = internalTimeout
+	}
+	routeBefore := now.Add(-routeTimeout)
+	tasks, err := h.Queries.ListStaleChatRoomTasks(ctx, internalBefore, routeBefore, staleBefore, limit)
 	if err != nil {
 		slog.Warn("chat room sweeper: list stale tasks failed", "error", err)
 		return 0
@@ -68,7 +79,10 @@ func (h *Handler) SweepStaleChatRoomTasksWithTimeouts(ctx context.Context, timeo
 		internal := service.IsInternalChatRoomKind(rt.Kind)
 		cutoff := staleBefore
 		cancelMessage := "群聊任务长时间无响应，已自动结束，请重试。"
-		if internal {
+		if rt.Kind == service.ChatRoomInternalKindRoute {
+			cutoff = routeBefore
+			cancelMessage = "群聊路由判断超时，已交给队长处理。"
+		} else if internal {
 			cutoff = internalBefore
 			cancelMessage = "群聊后台整理任务超时，已自动结束。"
 		}
@@ -104,6 +118,14 @@ func (h *Handler) SweepStaleChatRoomTasksWithTimeouts(ctx context.Context, timeo
 			"kind", updated.Kind,
 			"age", time.Since(updated.CreatedAt.Time).Round(time.Second),
 		)
+		if updated.Kind == service.ChatRoomInternalKindRoute {
+			// A timed-out routing decision must never leave the user without a
+			// reply: fall back to the leader (idempotent per trigger message).
+			if claimed, cerr := h.Queries.ClaimChatRoomTaskTerminal(ctx, updated.ID); cerr == nil && claimed {
+				h.applyRoomRouteFallback(ctx, room, updated)
+			}
+			continue
+		}
 		if internal {
 			// Hidden maintenance failures stay silent and never refresh the UI.
 			continue

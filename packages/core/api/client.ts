@@ -4898,10 +4898,14 @@ export class ApiClient {
   async sendChatRoomMessage(
     id: string,
     content: string,
+    replyToMessageId?: string,
   ): Promise<{ message: ChatRoomMessage; tasks: ChatRoomTask[] }> {
     return this.fetch(`/api/chat/rooms/${id}/messages`, {
       method: "POST",
-      body: JSON.stringify({ content }),
+      body: JSON.stringify({
+        content,
+        ...(replyToMessageId ? { reply_to_message_id: replyToMessageId } : {}),
+      }),
     });
   }
 

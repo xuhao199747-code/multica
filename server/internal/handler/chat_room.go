@@ -6,7 +6,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -820,7 +819,8 @@ func (h *Handler) ListChatRoomMessages(w http.ResponseWriter, r *http.Request) {
 }
 
 type sendChatRoomMessageRequest struct {
-	Content string `json:"content"`
+	Content          string `json:"content"`
+	ReplyToMessageID string `json:"reply_to_message_id"`
 }
 
 func (h *Handler) SendChatRoomMessage(w http.ResponseWriter, r *http.Request) {
@@ -843,6 +843,21 @@ func (h *Handler) SendChatRoomMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "content is required")
 		return
 	}
+	var replyTo *db.ChatRoomMessage
+	var replyToID pgtype.UUID
+	if strings.TrimSpace(req.ReplyToMessageID) != "" {
+		rid, ok := parseUUIDOrBadRequest(w, strings.TrimSpace(req.ReplyToMessageID), "reply_to_message_id")
+		if !ok {
+			return
+		}
+		quoted, qerr := h.Queries.GetChatRoomMessage(r.Context(), rid)
+		if qerr != nil || quoted.RoomID != room.ID {
+			writeError(w, http.StatusBadRequest, "reply_to_message_id is not a message in this room")
+			return
+		}
+		replyTo = &quoted
+		replyToID = rid
+	}
 	// Persist the human message first.
 	seq, err := h.Queries.NextChatRoomSequence(r.Context(), room.ID)
 	if err != nil {
@@ -850,13 +865,14 @@ func (h *Handler) SendChatRoomMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	msg, err := h.Queries.CreateChatRoomMessage(r.Context(), db.CreateChatRoomMessageParams{
-		ID:          dbid.NewV7(),
-		RoomID:      room.ID,
-		Sequence:    seq,
-		SenderType:  "member",
-		SenderID:    parseUUID(userID),
-		Content:     content,
-		MessageKind: "message",
+		ID:               dbid.NewV7(),
+		RoomID:           room.ID,
+		Sequence:         seq,
+		SenderType:       "member",
+		SenderID:         parseUUID(userID),
+		Content:          content,
+		ReplyToMessageID: replyToID,
+		MessageKind:      "message",
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to send chat room message")
@@ -874,8 +890,7 @@ func (h *Handler) SendChatRoomMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load room members")
 		return
 	}
-	// Parse @mentions. No mention -> the leader takes the turn first.
-	targets, all, err := h.resolveRoomMessageTargets(r.Context(), room, members, content)
+	route, err := h.resolveRoomMessageRoute(r.Context(), room, members, content, replyTo)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to route room message")
 		return
@@ -886,18 +901,40 @@ func (h *Handler) SendChatRoomMessage(w http.ResponseWriter, r *http.Request) {
 	})
 
 	var created []db.ChatRoomTask
-	for _, target := range targets {
-		instruction := content
-		expected := "像群里的队长一样自然回复大王；简单问题 1–2 句，复杂问题再分点，需要时再安排其他成员。"
-		if target.Role != "leader" {
-			expected = "像群成员一样自然回复大王，直接把结果说清楚。"
+	if route.Mode == "leader_route" {
+		// Ambiguous message with role metadata: ask the leader runtime for a
+		// short hidden routing decision. Any failure falls back to the leader.
+		routeTask, rerr := h.enqueueRoomRouteTask(r.Context(), room, message, parseUUID(userID))
+		if rerr != nil {
+			slog.Warn("chat room: enqueue hidden route task failed, falling back to leader",
+				"room_id", uuidToString(room.ID), "error", rerr)
+			route.Mode = "leader_fallback"
+			for _, info := range h.availableRoomMemberInfos(r.Context(), members) {
+				if strings.EqualFold(uuidToString(info.Member.AgentID), uuidToString(room.LeadAgentID)) {
+					route.Targets = []roomMemberInfo{info}
+					break
+				}
+			}
+			if len(route.Targets) == 0 {
+				writeJSON(w, http.StatusCreated, map[string]any{
+					"message": chatRoomMessageToResponse(message),
+					"tasks":   chatRoomTasksToResponse(created),
+				})
+				return
+			}
+		} else {
+			slog.Debug("chat room: hidden route task queued", "room_id", uuidToString(room.ID), "room_task_id", uuidToString(routeTask.ID))
+			writeJSON(w, http.StatusCreated, map[string]any{
+				"message": chatRoomMessageToResponse(message),
+				"tasks":   chatRoomTasksToResponse(created),
+			})
+			return
 		}
-		roomTask, terr := h.createAndEnqueueRoomRootTask(r.Context(), room, target.AgentID, target.Role, instruction, expected, message.ID, parseUUID(userID), all)
-		if terr != nil {
-			slog.Warn("chat room: enqueue root task failed", "room_id", uuidToString(room.ID), "agent_id", uuidToString(target.AgentID), "error", terr)
-			continue
-		}
-		created = append(created, roomTask)
+	}
+	created = h.dispatchRoomMessageTargets(r.Context(), room, message, parseUUID(userID), route.Targets, route.Mode, route.Greeting)
+	switch route.Mode {
+	case "deterministic", "deterministic_multi", "continue":
+		h.postRoomRouteHint(r.Context(), room, route.Targets, route.Mode)
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"message": chatRoomMessageToResponse(message),
@@ -911,79 +948,6 @@ func chatRoomTasksToResponse(tasks []db.ChatRoomTask) []ChatRoomTaskResponse {
 		out = append(out, chatRoomTaskToResponse(t))
 	}
 	return out
-}
-
-func (h *Handler) resolveRoomMessageTargets(ctx context.Context, room db.ChatRoom, members []db.ChatRoomMember, content string) ([]db.ChatRoomMember, bool, error) {
-	if len(members) == 0 {
-		return nil, false, nil
-	}
-	type memberInfo struct {
-		member db.ChatRoomMember
-		agent  db.Agent
-	}
-	infos := make([]memberInfo, 0, len(members))
-	for _, m := range members {
-		agent, err := h.Queries.GetAgent(ctx, m.AgentID)
-		if err != nil || agent.ArchivedAt.Valid {
-			continue
-		}
-		infos = append(infos, memberInfo{member: m, agent: agent})
-	}
-	if len(infos) == 0 {
-		return nil, false, nil
-	}
-	// @all wakes every available member.
-	if containsRoomAllMention(content) {
-		out := make([]db.ChatRoomMember, 0, len(infos))
-		for _, info := range infos {
-			out = append(out, info.member)
-		}
-		return out, true, nil
-	}
-	// Explicit mention links: [@Name](mention://agent/<uuid>)
-	linkRe := regexp.MustCompile(`mention://agent/([0-9a-fA-F-]{36})`)
-	matched := map[string]db.ChatRoomMember{}
-	for _, m := range linkRe.FindAllStringSubmatch(content, -1) {
-		for _, info := range infos {
-			if strings.EqualFold(uuidToString(info.member.AgentID), m[1]) {
-				matched[uuidToString(info.member.AgentID)] = info.member
-			}
-		}
-	}
-	// Plain @Name tokens (longest name first so prefixes don't shadow).
-	lower := strings.ToLower(content)
-	for _, info := range infos {
-		name := strings.TrimSpace(info.agent.Name)
-		if name == "" {
-			continue
-		}
-		needle := "@" + strings.ToLower(name)
-		if strings.Contains(lower, needle) || strings.Contains(content, "@"+name) {
-			matched[uuidToString(info.member.AgentID)] = info.member
-		}
-	}
-	if len(matched) > 0 {
-		out := make([]db.ChatRoomMember, 0, len(matched))
-		// Preserve stable ordering (leader first, then roster order).
-		for _, info := range infos {
-			if mm, ok := matched[uuidToString(info.member.AgentID)]; ok {
-				out = append(out, mm)
-			}
-		}
-		return out, false, nil
-	}
-	// Default: leader first.
-	for _, info := range infos {
-		if uuidToString(info.member.AgentID) == uuidToString(room.LeadAgentID) {
-			return []db.ChatRoomMember{info.member}, false, nil
-		}
-	}
-	return []db.ChatRoomMember{infos[0].member}, false, nil
-}
-
-func containsRoomAllMention(content string) bool {
-	lower := strings.ToLower(content)
-	return strings.Contains(lower, "@all") || strings.Contains(content, "@全体")
 }
 
 func (h *Handler) MarkChatRoomRead(w http.ResponseWriter, r *http.Request) {

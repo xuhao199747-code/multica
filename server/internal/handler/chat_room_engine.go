@@ -97,6 +97,7 @@ func (h *Handler) createAndEnqueueRoomRootTask(
 	ownerRole, instruction, expected string,
 	triggerMessageID, memberID pgtype.UUID,
 	fromAll bool,
+	metadata []byte,
 ) (db.ChatRoomTask, error) {
 	requestedByID := memberID
 	rt, err := h.Queries.CreateChatRoomTask(ctx, db.CreateChatRoomTaskParams{
@@ -110,6 +111,7 @@ func (h *Handler) createAndEnqueueRoomRootTask(
 		TriggerMessageID: triggerMessageID,
 		RequestedByType:  "member",
 		RequestedByID:    requestedByID,
+		Metadata:         metadata,
 	})
 	if err != nil {
 		return db.ChatRoomTask{}, err
@@ -305,6 +307,10 @@ func (h *Handler) chatRoomAfterTaskTerminal(ctx context.Context, agentTaskID pgt
 			h.publishChatRoom(protocol.EventChatRoomUpdated, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
 				"room_id": uuidToString(room.ID),
 			})
+			// DAWE-78: a leader reply that @mentions members pulls them in
+			// naturally on the server (also works on legacy 0.13.0 runtimes
+			// without the room CLI).
+			h.chatRoomDispatchLeaderMentions(ctx, room, fresh)
 		}
 		h.chatRoomOrchestrateCompletedTask(ctx, room, rt)
 	}
@@ -332,6 +338,38 @@ func (h *Handler) chatRoomOrchestrateCompletedTask(ctx context.Context, room db.
 				break
 			}
 		}
+	}
+	// Directly routed members (explicit @, reply, deterministic or auto-route,
+	// leader @mention, greeting) answer on their own: the room should not force
+	// the leader to summarize every member reply. The last active answer in the
+	// round still emits the final human notification.
+	if !isLead && chatRoomTaskIsAutoRouted(fresh) {
+		// Parallel routed answers are independent root tasks; only notify the
+		// human when no other visible answer in the room is still in flight.
+		otherActive := false
+		if tasks, terr := h.Queries.ListChatRoomTasks(ctx, room.ID, 100); terr == nil {
+			for _, t := range tasks {
+				if t.ID == fresh.ID || service.IsInternalChatRoomKind(t.Kind) {
+					continue
+				}
+				if t.State == "queued" || t.State == "running" {
+					otherActive = true
+					break
+				}
+			}
+		}
+		if !otherActive {
+			h.publishChatRoom(protocol.EventChatRoomNotification, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
+				"room_id":    uuidToString(room.ID),
+				"kind":       "final_summary",
+				"message_id": uuidToString(fresh.ResultMessageID),
+				"title":      room.Title,
+			})
+		}
+		h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
+			"room_id": uuidToString(room.ID),
+		})
+		return
 	}
 	isFinal := fresh.Kind == "summary" || (isLead && (fresh.Kind == "root" || fresh.Kind == "reassign") && !hasActiveChildren)
 	if isFinal {
@@ -1247,6 +1285,10 @@ func cleanChatRoomSummaryOutput(raw string) string {
 }
 
 func (h *Handler) chatRoomAfterInternalTaskTerminal(ctx context.Context, room db.ChatRoom, rt db.ChatRoomTask, status string, agentTaskID pgtype.UUID) {
+	if rt.Kind == service.ChatRoomInternalKindRoute {
+		h.chatRoomRouteTaskTerminal(ctx, room, rt, status, agentTaskID)
+		return
+	}
 	if status == "failed" {
 		if rt.State == "running" || rt.State == "queued" {
 			_, _ = h.Queries.UpdateChatRoomTaskState(ctx, rt.ID, "failed", pgtype.UUID{}, pgtype.UUID{})

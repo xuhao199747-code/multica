@@ -20,6 +20,9 @@ import (
 const (
 	ChatRoomInternalKindMemoryReview = "memory_review"
 	ChatRoomInternalKindRoomSummary  = "room_summary"
+	// ChatRoomInternalKindRoute is the hidden, short-lived leader routing
+	// decision for unmentioned room messages (DAWE-78).
+	ChatRoomInternalKindRoute = "route"
 
 	// ChatRoomUserTaskPriority is the queue priority for human-facing room
 	// turns (root / assignment / reply / summary). Hidden internal maintenance
@@ -32,7 +35,7 @@ const (
 // IsInternalChatRoomKind reports whether a chat_room_task kind is a hidden
 // internal maintenance task executed by the room leader's daemon runtime.
 func IsInternalChatRoomKind(kind string) bool {
-	return kind == ChatRoomInternalKindMemoryReview || kind == ChatRoomInternalKindRoomSummary
+	return kind == ChatRoomInternalKindMemoryReview || kind == ChatRoomInternalKindRoomSummary || kind == ChatRoomInternalKindRoute
 }
 
 // IsInternalChatRoomAgentTask reports whether an agent task belongs to a

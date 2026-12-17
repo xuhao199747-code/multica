@@ -5833,7 +5833,7 @@ WHERE agent_id = $1
            AND status IN ('deferred', 'cancelled'))
   -- Hidden group-chat maintenance tasks (memory review / rolling summary) are
   -- runtime-internal and must never appear in user-facing task history.
-  AND COALESCE(context->>'internal_kind', '') NOT IN ('memory_review', 'room_summary')
+  AND COALESCE(context->>'internal_kind', '') NOT IN ('memory_review', 'room_summary', 'route')
   AND (created_at, id) < ($2::timestamptz, $3::uuid)
 ORDER BY created_at DESC, id DESC
 LIMIT $4

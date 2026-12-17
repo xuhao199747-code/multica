@@ -94,9 +94,13 @@ func buildChatRoomPrompt(task Task, opts promptOpts) string {
 	case "summary":
 		b.WriteString("这是对刚才其他成员回复的自然补充或汇总，请顺着话题直接说重点。\n")
 	case "assignment", "reply":
-		b.WriteString("有成员在和你协作沟通，请直接回应对方的问题。\n")
+		b.WriteString("有成员在群里 @ 了你 / 在和你协作沟通，请像群成员一样自然回应对方，直接说结果。\n")
 	default:
-		b.WriteString("请直接回应大王。\n")
+		if room.IsLeader {
+			b.WriteString("请直接回应大王。你可以自己回答；如果问题明显属于某位成员的职责，在回复里自然 @对方（例如“@研发 你来看下这个报错”）即可把问题交给对方，系统会自动叫对方进来。不要把所有事都揽给自己，也不要每条都 @所有人。\n")
+		} else {
+			b.WriteString("请直接回应大王。\n")
+		}
 	}
 	if strings.TrimSpace(room.Instruction) != "" {
 		fmt.Fprintf(&b, "%s\n", strings.TrimSpace(room.Instruction))
@@ -116,7 +120,10 @@ func buildChatRoomPrompt(task Task, opts promptOpts) string {
 	b.WriteString("- 像群聊里的团队成员一样自然、简短地说话：简单问题 1–2 句直接回答；复杂问题先给结论，再按需分点说明。\n")
 	b.WriteString("- 不要用任务汇报模板（如“Current assignment / Expected result / 收到，结果如下 / 当前任务”）；不要向大王暴露任务类型、指派关系、期望结果、任务 ID 等任何内部元数据。\n")
 	b.WriteString("- 不要复述工具调用或思考过程；界面会自动折叠展示过程，你只需在关键节点自然说话并给出最终回复。\n")
-	b.WriteString("- 只有复杂分析、多步骤结果或成员协作回来时才做简要汇总；不要为了汇报而汇报。\n\n")
+	b.WriteString("- 只有复杂分析、多步骤结果或成员协作回来时才做简要汇总；不要为了汇报而汇报。\n")
+	b.WriteString("- 大王只是打招呼/开场时，1–2 句自然问候或简短介绍即可，不要写岗位说明书式的长文，也不要套用汇报模板。\n")
+	b.WriteString("- 被点名/被路由选中时先给大王你自己的回答：第一轮不用等其他人，也不要复述或替其他成员回答；之后的跟进再自然补充。\n")
+	b.WriteString("- 队长或成员在消息里 @ 你，就是点名让你回应；直接在群里自然接话即可。\n\n")
 
 	// Collaboration rules.
 	b.WriteString("## 群聊协作规则\n")

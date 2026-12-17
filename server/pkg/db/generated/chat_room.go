@@ -82,7 +82,7 @@ func (q *Queries) ListChatRoomsByCreator(ctx context.Context, workspaceID, creat
 		       (SELECT count(*)::int FROM chat_room_member m WHERE m.room_id = chat_room.id),
 		       (SELECT count(*)::int FROM chat_room_approval a WHERE a.room_id = chat_room.id AND a.status = 'pending'),
 		       (SELECT count(*)::int FROM chat_room_task rt JOIN agent_task_queue t ON t.id = rt.agent_task_id
-		          WHERE rt.room_id = chat_room.id AND rt.kind NOT IN ('memory_review', 'room_summary')
+		          WHERE rt.room_id = chat_room.id AND rt.kind NOT IN ('memory_review', 'room_summary', 'route')
 		            AND t.status IN ('queued','dispatched','running'))
 		FROM chat_room
 		LEFT JOIN LATERAL (
@@ -295,6 +295,17 @@ func (q *Queries) GetChatRoomMessage(ctx context.Context, id pgtype.UUID) (ChatR
 	return scanChatRoomMessage(q.db.QueryRow(ctx, `SELECT `+chatRoomMessageColumns+` FROM chat_room_message WHERE id = $1`, id))
 }
 
+// CountChatRoomAgentMessages reports whether the room has any agent replies.
+// Used to detect the room opening / first greeting so every member can say hi
+// once without turning normal task messages into broadcasts.
+func (q *Queries) CountChatRoomAgentMessages(ctx context.Context, roomID pgtype.UUID) (int64, error) {
+	var n int64
+	err := q.db.QueryRow(ctx, `
+		SELECT count(*) FROM chat_room_message
+		WHERE room_id = $1 AND sender_type = 'agent'`, roomID).Scan(&n)
+	return n, err
+}
+
 func (q *Queries) ListChatRoomMessagesAfter(ctx context.Context, roomID pgtype.UUID, afterSequence int64, limit int) ([]ChatRoomMessage, error) {
 	rows, err := q.db.Query(ctx, `
 		SELECT `+chatRoomMessageColumns+` FROM chat_room_message
@@ -466,7 +477,7 @@ func (q *Queries) ListChatRoomTasks(ctx context.Context, roomID pgtype.UUID, lim
 func (q *Queries) ListVisibleChatRoomTasks(ctx context.Context, roomID pgtype.UUID, limit int) ([]ChatRoomTask, error) {
 	rows, err := q.db.Query(ctx, `
 		SELECT `+chatRoomTaskColumns+` FROM chat_room_task
-		WHERE room_id = $1 AND kind NOT IN ('memory_review', 'room_summary')
+		WHERE room_id = $1 AND kind NOT IN ('memory_review', 'room_summary', 'route')
 		ORDER BY created_at DESC LIMIT $2`, roomID, limit)
 	if err != nil {
 		return nil, err
@@ -518,7 +529,7 @@ func (q *Queries) CountActiveVisibleChatRoomTasks(ctx context.Context, roomID pg
 	err := q.db.QueryRow(ctx, `
 		SELECT count(*)::int FROM chat_room_task rt
 		LEFT JOIN agent_task_queue t ON t.id = rt.agent_task_id
-		WHERE rt.room_id = $1 AND rt.kind NOT IN ('memory_review', 'room_summary')
+		WHERE rt.room_id = $1 AND rt.kind NOT IN ('memory_review', 'room_summary', 'route')
 		  AND (
 		    rt.state IN ('queued', 'running')
 		    OR t.status IN ('queued', 'dispatched', 'running', 'waiting_local_directory', 'deferred')
@@ -559,7 +570,7 @@ func (q *Queries) GetChatRoomLastVisibleActivityAt(ctx context.Context, roomID p
 		  COALESCE((SELECT updated_at FROM chat_room WHERE id = $1), '1970-01-01'::timestamptz),
 		  COALESCE((SELECT max(created_at) FROM chat_room_message WHERE room_id = $1), '1970-01-01'::timestamptz),
 		  COALESCE((SELECT max(updated_at) FROM chat_room_task
-		            WHERE room_id = $1 AND kind NOT IN ('memory_review', 'room_summary')), '1970-01-01'::timestamptz)
+		            WHERE room_id = $1 AND kind NOT IN ('memory_review', 'room_summary', 'route')), '1970-01-01'::timestamptz)
 		)`, roomID).Scan(&last)
 	return last, err
 }
@@ -597,15 +608,16 @@ func (q *Queries) UpdateChatRoomTaskState(ctx context.Context, id pgtype.UUID, s
 // ListStaleChatRoomTasks returns active room tasks older than the timeout for
 // their kind. Hidden maintenance tasks use a much shorter cutoff than visible
 // user tasks so a stuck background task cannot occupy a runtime for long.
-func (q *Queries) ListStaleChatRoomTasks(ctx context.Context, internalBefore, visibleBefore time.Time, limit int) ([]ChatRoomTask, error) {
+func (q *Queries) ListStaleChatRoomTasks(ctx context.Context, internalBefore, routeBefore, visibleBefore time.Time, limit int) ([]ChatRoomTask, error) {
 	rows, err := q.db.Query(ctx, `
 		SELECT `+chatRoomTaskColumns+` FROM chat_room_task
 		WHERE state IN ('queued', 'running')
 		  AND (
 		    (kind IN ('memory_review', 'room_summary') AND updated_at < $1)
-		    OR (kind NOT IN ('memory_review', 'room_summary') AND updated_at < $2)
+		    OR (kind = 'route' AND updated_at < $2)
+		    OR (kind NOT IN ('memory_review', 'room_summary', 'route') AND updated_at < $3)
 		  )
-		ORDER BY updated_at ASC LIMIT $3`, internalBefore, visibleBefore, limit)
+		ORDER BY updated_at ASC LIMIT $4`, internalBefore, routeBefore, visibleBefore, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -656,7 +668,7 @@ func (q *Queries) CountChatRoomActiveTasks(ctx context.Context, roomID pgtype.UU
 	err := q.db.QueryRow(ctx, `
 		SELECT count(*)::int FROM chat_room_task rt
 		JOIN agent_task_queue t ON t.id = rt.agent_task_id
-		WHERE rt.room_id = $1 AND rt.kind NOT IN ('memory_review', 'room_summary')
+		WHERE rt.room_id = $1 AND rt.kind NOT IN ('memory_review', 'room_summary', 'route')
 		  AND t.status IN ('queued','dispatched','running')`, roomID).Scan(&n)
 	return n, err
 }
@@ -667,7 +679,7 @@ func (q *Queries) CountChatRoomAgentActiveTasks(ctx context.Context, roomID, age
 		SELECT count(*)::int FROM chat_room_task rt
 		JOIN agent_task_queue t ON t.id = rt.agent_task_id
 		WHERE rt.room_id = $1 AND rt.owner_agent_id = $2
-		  AND rt.kind NOT IN ('memory_review', 'room_summary')
+		  AND rt.kind NOT IN ('memory_review', 'room_summary', 'route')
 		  AND t.status IN ('queued','dispatched','running')`,
 		roomID, agentID).Scan(&n)
 	return n, err
@@ -898,6 +910,19 @@ func (q *Queries) ClaimChatRoomTaskNotification(ctx context.Context, id pgtype.U
 	tag, err := q.db.Exec(ctx, `
 		UPDATE chat_room_task SET result_notified = true, updated_at = now()
 		WHERE id = $1 AND result_notified = false AND state = 'completed'`, id)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// ClaimChatRoomTaskTerminal claims the single post-terminal handling for a
+// completed or failed hidden task (for example the leader routing decision)
+// even when the task ended in a non-completed state.
+func (q *Queries) ClaimChatRoomTaskTerminal(ctx context.Context, id pgtype.UUID) (bool, error) {
+	tag, err := q.db.Exec(ctx, `
+		UPDATE chat_room_task SET result_notified = true, updated_at = now()
+		WHERE id = $1 AND result_notified = false AND state IN ('completed', 'failed', 'cancelled')`, id)
 	if err != nil {
 		return false, err
 	}

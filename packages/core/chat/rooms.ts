@@ -88,7 +88,10 @@ export function useCreateChatRoom() {
 export function useSendChatRoomMessage(roomId: string) {
   const invalidate = useInvalidateRoom(roomId);
   return useMutation({
-    mutationFn: (content: string) => api.sendChatRoomMessage(roomId, content),
+    mutationFn: (input: string | { content: string; replyToMessageId?: string }) =>
+      typeof input === "string"
+        ? api.sendChatRoomMessage(roomId, input)
+        : api.sendChatRoomMessage(roomId, input.content, input.replyToMessageId),
     onSettled: invalidate,
   });
 }
