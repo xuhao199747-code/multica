@@ -101,6 +101,8 @@ func TestIsRoomNaturalAllCall(t *testing.T) {
 	}{
 		{"都出来嗨", true},
 		{"都出来嗨！", true},
+		{"出来嗨", true},
+		{"出来嗨呀", true},
 		{"大家都说说", true},
 		{"全员", true},
 		{"出来报到", true},
