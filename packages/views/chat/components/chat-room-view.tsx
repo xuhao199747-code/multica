@@ -1189,6 +1189,9 @@ function RoomTaskQueue({
                     ? `${t(($) => $.room.tasks.queued)} · ${task.wait_reason}`
                     : t(($) => $.room.tasks.queued)
                   : t(($) => $.room.tasks.running);
+              const taskTitle = task.wait_reason
+                ? `${task.instruction}\n${task.wait_reason}`
+                : task.instruction;
               const targets = (room.members ?? []).filter(
                 (m) => m.agent_id !== task.owner_agent_id,
               );
@@ -1215,11 +1218,7 @@ function RoomTaskQueue({
                   )}
                   <span
                     className="min-w-0 flex-1 truncate text-muted-foreground"
-                    title={
-                      task.wait_reason
-                        ? `${task.instruction}\n${task.wait_reason}`
-                        : task.instruction
-                    }
+                    title={taskTitle}
                   >
                     <span className="font-medium text-foreground/80">
                       {memberName(task.owner_agent_id)}
