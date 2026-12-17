@@ -144,7 +144,7 @@ vi.mock("@multica/core/chat/mutations", () => ({
     mutate: h.setProjectMutate,
     isPending: false,
   }),
-  useUpdateChatSessionModelSettings: () => ({
+  useUpdateAgentModelSettings: () => ({
     mutateAsync: h.updateModelSettingsMutate,
     isPending: false,
   }),
@@ -433,7 +433,7 @@ describe("useChatController project context", () => {
     );
   });
 
-  it("passes a new-chat model selection into session creation", async () => {
+  it("syncs the chat model selection to the bound agent settings", async () => {
     h.store.activeSessionId = null;
     h.store.selectedAgentId = agentA.id;
     h.sessions = [];
@@ -453,22 +453,25 @@ describe("useChatController project context", () => {
         thinking_level: "high",
       });
     });
-    expect(h.updateModelSettingsMutate).not.toHaveBeenCalled();
+    expect(h.updateModelSettingsMutate).toHaveBeenCalledWith({
+      agentId: agentA.id,
+      model: "claude-opus-5",
+      thinking_level: "high",
+    });
 
     await act(async () => {
       await result.current.handleSend("hello", undefined, vi.fn());
     });
 
     expect(h.createSessionMutate).toHaveBeenCalledWith(
-      expect.objectContaining({
-        agent_id: agentA.id,
-        model: "claude-opus-5",
-        thinking_level: "high",
-      }),
+      expect.objectContaining({ agent_id: agentA.id }),
+    );
+    expect(h.createSessionMutate).not.toHaveBeenCalledWith(
+      expect.objectContaining({ model: expect.anything() }),
     );
   });
 
-  it("awaits an in-flight model PATCH before sending on an existing session", async () => {
+  it("awaits an in-flight model save before sending on an existing session", async () => {
     const session = makeSession({ id: "s-model", agent_id: agentA.id });
     h.store.activeSessionId = session.id;
     h.sessions = [session];

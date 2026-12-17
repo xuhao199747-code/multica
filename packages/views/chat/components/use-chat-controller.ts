@@ -32,7 +32,7 @@ import {
   useMarkChatSessionRead,
   useSetChatSessionProject,
   useSetChatSessionArchived,
-  useUpdateChatSessionModelSettings,
+  useUpdateAgentModelSettings,
 } from "@multica/core/chat/mutations";
 import { runtimeListOptions } from "@multica/core/runtimes";
 import { useChatStore } from "@multica/core/chat";
@@ -334,15 +334,7 @@ export function useChatController(opts?: { isActive?: boolean }) {
   const markRead = useMarkChatSessionRead();
   const setSessionProject = useSetChatSessionProject();
   const setArchived = useSetChatSessionArchived();
-  const updateModelSettings = useUpdateChatSessionModelSettings();
-  // Per-chat model / effort selection for a brand-new chat (no session row
-  // exists yet to PATCH). Captured into the session's create request so the
-  // first turn already runs with the chosen model instead of racing a PATCH.
-  const [newChatModelSettings, setNewChatModelSettings] = useState<{
-    agentId: string;
-    model?: string | null;
-    thinking_level?: string | null;
-  } | null>(null);
+  const updateModelSettings = useUpdateAgentModelSettings();
   const pendingModelSaveRef = useRef<Promise<unknown> | null>(null);
 
   const currentMember = members.find((m) => m.user_id === user?.id);
@@ -382,42 +374,18 @@ export function useChatController(opts?: { isActive?: boolean }) {
   const activeRuntime = activeAgent
     ? runtimes.find((r) => r.id === activeAgent.runtime_id) ?? null
     : null;
-  // A brand-new chat has no session row yet: hold its model/effort override
-  // locally until createSession persists it with the session. Switching agent
-  // or landing on a real session discards the stale draft selection.
-  useEffect(() => {
-    if (activeSessionId) setNewChatModelSettings(null);
-  }, [activeSessionId]);
-  useEffect(() => {
-    setNewChatModelSettings(null);
-  }, [activeAgent?.id]);
-  const draftModelSettings =
-    !activeSessionId && activeAgent && newChatModelSettings?.agentId === activeAgent.id
-      ? newChatModelSettings
-      : null;
-  const chatModel = currentSession
-    ? currentSession.model ?? null
-    : draftModelSettings?.model ?? null;
-  const chatThinkingLevel = currentSession
-    ? currentSession.thinking_level
-    : draftModelSettings?.thinking_level;
+  // Model and reasoning effort are agent-level settings: the chat composer
+  // picker and the agent settings page read and write the same fields.
+  const chatModel = activeAgent?.model ?? null;
+  const chatThinkingLevel = activeAgent?.thinking_level;
   const handleModelSettingsChange = useCallback(
     async (update: { model?: string | null; thinking_level?: string | null }) => {
       if (!activeAgent) return;
-      if (!activeSessionId) {
-        setNewChatModelSettings((prev) => ({
-          ...(prev && prev.agentId === activeAgent.id
-            ? prev
-            : { agentId: activeAgent.id }),
-          ...update,
-        }));
-        return;
-      }
       const run = updateModelSettings
-        .mutateAsync({ sessionId: activeSessionId, ...update })
+        .mutateAsync({ agentId: activeAgent.id, ...update })
         .catch((err) => {
           uiLogger.error("updateChatSettings.error", {
-            sessionId: activeSessionId,
+            agentId: activeAgent.id,
             err,
           });
           toast.error(t(($) => $.model_picker.save_failed));
@@ -425,7 +393,7 @@ export function useChatController(opts?: { isActive?: boolean }) {
       pendingModelSaveRef.current = run;
       await run;
     },
-    [activeAgent, activeSessionId, updateModelSettings, t],
+    [activeAgent, updateModelSettings, t],
   );
 
   // A session outlives the permission that created it. The agent can be flipped
@@ -520,19 +488,9 @@ export function useChatController(opts?: { isActive?: boolean }) {
         try {
           // Untitled on purpose: the server derives the title from the first
           // message it accepts, the same rule for every client and channel.
-          const draftSettings =
-            activeAgent && newChatModelSettings?.agentId === activeAgent.id
-              ? newChatModelSettings
-              : null;
           const session = await createSession.mutateAsync({
             agent_id: activeAgent.id,
             project_id: activeProjectId,
-            ...(draftSettings?.model != null
-              ? { model: draftSettings.model }
-              : {}),
-            ...(draftSettings?.thinking_level != null
-              ? { thinking_level: draftSettings.thinking_level }
-              : {}),
           });
           return session.id;
         } finally {
@@ -547,7 +505,6 @@ export function useChatController(opts?: { isActive?: boolean }) {
       activeAgent,
       activeProjectId,
       createSession,
-      newChatModelSettings,
       sessions,
       sessionsLoaded,
       qc,
