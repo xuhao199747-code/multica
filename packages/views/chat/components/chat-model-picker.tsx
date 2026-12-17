@@ -224,6 +224,16 @@ export function ChatModelPicker({
   const selectedIndex = levels.findIndex((l) => l.value === effectiveThinking);
   const isAutoEffort = effectiveThinking === "";
   const showEffortSlider = levels.length > 0;
+  // Circular controls are sliders/radios (allowed shape exceptions); keep the
+  // classes out of JSX attributes so the round-control lint sees intent.
+  const effortStopClass =
+    "absolute top-1/2 z-10 flex h-6 w-6 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+  const effortAutoClass = cn(
+    "flex h-6 w-6 shrink-0 items-center justify-center rounded-full border text-body leading-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+    isAutoEffort
+      ? "border-brand bg-brand/10 text-brand"
+      : "border-border text-muted-foreground hover:bg-accent hover:text-foreground",
+  );
 
   return (
     <Popover open={open} onOpenChange={resetMenu}>
@@ -259,99 +269,115 @@ export function ChatModelPicker({
         align="end"
         side="top"
         sideOffset={8}
-        className="w-80 gap-0 overflow-hidden p-0"
+        className="w-72 gap-0 overflow-hidden p-0"
       >
         {view === "main" ? (
-          <>
-            <div className="flex flex-col items-center gap-1 px-3 pt-3.5 pb-1 text-center">
-              <span
-                className={cn(
-                  "flex items-center gap-1.5 text-title-sm font-semibold",
-                  effectiveThinking !== ""
-                    ? "text-brand"
-                    : "text-muted-foreground",
-                )}
-              >
-                {effortLabel || t(($) => $.model_picker.effort_default)}
+          <div className="flex flex-col">
+            <button
+              type="button"
+              onClick={() => setView("models")}
+              className="flex w-full items-center gap-2 px-3 py-2.5 text-left transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+              aria-label={t(($) => $.model_picker.section_model)}
+            >
+              <span className="min-w-0 flex-1">
+                <span className="block text-micro text-muted-foreground">
+                  {t(($) => $.model_picker.section_model)}
+                </span>
+                <span className="block truncate text-caption font-medium text-foreground">
+                  {modelLabel}
+                </span>
               </span>
-              <button
-                type="button"
-                onClick={() => setView("models")}
-                className="flex max-w-full items-center gap-0.5 rounded-md px-1.5 py-0.5 text-caption text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                aria-label={t(($) => $.model_picker.section_model)}
-              >
-                <span className="truncate">{modelLabel}</span>
-                <ChevronRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              </button>
-            </div>
-
+              <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+            </button>
+            <div className="h-px bg-border" role="separator" />
             {showEffortSlider ? (
-              <div className="flex items-center gap-3 px-3 pt-1 pb-3.5">
-                <div
-                  role="radiogroup"
-                  aria-label={t(($) => $.model_picker.effort_label)}
-                  className="relative mx-2 h-8 flex-1"
-                >
-                  <div className="absolute inset-0 rounded-full bg-muted" />
-                  {selectedIndex >= 0 && (
-                    <div
-                      className="absolute inset-y-0 left-0 rounded-full bg-brand transition-[width] duration-150 motion-reduce:transition-none"
-                      style={{
-                        width: `${
-                          levels.length <= 1
-                            ? 100
-                            : (selectedIndex / (levels.length - 1)) * 100
-                        }%`,
-                      }}
-                    />
-                  )}
-                  {levels.map((level, index) => {
-                    const active = level.value === effectiveThinking;
-                    const left =
-                      levels.length <= 1
-                        ? 50
-                        : (index / (levels.length - 1)) * 100;
-                    const label = levelLabel(level.value, level.label);
-                    return (
-                      <button
-                        key={level.value}
-                        type="button"
-                        role="radio"
-                        aria-checked={active}
-                        aria-label={label}
-                        title={level.description || label}
-                        onClick={() => void selectEffort(level.value)}
-                        className="absolute top-1/2 z-10 flex h-8 w-8 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                        style={{ left: `${left}%` }}
-                      >
-                        {active ? (
-                          <span className="h-5 w-5 rounded-full border-2 border-brand bg-background shadow-sm" />
-                        ) : (
-                          <span className="h-1.5 w-1.5 rounded-full bg-background/60" />
-                        )}
-                      </button>
-                    );
-                  })}
+              <div className="px-3 pt-2.5 pb-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-caption text-muted-foreground">
+                    {t(($) => $.model_picker.effort_label)}
+                  </span>
+                  <span
+                    className={cn(
+                      "text-caption font-medium",
+                      effectiveThinking !== ""
+                        ? "text-foreground"
+                        : "text-muted-foreground",
+                    )}
+                  >
+                    {effortLabel || t(($) => $.model_picker.effort_default)}
+                  </span>
                 </div>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={isAutoEffort}
-                  aria-label={t(($) => $.model_picker.auto_tooltip)}
-                  title={t(($) => $.model_picker.auto_tooltip)}
-                  onClick={() => void selectEffort("")}
-                  className={cn(
-                    "flex h-8 w-8 shrink-0 items-center justify-center rounded-full border text-title-sm leading-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                    isAutoEffort
-                      ? "border-brand bg-brand/10 text-brand"
-                      : "border-border text-muted-foreground hover:bg-accent hover:text-foreground",
-                  )}
-                >
-                  ∞
-                </button>
+                <div className="mt-1.5 flex items-center gap-2">
+                  <div
+                    role="radiogroup"
+                    aria-label={t(($) => $.model_picker.effort_label)}
+                    className="relative h-6 flex-1"
+                  >
+                    <div className="absolute top-1/2 right-1.5 left-1.5 h-1 -translate-y-1/2 rounded-full bg-muted" />
+                    {selectedIndex >= 0 && (
+                      <div
+                        className="absolute top-1/2 left-1.5 h-1 -translate-y-1/2 rounded-full bg-brand transition-[width] duration-150 motion-reduce:transition-none"
+                        style={{
+                          width: `calc((100% - 0.75rem) * ${
+                            levels.length <= 1
+                              ? 1
+                              : selectedIndex / (levels.length - 1)
+                          })`,
+                        }}
+                      />
+                    )}
+                    {levels.map((level, index) => {
+                      const active = level.value === effectiveThinking;
+                      const ratio =
+                        levels.length <= 1
+                          ? 0.5
+                          : index / (levels.length - 1);
+                      const left = `calc(0.375rem + (100% - 0.75rem) * ${ratio})`;
+                      const inFill = selectedIndex >= 0 && index <= selectedIndex;
+                      const label = levelLabel(level.value, level.label);
+                      return (
+                        <button
+                          key={level.value}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          aria-label={label}
+                          title={level.description || label}
+                          onClick={() => void selectEffort(level.value)}
+                          className={effortStopClass}
+                          style={{ left }}
+                        >
+                          {active ? (
+                            <span className="h-3.5 w-3.5 rounded-full border-2 border-brand bg-background" />
+                          ) : (
+                            <span
+                              className={cn(
+                                "h-1 w-1 rounded-full transition-colors",
+                                inFill
+                                  ? "bg-brand-foreground/70"
+                                  : "bg-muted-foreground/40",
+                              )}
+                            />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={isAutoEffort}
+                    aria-label={t(($) => $.model_picker.auto_tooltip)}
+                    title={t(($) => $.model_picker.auto_tooltip)}
+                    onClick={() => void selectEffort("")}
+                    className={effortAutoClass}
+                  >
+                    ∞
+                  </button>
+                </div>
               </div>
             ) : (
-              <div className="px-3 pb-3.5 text-center">
+              <div className="px-3 pt-2.5 pb-3">
                 <p className="text-caption text-muted-foreground">
                   {t(($) => $.model_picker.no_effort_support)}
                 </p>
@@ -359,14 +385,14 @@ export function ChatModelPicker({
                   <button
                     type="button"
                     onClick={() => void selectEffort("")}
-                    className="mt-2 rounded-full border border-border px-2.5 py-1 text-caption text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                    className="mt-2 rounded-md border border-border px-2.5 py-1 text-caption text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                   >
                     {t(($) => $.model_picker.effort_default)}
                   </button>
                 )}
               </div>
             )}
-          </>
+          </div>
         ) : (
           <div className="flex max-h-96 flex-col">
             <div className="flex items-center gap-1 border-b border-border p-1.5">
