@@ -246,8 +246,8 @@ export function ChatModelPicker({
     const el = sliderRef.current;
     if (!el) return null;
     const rect = el.getBoundingClientRect();
-    // Stops sit 0.625rem inside the rail so the 20px thumb clears the pill ends.
-    const inset = 10;
+    // Stops sit 1.25rem inside the rail so the 40px thumb clears the pill ends.
+    const inset = 20;
     const usable = rect.width - inset * 2;
     if (usable <= 0) return 0;
     const ratio = Math.min(1, Math.max(0, (clientX - rect.left - inset) / usable));
@@ -298,7 +298,7 @@ export function ChatModelPicker({
   // Circular controls are sliders/radios (allowed shape exceptions); keep the
   // classes out of JSX attributes so the round-control lint sees intent.
   const effortStopClass =
-    "absolute top-1/2 z-10 flex h-8 w-8 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+    "absolute top-1/2 z-10 flex h-10 w-10 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
   const effortAutoClass = cn(
     "flex h-8 w-8 shrink-0 items-center justify-center rounded-full border text-title-sm leading-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
     isAutoEffort && dragIndex === null
@@ -313,7 +313,7 @@ export function ChatModelPicker({
         aria-label={triggerAria}
         title={triggerAria}
         className={cn(
-          "group flex h-7 max-w-[15rem] min-w-0 items-center gap-1.5 rounded-full border border-border/80 bg-background/80 px-2.5 text-caption text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+          "group flex h-7 max-w-[10rem] min-w-0 items-center gap-1.5 rounded-full border border-border/80 bg-background/80 px-2.5 text-caption text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:max-w-[15rem]",
           open && "bg-accent text-foreground",
         )}
       >
@@ -340,7 +340,7 @@ export function ChatModelPicker({
         align="end"
         side="top"
         sideOffset={8}
-        className="w-80 gap-0 overflow-hidden p-0"
+        className="w-80 max-w-[calc(100vw-1.5rem)] gap-0 overflow-hidden p-0"
       >
         {view === "main" ? (
           <>
@@ -387,7 +387,7 @@ export function ChatModelPicker({
                           "transition-[width] duration-150 motion-reduce:transition-none",
                       )}
                       style={{
-                        width: `calc(0.625rem + (100% - 1.25rem) * ${
+                        width: `calc(1.25rem + (100% - 2.5rem) * ${
                           levels.length <= 1
                             ? 1
                             : displayIndex / (levels.length - 1)
@@ -402,7 +402,7 @@ export function ChatModelPicker({
                       levels.length <= 1
                         ? 0.5
                         : index / (levels.length - 1);
-                    const left = `calc(0.625rem + (100% - 1.25rem) * ${ratio})`;
+                    const left = `calc(1.25rem + (100% - 2.5rem) * ${ratio})`;
                     const inFill = displayIndex >= 0 && index <= displayIndex;
                     const label = levelLabel(level.value, level.label);
                     return (
@@ -421,7 +421,7 @@ export function ChatModelPicker({
                         style={{ left }}
                       >
                         {visualActive ? (
-                          <span className="h-5 w-5 rounded-full bg-brand-foreground shadow-surface" />
+                          <span className="h-10 w-10 rounded-full bg-brand-foreground shadow-surface" />
                         ) : (
                           <span
                             className={cn(
