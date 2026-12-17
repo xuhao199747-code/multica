@@ -119,6 +119,38 @@ describe("ChatModelPicker", () => {
     });
   });
 
+  it("selects a level when the effort slider is dragged across stops", () => {
+    const { onChange } = renderPicker({ sessionThinkingLevel: "low" });
+    fireEvent.click(
+      screen.getByRole("button", { name: /Model and reasoning effort/ }),
+    );
+    const group = screen.getByRole("radiogroup", { name: "Reasoning effort" });
+    group.getBoundingClientRect = () =>
+      ({
+        left: 0,
+        top: 0,
+        right: 100,
+        bottom: 24,
+        width: 100,
+        height: 24,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    fireEvent.pointerDown(group, {
+      pointerId: 1,
+      pointerType: "mouse",
+      button: 0,
+      clientX: 5,
+    });
+    fireEvent.pointerMove(group, { pointerId: 1, clientX: 88 });
+    fireEvent.pointerUp(group, { pointerId: 1, clientX: 88 });
+    expect(onChange).toHaveBeenCalledWith({
+      model: "claude-sonnet-4-6",
+      thinking_level: "xhigh",
+    });
+  });
+
   it("uses an explicit empty thinking_level for the default (infinity) stop", () => {
     const { onChange } = renderPicker({ sessionThinkingLevel: "high" });
     fireEvent.click(
