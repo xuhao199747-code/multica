@@ -1145,6 +1145,49 @@ func TestChatRoomDB_LegacyRuntimeFallbackPromptAndInternalSkip(t *testing.T) {
 	}
 }
 
+func TestChatRoomDB_CompletionPublishesResultMessageImmediately(t *testing.T) {
+	requireDB(t)
+	runtimeID := handlerTestRuntimeID(t)
+	fx := newChatRoomTestFixture(t, "", 0)
+
+	_, tasks := sendRoomMessage(t, fx.RoomID, "完成事件测试")
+	if len(tasks) != 1 {
+		t.Fatalf("send message tasks = %d", len(tasks))
+	}
+	claim := claimNextRoomTask(t, runtimeID)
+	startRoomAgentTask(t, claim.ID)
+
+	var mu sync.Mutex
+	var resultEvents []ChatRoomMessageResponse
+	testHandler.Bus.Subscribe(protocol.EventChatRoomMessage, func(e events.Event) {
+		payload, _ := e.Payload.(map[string]any)
+		if payload["room_id"] != fx.RoomID {
+			return
+		}
+		raw, err := json.Marshal(payload["message"])
+		if err != nil {
+			return
+		}
+		var msg ChatRoomMessageResponse
+		if json.Unmarshal(raw, &msg) == nil && msg.TaskID == claim.ID {
+			mu.Lock()
+			resultEvents = append(resultEvents, msg)
+			mu.Unlock()
+		}
+	})
+
+	completeRoomAgentTask(t, claim.ID, "最终群回复", "sess-room-completion-event")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(resultEvents) != 1 {
+		t.Fatalf("published %d result chat_room:message events, want 1", len(resultEvents))
+	}
+	if resultEvents[0].Content != "最终群回复" || resultEvents[0].SenderType != "agent" {
+		t.Fatalf("result event message = %+v", resultEvents[0])
+	}
+}
+
 func TestChatRoomDB_StaleRoomTaskAutoFailsWithNotice(t *testing.T) {
 	requireDB(t)
 	ctx := context.Background()

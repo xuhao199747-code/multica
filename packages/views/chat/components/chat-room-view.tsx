@@ -76,6 +76,7 @@ import {
 } from "@multica/core/chat/rooms";
 import { ActorAvatar } from "../../common/actor-avatar";
 import { ChatRoomAvatar } from "./chat-room-avatar";
+import { LiveTaskMessageRow } from "./chat-message-list";
 import { BreadcrumbHeader } from "../../layout/breadcrumb-header";
 import { useLocale, useT } from "../../i18n";
 import { roomSelectClassName } from "./chat-room-create-dialog";
@@ -138,7 +139,10 @@ export function ChatRoomView({
   const messagesQuery = useQuery(chatRoomMessagesOptions(wsId, roomId));
   const memoriesQuery = useQuery(chatRoomMemoriesOptions(wsId, roomId));
   const room = roomQuery.data ?? null;
-  const messages = messagesQuery.data?.messages ?? [];
+  const messages = useMemo(
+    () => messagesQuery.data?.messages ?? [],
+    [messagesQuery.data?.messages],
+  );
   const memories = memoriesQuery.data?.memories ?? [];
   const memoryLimit = memoriesQuery.data?.limit ?? 32;
   const memoryMaxChars = memoriesQuery.data?.max_chars ?? 500;
@@ -166,6 +170,7 @@ export function ChatRoomView({
   const [settingsProjectId, setSettingsProjectId] = useState("");
   const [addAgentId, setAddAgentId] = useState("");
   const listRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
   const forceScrollRef = useRef(false);
@@ -195,6 +200,22 @@ export function ChatRoomView({
     }
     forceScrollRef.current = false;
   }, [messages.length]);
+
+  // Live task timelines grow without changing messages.length; follow their
+  // content growth only while the reader is still at the live end.
+  useEffect(() => {
+    const el = listRef.current;
+    const content = contentRef.current;
+    if (!el || !content || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (forceScrollRef.current || stickToBottomRef.current) {
+        forceScrollRef.current = false;
+        el.scrollTop = el.scrollHeight;
+      }
+    });
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, [roomId]);
 
   useEffect(() => {
     if (!room) return;
@@ -234,6 +255,31 @@ export function ChatRoomView({
   const activeTasks = useMemo(
     () => (room?.tasks ?? []).filter((t) => ["queued", "running", "paused"].includes(t.state)),
     [room?.tasks],
+  );
+  const persistedMessageIds = useMemo(
+    () => new Set(messages.map((m) => m.id)),
+    [messages],
+  );
+  const persistedTaskIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const m of messages) {
+      if (m.task_id) set.add(m.task_id);
+    }
+    return set;
+  }, [messages]);
+  // Room tasks that are in flight and have not yet written their final room
+  // message. Once the persisted reply (task_id = agent task id) lands, the
+  // live row disappears so the same answer is never shown twice.
+  const liveTasks = useMemo(
+    () =>
+      activeTasks.filter(
+        (task) =>
+          (task.state === "queued" || task.state === "running") &&
+          !!task.agent_task_id &&
+          !persistedTaskIds.has(task.agent_task_id) &&
+          !(task.result_message_id && persistedMessageIds.has(task.result_message_id)),
+      ),
+    [activeTasks, persistedTaskIds, persistedMessageIds],
   );
   const availableToAdd = agents.filter(
     (a) => !a.archived_at && !memberById.has(a.id),
@@ -557,8 +603,8 @@ export function ChatRoomView({
         onScroll={handleMessageListScroll}
         className={cn("min-h-0 flex-1 overflow-y-auto", CHAT_GUTTER)}
       >
-        <div className={cn(CHAT_COLUMN, "space-y-4 py-4")}>
-          {messages.length === 0 && (
+        <div ref={contentRef} className={cn(CHAT_COLUMN, "space-y-4 py-4")}>
+          {messages.length === 0 && liveTasks.length === 0 && (
             <p className="mx-auto max-w-md py-10 text-center text-body text-muted-foreground">
               {t(($) => $.room.messages.empty)}
             </p>
@@ -594,6 +640,17 @@ export function ChatRoomView({
               }}
             />
           ))}
+          {liveTasks.map((task) =>
+            task.agent_task_id ? (
+              <LiveTaskMessageRow
+                key={`live:${task.agent_task_id}`}
+                taskId={task.agent_task_id}
+                createdAt={task.created_at}
+                status={task.state}
+                agentName={memberName(task.owner_agent_id)}
+              />
+            ) : null,
+          )}
         </div>
       </div>
 

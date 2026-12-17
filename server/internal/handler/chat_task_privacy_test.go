@@ -74,6 +74,37 @@ func TestListTaskMessagesByUserHidesChatTranscriptFromNonOwner(t *testing.T) {
 	read(testUserID, f.issueTaskID).Want(http.StatusOK)
 }
 
+func TestListTaskMessagesByUserRestrictsRoomTaskToCreator(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+	fx := newChatRoomTestFixture(t, "", 0)
+	_, tasks := sendRoomMessage(t, fx.RoomID, "room privacy")
+	if len(tasks) != 1 || tasks[0].AgentTaskID == "" {
+		t.Fatalf("room task fixture missing agent_task_id: %+v", tasks)
+	}
+	claim := claimNextRoomTask(t, handlerTestRuntimeID(t))
+	startRoomAgentTask(t, claim.ID)
+	testutil.Call(t, testHandler.ReportTaskMessages, batchMessagesRequest(t, claim.ID, []any{
+		map[string]any{"seq": 1, "type": "text", "content": "private room transcript"},
+	})).Want(http.StatusOK)
+
+	otherID := dbfx.User(t, "Room task bystander", "room-task-bystander@example.test")
+	dbfx.Member(t, testWorkspaceID, otherID, "member")
+	read := func(userID, taskID string) *testutil.Response {
+		req := withURLParam(newRequestAs(userID, http.MethodGet, "/api/tasks/"+taskID+"/messages", nil), "taskId", taskID)
+		req = req.WithContext(middleware.SetMemberContext(req.Context(), testWorkspaceID, db.Member{}))
+		return testutil.Call(t, testHandler.ListTaskMessagesByUser, req)
+	}
+
+	var history []protocol.TaskMessagePayload
+	read(testUserID, claim.ID).Want(http.StatusOK).JSON(&history)
+	if len(history) != 1 || history[0].Content != "private room transcript" {
+		t.Fatalf("room creator transcript = %+v, want the one message", history)
+	}
+	read(otherID, claim.ID).Want(http.StatusNotFound)
+}
+
 func TestAgentTaskListsRedactForeignChatTaskContent(t *testing.T) {
 	if testHandler == nil {
 		t.Skip("database not available")

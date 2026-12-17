@@ -43,7 +43,7 @@ import { CopyCheckIcon } from "@multica/ui/components/common/copy-check-icon";
 import { TruncatedTooltip } from "@multica/ui/components/common/truncated-tooltip";
 import { useScrollFade } from "@multica/ui/hooks/use-scroll-fade";
 import { useReducedMotion } from "@multica/core/appearance";
-import { isTaskMessageTaskId, taskMessagesOptions } from "@multica/core/chat/queries";
+import { isTaskMessageTaskId, taskMessagesOptions, useTaskMessages } from "@multica/core/chat/queries";
 import { RichContent } from "../../rich-content";
 import { RichContentScrollRootProvider } from "../../rich-content/scroll-root";
 import { copyText } from "@multica/ui/lib/clipboard";
@@ -868,6 +868,59 @@ function AssistantMessage({
           ) : null}
         </>
       )}
+    </div>
+  );
+}
+
+/**
+ * Live in-flight task row for group-chat rooms. Reuses the same streaming
+ * timeline + status pill as 1:1 chat so a running room task shows thinking,
+ * tool steps and elapsed time instead of only an "executing" task strip.
+ * When no task messages arrive (legacy runtimes), the status pill alone is
+ * rendered so the row still communicates progress and elapsed time.
+ */
+export function LiveTaskMessageRow({
+  taskId,
+  createdAt,
+  status,
+  agentName,
+}: {
+  taskId: string;
+  createdAt: string;
+  status?: string;
+  agentName?: string;
+}) {
+  const { data: taskMessages } = useTaskMessages(taskId, true);
+  const timeline: ChatTimelineItem[] = useMemo(
+    () => transformTimeline(buildTimeline(taskMessages ?? [])),
+    [taskMessages],
+  );
+  const pendingTask: ChatPendingTask = {
+    task_id: taskId,
+    status: status ?? "running",
+    created_at: createdAt,
+  };
+
+  return (
+    <div
+      className="flex flex-col gap-1 items-start"
+      data-room-live-task={taskId}
+    >
+      {agentName ? (
+        <div className="flex items-center gap-1.5 text-micro text-muted-foreground">
+          <span className="font-medium text-foreground/80">{agentName}</span>
+        </div>
+      ) : null}
+      <div className="w-full max-w-[80%] space-y-1.5 rounded-2xl border border-surface-border bg-surface-raised px-3.5 py-2 text-body">
+        {timeline.length > 0 && (
+          <TimelineView items={timeline} phase="streaming" isStreaming />
+        )}
+        <TaskStatusPill
+          pendingTask={pendingTask}
+          taskMessages={taskMessages ?? []}
+          availability={undefined}
+        />
+      </div>
     </div>
   );
 }

@@ -209,6 +209,54 @@ func TestRegisterListeners_ChatContentGoesOnlyToSessionOwner(t *testing.T) {
 	}
 }
 
+// A group-chat room task keeps chat_session_id NULL, so its transcript is
+// identified by ChatRoomID instead; it must still be delivered only to the
+// room creator's workspace connections.
+func TestRegisterListeners_ChatRoomTaskMessageGoesOnlyToRoomOwner(t *testing.T) {
+	bus := events.New()
+	fb := &fakeBroadcaster{}
+	registerListeners(bus, fb)
+
+	bus.Publish(events.Event{
+		Type: protocol.EventTaskMessage, WorkspaceID: "ws-1", ActorType: "system",
+		TaskID: "task-room-1", ChatRoomID: "room-1", ChatSessionOwnerID: "owner-1",
+		Payload: protocol.TaskMessagePayload{
+			TaskID: "task-room-1", Seq: 1, Type: "text", Content: "room stream",
+		},
+	})
+
+	msg := onlyOwnerWorkspaceFrame(t, fb, "ws-1", "owner-1")
+	var frame struct {
+		Type    string         `json:"type"`
+		Payload map[string]any `json:"payload"`
+	}
+	if err := json.Unmarshal(msg, &frame); err != nil {
+		t.Fatalf("decode room owner frame: %v", err)
+	}
+	if frame.Type != protocol.EventTaskMessage || frame.Payload["content"] != "room stream" {
+		t.Fatalf("room owner frame = %+v", frame)
+	}
+}
+
+func TestRegisterListeners_ChatRoomTaskMessageWithoutOwnerIsDropped(t *testing.T) {
+	bus := events.New()
+	fb := &fakeBroadcaster{}
+	registerListeners(bus, fb)
+
+	bus.Publish(events.Event{
+		Type: protocol.EventTaskMessage, WorkspaceID: "ws-1", ActorType: "system",
+		TaskID: "task-room-1", ChatRoomID: "room-1",
+		Payload: protocol.TaskMessagePayload{
+			TaskID: "task-room-1", Seq: 1, Type: "text", Content: "room stream",
+		},
+	})
+
+	if len(fb.workspaceCalls) != 0 || len(fb.userCalls) != 0 || len(fb.scopeCalls) != 0 || fb.broadcastCalled != 0 {
+		t.Fatalf("ownerless room task message was delivered: workspace=%+v user=%+v scope=%+v broadcast=%d",
+			fb.workspaceCalls, fb.userCalls, fb.scopeCalls, fb.broadcastCalled)
+	}
+}
+
 // A producer that cannot name the owner and workspace must not fall back to a
 // wider fanout: the owner refetches on the next lifecycle event, a leak is
 // permanent.

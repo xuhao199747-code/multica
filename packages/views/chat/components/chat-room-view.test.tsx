@@ -1,8 +1,16 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "@multica/core/i18n/react";
-import type { Agent, ChatRoom, ChatRoomMessage, Project } from "@multica/core/types";
+import { setApiInstance, type ApiClient } from "@multica/core/api";
+import { chatKeys } from "@multica/core/chat/queries";
+import type {
+  Agent,
+  ChatRoom,
+  ChatRoomMessage,
+  Project,
+  TaskMessagePayload,
+} from "@multica/core/types";
 import zhChat from "../../locales/zh-Hans/chat.json";
 import zhCommon from "../../locales/zh-Hans/common.json";
 
@@ -33,6 +41,8 @@ const state = vi.hoisted(() => ({
   maxChars: 500,
   nextSequence: 10,
 }));
+
+const listTaskMessages = vi.hoisted(() => vi.fn(async () => [] as TaskMessagePayload[]));
 
 const mocks = vi.hoisted(() => ({
   send: vi.fn(),
@@ -158,8 +168,10 @@ const agents = [
 
 const projects = [{ id: "project-1", title: "企业官网" }] as unknown as Project[];
 
-function renderRoom(props: Partial<React.ComponentProps<typeof ChatRoomView>> = {}) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+function renderRoom(
+  props: Partial<React.ComponentProps<typeof ChatRoomView>> = {},
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+) {
   return render(
     <QueryClientProvider client={client}>
       <I18nProvider locale="zh-Hans" resources={TEST_RESOURCES}>
@@ -192,6 +204,8 @@ beforeEach(() => {
   state.limit = 32;
   state.maxChars = 500;
   state.nextSequence = 10;
+  listTaskMessages.mockResolvedValue([]);
+  setApiInstance({ listTaskMessages } as unknown as ApiClient);
   for (const fn of Object.values(mocks)) fn.mockResolvedValue(undefined);
 });
 
@@ -584,6 +598,127 @@ describe("ChatRoomView", () => {
     clickMenuItem("成员管理");
     fireEvent.click(screen.getByRole("button", { name: /同步小队成员/ }));
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("同步小队成员失败"));
+  });
+
+  it("streams a running room task timeline and replaces it with the persisted reply without duplicates", async () => {
+    const agentTaskId = "11111111-1111-4111-8111-111111111111";
+    listTaskMessages.mockResolvedValue([
+      {
+        task_id: agentTaskId,
+        issue_id: "",
+        seq: 1,
+        type: "text",
+        content: "正在梳理预登记流程",
+      } as TaskMessagePayload,
+    ]);
+    state.room = makeRoom({
+      active_tasks: 1,
+      tasks: [
+        {
+          id: "task-live",
+          room_id: "room-1",
+          root_task_id: "task-live",
+          owner_agent_id: "agent-lead",
+          agent_task_id: agentTaskId,
+          kind: "root",
+          state: "running",
+          instruction: "聊一下预登记流程",
+          requested_by_type: "member",
+          assignment_count: 0,
+          reply_count: 0,
+          created_at: NOW,
+          updated_at: NOW,
+        },
+      ],
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderRoom({}, client);
+
+    expect(await screen.findByText("正在梳理预登记流程")).toBeInTheDocument();
+    expect(document.querySelector(`[data-room-live-task="${agentTaskId}"]`)).not.toBeNull();
+    expect(listTaskMessages).toHaveBeenCalledWith(agentTaskId);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Realtime task:message updates land in the shared task-messages cache.
+    act(() => {
+      client.setQueryData<TaskMessagePayload[]>(
+        chatKeys.taskMessages(agentTaskId),
+        (old = []) => [
+          ...old,
+          {
+            task_id: agentTaskId,
+            issue_id: "",
+            seq: 2,
+            type: "text",
+            content: "正在生成最终回复",
+          } as TaskMessagePayload,
+        ],
+      );
+    });
+    expect(await screen.findByText(/正在生成最终回复/)).toBeInTheDocument();
+
+    // The completion message is persisted with task_id = agent task id; the
+    // live row must disappear even before the room detail poll removes the task.
+    state.messages = [
+      {
+        id: "reply-1",
+        room_id: "room-1",
+        sequence: 2,
+        sender_type: "agent",
+        sender_id: "agent-lead",
+        content: "最终回复：已经完成",
+        task_id: agentTaskId,
+        message_kind: "message",
+        created_at: NOW,
+      },
+    ];
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["test-messages"] });
+    });
+
+    await waitFor(() =>
+      expect(document.querySelector(`[data-room-live-task="${agentTaskId}"]`)).toBeNull(),
+    );
+    expect(screen.queryByText(/正在梳理预登记流程/)).not.toBeInTheDocument();
+    expect(screen.getAllByText("最终回复：已经完成")).toHaveLength(1);
+  });
+
+  it("keeps the elapsed status pill when a legacy runtime streams no task messages", async () => {
+    const agentTaskId = "22222222-2222-4222-8222-222222222222";
+    listTaskMessages.mockResolvedValue([]);
+    state.room = makeRoom({
+      active_tasks: 1,
+      tasks: [
+        {
+          id: "task-legacy",
+          room_id: "room-1",
+          root_task_id: "task-legacy",
+          owner_agent_id: "agent-lead",
+          agent_task_id: agentTaskId,
+          kind: "root",
+          state: "running",
+          instruction: "老运行时任务",
+          requested_by_type: "member",
+          assignment_count: 0,
+          reply_count: 0,
+          created_at: NOW,
+          updated_at: NOW,
+        },
+      ],
+    });
+    renderRoom();
+
+    const live = await waitFor(() => {
+      const node = document.querySelector(`[data-room-live-task="${agentTaskId}"]`);
+      expect(node).not.toBeNull();
+      return node as HTMLElement;
+    });
+    expect(within(live).getByText("队长甲")).toBeInTheDocument();
+    expect(within(live).getAllByText("思考中").length).toBeGreaterThan(0);
+    expect(within(live).getByText(/· /)).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "进行中的任务" })).toBeInTheDocument();
   });
 
   it("explains why a queued task is waiting instead of only showing 排队中", async () => {

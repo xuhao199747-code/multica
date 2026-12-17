@@ -8404,9 +8404,13 @@ type TaskScope struct {
 	// IssueRevision is the task's issue revision as read for the lookup, or 0
 	// when the workspace did not come from an issue.
 	IssueRevision int64
-	// ChatSessionOwnerID is the chat session creator when the workspace was
-	// resolved through the task's chat session, and "" otherwise.
+	// ChatSessionOwnerID is the chat session or group-chat room creator when
+	// the workspace was resolved through the task's chat session or room, and
+	// "" otherwise.
 	ChatSessionOwnerID string
+	// ChatRoomID is the group-chat room a room task belongs to, and "" for
+	// every other task.
+	ChatRoomID string
 	// DocPrivate is true when the task belongs to a private (or deleted) doc,
 	// restricting transcript delivery and access strictly to DocOwnerID.
 	DocPrivate bool
@@ -8463,7 +8467,11 @@ func (s *TaskService) ResolveTaskScopeChecked(ctx context.Context, task db.Agent
 	}
 	if roomTask, err := s.Queries.GetChatRoomTaskByAgentTaskID(ctx, task.ID); err == nil {
 		if room, rerr := s.Queries.GetChatRoom(ctx, roomTask.RoomID); rerr == nil {
-			return TaskScope{WorkspaceID: util.UUIDToString(room.WorkspaceID)}, nil
+			return TaskScope{
+				WorkspaceID:        util.UUIDToString(room.WorkspaceID),
+				ChatSessionOwnerID: util.UUIDToString(room.CreatorID),
+				ChatRoomID:         util.UUIDToString(room.ID),
+			}, nil
 		} else {
 			note(rerr)
 		}

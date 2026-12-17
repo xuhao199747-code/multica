@@ -129,6 +129,11 @@ func (h *Handler) enqueueRoomTask(ctx context.Context, room db.ChatRoom, rt db.C
 		}
 		return rt, err
 	}
+	if !service.IsInternalChatRoomKind(rt.Kind) {
+		h.publishChatRoom(protocol.EventChatRoomUpdated, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
+			"room_id": uuidToString(room.ID),
+		})
+	}
 	updated, gerr := h.Queries.GetChatRoomTask(ctx, rt.ID)
 	if gerr != nil {
 		rt.AgentTaskID = task.ID
@@ -284,6 +289,23 @@ func (h *Handler) chatRoomAfterTaskTerminal(ctx context.Context, agentTaskID pgt
 			}
 		}
 	case "completed":
+		// The final room message was written inside the completion
+		// transaction. Publish it now so the room UI swaps the live task
+		// timeline for the persisted reply immediately instead of waiting for
+		// its next messages poll.
+		if fresh, ferr := h.Queries.GetChatRoomTask(ctx, rt.ID); ferr == nil {
+			if fresh.ResultMessageID.Valid {
+				if msg, merr := h.Queries.GetChatRoomMessage(ctx, fresh.ResultMessageID); merr == nil {
+					h.publishChatRoom(protocol.EventChatRoomMessage, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
+						"room_id": uuidToString(room.ID),
+						"message": chatRoomMessageToResponse(msg),
+					})
+				}
+			}
+			h.publishChatRoom(protocol.EventChatRoomUpdated, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
+				"room_id": uuidToString(room.ID),
+			})
+		}
 		h.chatRoomOrchestrateCompletedTask(ctx, room, rt)
 	}
 }
@@ -906,6 +928,9 @@ func (h *Handler) populateChatRoomClaim(ctx context.Context, task *db.AgentTaskQ
 
 	// Mark the room task running.
 	_, _ = h.Queries.UpdateChatRoomTaskState(ctx, roomTask.ID, "running", pgtype.UUID{}, task.ID)
+	h.publishChatRoom(protocol.EventChatRoomUpdated, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
+		"room_id": uuidToString(room.ID),
+	})
 	return nil
 }
 

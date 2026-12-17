@@ -298,6 +298,56 @@ func TestReportTaskMessagesStampsChatSessionOwner(t *testing.T) {
 	}
 }
 
+// Group-chat room tasks keep chat_session_id NULL, but their transcript must
+// still be broadcast, scoped to the room creator through the room hint.
+func TestReportTaskMessagesStampsChatRoomTaskScope(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+	fx := newChatRoomTestFixture(t, "", 0)
+	_, tasks := sendRoomMessage(t, fx.RoomID, "room transcript")
+	if len(tasks) != 1 {
+		t.Fatalf("send room message created %d tasks, want 1", len(tasks))
+	}
+	claim := claimNextRoomTask(t, handlerTestRuntimeID(t))
+	startRoomAgentTask(t, claim.ID)
+
+	sharedBus := testHandler.Bus
+	testHandler.Bus = events.New()
+	t.Cleanup(func() { testHandler.Bus = sharedBus })
+	var mu sync.Mutex
+	var got []events.Event
+	testHandler.Bus.Subscribe(protocol.EventTaskMessage, func(e events.Event) {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, e)
+	})
+
+	testutil.Call(t, testHandler.ReportTaskMessages, batchMessagesRequest(t, claim.ID, []any{
+		map[string]any{"seq": 1, "type": "text", "content": "room live"},
+	})).Want(http.StatusOK)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 1 {
+		t.Fatalf("published %d room task:message events, want 1", len(got))
+	}
+	e := got[0]
+	if e.WorkspaceID != testWorkspaceID {
+		t.Fatalf("room task:message workspace = %q, want %q", e.WorkspaceID, testWorkspaceID)
+	}
+	if e.ChatRoomID != fx.RoomID || e.ChatSessionOwnerID != testUserID {
+		t.Fatalf("room task:message hints = room %q owner %q, want %q / %q",
+			e.ChatRoomID, e.ChatSessionOwnerID, fx.RoomID, testUserID)
+	}
+	if e.ChatSessionID != "" {
+		t.Fatalf("room task:message must not leak a chat_session_id, got %q", e.ChatSessionID)
+	}
+	if e.Payload.(protocol.TaskMessagePayload).Content != "room live" {
+		t.Fatalf("room task:message payload = %+v", e.Payload)
+	}
+}
+
 // TestCreateTaskMessagesBatchIsAtomic exercises the production query, not a copy
 // of it: a batch that violates the primary key must persist nothing. This is the
 // property the single statement buys over the per-message loop, which could

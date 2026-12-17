@@ -82,7 +82,7 @@ func isChatPrivateEvent(e events.Event) bool {
 	if strings.HasPrefix(e.Type, "chat:") || strings.HasPrefix(e.Type, "chat_room:") {
 		return true
 	}
-	return e.Type == protocol.EventTaskMessage && e.ChatSessionID != ""
+	return e.Type == protocol.EventTaskMessage && (e.ChatSessionID != "" || e.ChatRoomID != "")
 }
 
 // memberPrivateEvents never leave their member, so one published without

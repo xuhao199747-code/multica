@@ -6327,11 +6327,12 @@ func (h *Handler) ReportTaskMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Broadcast reach is deliberately unchanged: only issue- and chat-backed
-	// tasks streamed live messages before, and widening that to autopilot /
-	// quick-create tasks is a product decision, not part of this optimization.
+	// Broadcast reach is deliberately unchanged: only issue-, chat-, and
+	// group-chat-room-backed tasks stream live messages. Group-chat tasks keep
+	// chat_session_id NULL, so they are recognized through the resolved room
+	// scope; without it their transcript persisted but was never broadcast.
 	workspaceID := ""
-	if task.IssueID.Valid || task.ChatSessionID.Valid {
+	if task.IssueID.Valid || task.ChatSessionID.Valid || scope.ChatRoomID != "" {
 		workspaceID = scope.WorkspaceID
 	}
 
@@ -6475,6 +6476,7 @@ func (h *Handler) ReportTaskMessages(w http.ResponseWriter, r *http.Request) {
 				ActorType:             "system",
 				TaskID:                taskID,
 				ChatSessionID:         chatSessionID,
+				ChatRoomID:            scope.ChatRoomID,
 				ChatSessionOwnerID:    scope.ChatSessionOwnerID,
 				MemberPrivateUserID:   memberPrivateUserID,
 				Payload:               taskMessageToPayload(db.TaskMessage(m), taskID, uuidToString(task.IssueID)),
@@ -7232,9 +7234,10 @@ func (h *Handler) loadTaskForUser(w http.ResponseWriter, r *http.Request) (db.Ag
 		writeError(w, http.StatusNotFound, "task not found")
 		return db.AgentTaskQueue{}, false
 	}
-	// A chat task's transcript belongs to the chat session's creator alone;
-	// to anyone else it does not exist either.
-	if task.ChatSessionID.Valid && !h.requestIsUser(r, parseUUIDOrInvalid(scope.ChatSessionOwnerID)) {
+	// A chat task's or group-chat room task's transcript belongs to its
+	// creator alone; to anyone else it does not exist either.
+	if (task.ChatSessionID.Valid || scope.ChatRoomID != "") &&
+		!h.requestIsUser(r, parseUUIDOrInvalid(scope.ChatSessionOwnerID)) {
 		writeError(w, http.StatusNotFound, "task not found")
 		return db.AgentTaskQueue{}, false
 	}

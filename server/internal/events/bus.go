@@ -27,6 +27,10 @@ type Event struct {
 	// without re-deserializing Payload. See MUL-1138 phase 1.
 	TaskID                string
 	ChatSessionID         string
+	// ChatRoomID identifies a group-chat room task. Group-chat tasks keep
+	// chat_session_id NULL (so they never pollute 1:1 chats), so this hint
+	// carries the room identity for creator-private transcript fanout.
+	ChatRoomID            string
 	ChannelReactionTarget *ChannelReactionTarget `json:"-"`
 
 	// ChatSessionOwnerID is the creator of the chat session the event belongs
