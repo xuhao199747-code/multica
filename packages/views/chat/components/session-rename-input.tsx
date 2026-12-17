@@ -21,10 +21,13 @@ export function SessionRenameInput({
   initialValue,
   onSubmit,
   onCancel,
+  ariaLabel,
 }: {
   initialValue: string;
   onSubmit: (value: string) => void;
   onCancel: () => void;
+  /** Overrides the default session rename label for other list-row owners. */
+  ariaLabel?: string;
 }) {
   const { t } = useT("chat");
   const [value, setValue] = useState(initialValue);
@@ -62,7 +65,7 @@ export function SessionRenameInput({
       type="text"
       value={value}
       maxLength={200}
-      aria-label={t(($) => $.session_history.row_rename_aria)}
+      aria-label={ariaLabel ?? t(($) => $.session_history.row_rename_aria)}
       onChange={(e) => setValue(e.target.value)}
       onClick={(e) => e.stopPropagation()}
       onPointerDown={(e) => e.stopPropagation()}
