@@ -14,13 +14,15 @@
  * Reconnect invalidates are scoped to each owning realtime hook.
  */
 import { queryOptions } from "@tanstack/react-query";
-import type { TaskMessagePayload } from "@multica/core/types";
+import type { ChatRoom, TaskMessagePayload } from "@multica/core/types";
 import { api } from "@/data/api";
 
 export const chatKeys = {
   all: (wsId: string | null) => ["chat", wsId] as const,
   sessions: (wsId: string | null) =>
     [...chatKeys.all(wsId), "sessions"] as const,
+  rooms: (wsId: string | null) =>
+    [...chatKeys.all(wsId), "rooms"] as const,
   messages: (sessionId: string) => ["chat", "messages", sessionId] as const,
   pendingTask: (sessionId: string) =>
     ["chat", "pending-task", sessionId] as const,
@@ -53,6 +55,15 @@ export const chatSessionsOptions = (wsId: string | null) =>
     queryFn: ({ signal }) => api.listChatSessions({ signal }),
     enabled: !!wsId,
     staleTime: Infinity,
+  });
+
+export const chatRoomsOptions = (wsId: string | null) =>
+  queryOptions<ChatRoom[]>({
+    queryKey: chatKeys.rooms(wsId),
+    queryFn: ({ signal }) => api.listChatRooms({ signal }),
+    enabled: !!wsId,
+    staleTime: Infinity,
+    refetchInterval: 5000,
   });
 
 export const chatMessagesOptions = (sessionId: string | null) =>

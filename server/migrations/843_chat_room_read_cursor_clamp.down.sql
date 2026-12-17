@@ -1,0 +1,2 @@
+-- No-op: the repair only clamps invalid cursors; the pre-repair values were
+-- corrupt and must not be restored on rollback.

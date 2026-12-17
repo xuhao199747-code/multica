@@ -4,7 +4,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import userEvent from "@testing-library/user-event";
 import { VirtuosoMockContext } from "react-virtuoso";
 import { I18nProvider } from "@multica/core/i18n/react";
-import type { Agent, ChatSession, Project } from "@multica/core/types";
+import type { Agent, ChatRoom, ChatSession, Project } from "@multica/core/types";
 import { useChatOrderStore } from "@multica/core/chat/order-store";
 import { useSidebarTreeStore } from "@multica/core/issues/stores/sidebar-tree-store";
 import enChat from "../../locales/en/chat.json";
@@ -33,6 +33,9 @@ const moveProject = vi.fn();
 const roomMutations = vi.hoisted(() => ({
   update: vi.fn(),
   remove: vi.fn(),
+  pin: vi.fn(),
+  archive: vi.fn(),
+  stopAll: vi.fn(),
 }));
 
 vi.mock("../../common/actor-avatar", () => ({
@@ -86,10 +89,17 @@ vi.mock("@multica/core/chat/mutations", () => ({
   useUpdateChatSession: () => ({ mutate: vi.fn(), isPending: false }),
 }));
 
-vi.mock("@multica/core/chat/rooms", () => ({
-  useUpdateChatRoom: () => ({ mutateAsync: roomMutations.update, isPending: false }),
-  useDeleteChatRoom: () => ({ mutateAsync: roomMutations.remove, isPending: false }),
-}));
+vi.mock("@multica/core/chat/rooms", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@multica/core/chat/rooms")>();
+  return {
+    ...actual,
+    useUpdateChatRoom: () => ({ mutateAsync: roomMutations.update, isPending: false }),
+    useDeleteChatRoom: () => ({ mutateAsync: roomMutations.remove, isPending: false }),
+    useSetChatRoomPinned: () => ({ mutate: roomMutations.pin, isPending: false }),
+    useSetChatRoomArchived: () => ({ mutate: roomMutations.archive, isPending: false }),
+    useStopAllChatRoomTasks: () => ({ mutateAsync: roomMutations.stopAll, isPending: false }),
+  };
+});
 
 vi.mock("@multica/core/issues/sidebar-project-prefs", () => ({
   useSidebarProjectPrefs: () => ({ projectOrder: [] }),
@@ -238,6 +248,28 @@ function makeSession(overrides: Partial<ChatSession> & Pick<ChatSession, "id">):
   };
 }
 
+function makeRoom(overrides: Partial<ChatRoom> & Pick<ChatRoom, "id">): ChatRoom {
+  return {
+    workspace_id: "ws-1",
+    squad_id: "squad-1",
+    project_id: null,
+    creator_id: "user-1",
+    lead_agent_id: "agent-lead",
+    title: `Room ${overrides.id}`,
+    instructions: "",
+    status: "active",
+    pinned: false,
+    next_sequence: 0,
+    last_read_sequence: 0,
+    unread_count: 0,
+    pending_approvals: 0,
+    active_tasks: 0,
+    created_at: new Date(0).toISOString(),
+    updated_at: new Date(0).toISOString(),
+    ...overrides,
+  };
+}
+
 const agent = { id: "agent-1", name: "Alpha" } as unknown as Agent;
 
 // Sessions are sorted by most-recent activity (updated_at) first, pinned first.
@@ -256,7 +288,8 @@ type RenderListOptions = {
   onNewProjectGroupChat?: Mock<(projectId: string) => void>;
   onSelectRoom?: Mock<(roomId: string) => void>;
   onRoomDeleted?: Mock<(roomId: string) => void>;
-  rooms?: import("@multica/core/types").ChatRoom[];
+  onRoomArchived?: Mock<(roomId: string) => void>;
+  rooms?: ChatRoom[];
   squads?: import("@multica/core/types").Squad[];
   activeRoomId?: string | null;
   renderedSessions?: ChatSession[];
@@ -274,6 +307,7 @@ function renderList(
     onNewProjectGroupChat = vi.fn(),
     onSelectRoom = vi.fn(),
     onRoomDeleted = vi.fn(),
+    onRoomArchived = vi.fn(),
     rooms = [],
     squads = [],
     activeRoomId = null,
@@ -297,6 +331,7 @@ function renderList(
           onNewProjectGroupChat={onNewProjectGroupChat}
           onSelectRoom={onSelectRoom}
           onRoomDeleted={onRoomDeleted}
+          onRoomArchived={onRoomArchived}
           rooms={rooms}
           squads={squads}
           activeRoomId={activeRoomId}
@@ -313,6 +348,7 @@ function renderList(
     onNewProjectGroupChat,
     onSelectRoom,
     onRoomDeleted,
+    onRoomArchived,
     rerenderList: (list: ChatSession[], activeId: string | null = activeSessionId) =>
       view.rerender(makeUi(list, activeId)),
   };
@@ -583,27 +619,16 @@ describe("ChatThreadList project groups", () => {
     expect(onSelectRoom).toHaveBeenCalledWith("room-1");
   });
 
-  it("uses the squad avatar on room rows and exposes row rename/delete actions", async () => {
+  it("uses the squad avatar on room rows and aligns actions and copy with 1:1 chats", async () => {
     roomMutations.update.mockResolvedValue({});
-    roomMutations.remove.mockResolvedValue(undefined);
-    const room = {
+    roomMutations.pin.mockReset();
+    roomMutations.archive.mockReset();
+    const room = makeRoom({
       id: "room-actions",
-      workspace_id: "ws-1",
-      squad_id: "squad-1",
       project_id: "project-empty",
-      creator_id: "user-1",
-      lead_agent_id: "agent-lead",
       title: "项目群聊",
-      instructions: "",
-      status: "active",
-      next_sequence: 0,
-      last_read_sequence: 0,
-      unread_count: 0,
-      pending_approvals: 0,
-      active_tasks: 0,
-      created_at: new Date(0).toISOString(),
-      updated_at: new Date(0).toISOString(),
-    } as unknown as import("@multica/core/types").ChatRoom;
+      updated_at: "2026-07-08T04:00:00Z",
+    });
     const squad = {
       id: "squad-1",
       workspace_id: "ws-1",
@@ -618,7 +643,7 @@ describe("ChatThreadList project groups", () => {
       archived_at: null,
       archived_by: null,
     } as unknown as import("@multica/core/types").Squad;
-    const { onSelectRoom, onRoomDeleted } = renderList(null, {
+    const { onSelectRoom, onRoomArchived } = renderList(null, {
       renderedSessions: [],
       projects: [projects[2]!],
       rooms: [room],
@@ -632,17 +657,26 @@ describe("ChatThreadList project groups", () => {
     expect(badges).toHaveLength(1);
     expect(badges[0]).toHaveAttribute("data-chat-room-badge");
 
-    // Right-click uses the same row menu as 1:1 chats.
-    fireEvent.contextMenu(screen.getByText("项目群聊").closest("[data-chat-project-room]")!, {
-      clientX: 40,
-      clientY: 40,
-    });
-    expect(screen.getByRole("menuitem", { name: "Rename" })).toBeInTheDocument();
-    expect(screen.getByRole("menuitem", { name: "Delete group chat" })).toBeInTheDocument();
+    // Right-click uses the same menu/order/copy as a 1:1 row: quick actions
+    // first, then rename. Delete is absent from the active list.
+    const row = screen.getByText("项目群聊").closest("[data-chat-project-room]")!;
+    fireEvent.contextMenu(row, { clientX: 40, clientY: 40 });
+    expect(screen.getAllByRole("menuitem").map((el) => el.textContent)).toEqual([
+      enChat.list.pin,
+      enChat.list.archive,
+      enChat.header.rename,
+    ]);
+    expect(screen.queryByRole("menuitem", { name: enChat.session_history.row_delete_aria })).not.toBeInTheDocument();
     fireEvent.keyDown(document, { key: "Escape" });
 
+    // Touch ⋯ menu mirrors the right-click menu and rename works inline.
     fireEvent.click(screen.getByRole("button", { name: "Group chat actions" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Rename" }));
+    expect(screen.getAllByRole("menuitem").map((el) => el.textContent)).toEqual([
+      enChat.list.pin,
+      enChat.list.archive,
+      enChat.header.rename,
+    ]);
+    fireEvent.click(screen.getByRole("menuitem", { name: enChat.header.rename }));
     expect(onSelectRoom).not.toHaveBeenCalled();
     const renameInput = screen.getByLabelText("Rename group chat");
     fireEvent.change(renameInput, { target: { value: "改后的群聊" } });
@@ -652,11 +686,66 @@ describe("ChatThreadList project groups", () => {
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Group chat actions" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Delete group chat" }));
-    const dialog = await screen.findByRole("alertdialog");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Delete group chat" }));
-    await waitFor(() => expect(roomMutations.remove).toHaveBeenCalledWith("room-actions"));
-    await waitFor(() => expect(onRoomDeleted).toHaveBeenCalledWith("room-actions"));
+    fireEvent.click(screen.getByRole("menuitem", { name: enChat.list.pin }));
+    expect(roomMutations.pin).toHaveBeenCalledWith({ roomId: "room-actions", pinned: true });
+
+    fireEvent.click(screen.getByRole("button", { name: "Group chat actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: enChat.list.archive }));
+    expect(roomMutations.archive).toHaveBeenCalledWith({ roomId: "room-actions", archived: true });
+    expect(onRoomArchived).toHaveBeenCalledWith("room-actions");
+  });
+
+  it("shows a pinned room marker and offers Unpin before Archive", () => {
+    const room = makeRoom({ id: "room-pinned", pinned: true, title: "置顶群聊" });
+    renderList(null, { renderedSessions: [], rooms: [room] });
+    expect(screen.getByLabelText(enChat.list.pinned)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Group chat actions" }));
+    expect(screen.getAllByRole("menuitem").map((el) => el.textContent)).toEqual([
+      enChat.list.unpin,
+      enChat.list.archive,
+      enChat.header.rename,
+    ]);
+  });
+
+  it("lists archived rooms in the shared Archived view with unarchive and inline-confirm delete", async () => {
+    roomMutations.remove.mockReset();
+    roomMutations.remove.mockResolvedValue(undefined);
+    roomMutations.archive.mockReset();
+    const room = makeRoom({
+      id: "room-archived",
+      status: "archived",
+      title: "已归档群聊",
+      unread_count: 3,
+      updated_at: "2026-07-08T02:00:00Z",
+    });
+    const { onRoomDeleted } = renderList(null, {
+      renderedSessions: [],
+      rooms: [room],
+    });
+    expect(screen.queryByText("已归档群聊")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Archived.*1/ }));
+    const row = screen.getByText("已归档群聊").closest("[data-chat-room]")!;
+    expect(row).toBeInTheDocument();
+    // Archived rooms are read-only and never show unread.
+    expect(screen.queryByTitle(/unread message/)).not.toBeInTheDocument();
+
+    fireEvent.contextMenu(row, { clientX: 40, clientY: 40 });
+    expect(screen.getAllByRole("menuitem").map((el) => el.textContent)).toEqual([
+      enChat.list.unarchive,
+      enChat.session_history.row_delete_aria,
+    ]);
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Group chat actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: enChat.list.unarchive }));
+    expect(roomMutations.archive).toHaveBeenCalledWith({ roomId: "room-archived", archived: false });
+
+    fireEvent.click(screen.getByRole("button", { name: "Group chat actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: enChat.session_history.row_delete_aria }));
+    expect(screen.getByText(enChat.session_history.delete_dialog.title)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: enChat.session_history.delete_dialog.confirm }));
+    await waitFor(() => expect(roomMutations.remove).toHaveBeenCalledWith("room-archived"));
+    await waitFor(() => expect(onRoomDeleted).toHaveBeenCalledWith("room-archived"));
   });
 
   it("folds project chats after six unpinned chats while keeping pinned chats visible", async () => {
@@ -852,6 +941,60 @@ describe("ChatThreadList project groups", () => {
     const beta = within(folder).getByText(/Beta/).closest("section") as HTMLElement;
     expect(within(alpha).getByTitle("2 unread")).toHaveTextContent("2");
     expect(within(beta).getByTitle("4 unread")).toHaveTextContent("4");
+  });
+
+  it("includes group room unread in collapsed folder and project totals", () => {
+    testFolders = [{ id: "folder-1", name: "Growth" }];
+    testFolderOf = new Map([
+      ["project-alpha", "folder-1"],
+      ["project-beta", "folder-1"],
+    ]);
+    useSidebarTreeStore.setState({
+      expanded: ["chat:folder:closed:folder-1"],
+    });
+    renderList(null, {
+      renderedSessions: [
+        makeSession({
+          id: "alpha-unread",
+          project_id: "project-alpha",
+          unread_count: 2,
+        }),
+      ],
+      rooms: [
+        makeRoom({
+          id: "room-alpha",
+          project_id: "project-alpha",
+          title: "Alpha room",
+          unread_count: 4,
+        }),
+        makeRoom({
+          id: "room-beta",
+          project_id: "project-beta",
+          title: "Beta room",
+          unread_count: 6,
+        }),
+        makeRoom({
+          id: "room-archived-unread",
+          project_id: "project-alpha",
+          title: "Archived room",
+          status: "archived",
+          unread_count: 9,
+        }),
+      ],
+      projects: [projects[0]!, projects[1]!],
+    });
+
+    const folder = document.querySelector(
+      '[data-chat-folder="folder-1"]',
+    ) as HTMLElement;
+    // 2 (session) + 4 (alpha room) + 6 (beta room); archived room excluded.
+    expect(within(folder).getByTitle("12 unread")).toHaveTextContent("12");
+
+    fireEvent.click(within(folder).getByRole("button", { name: /Growth \(2\)/ }));
+    const alpha = document.querySelector(
+      '[data-chat-project-group="project-alpha"]',
+    ) as HTMLElement;
+    expect(within(alpha).getByTitle("6 unread")).toHaveTextContent("6");
   });
 
   it("caps the visible unread number", () => {

@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { chatSessionsOptions } from "@multica/core/chat/queries";
+import { chatRoomsOptions } from "@multica/core/chat/rooms";
 import { countUnreadChatMessages } from "@multica/core/chat/unread";
 import { useInboxUnreadCount } from "@multica/core/inbox/queries";
 
@@ -25,7 +26,11 @@ export function useDesktopUnreadBadge(wsId: string | null | undefined): void {
     ...chatSessionsOptions(wsId ?? ""),
     enabled: !!wsId,
   });
-  const count = inboxCount + (wsId ? countUnreadChatMessages(sessions) : 0);
+  const { data: rooms } = useQuery({
+    ...chatRoomsOptions(wsId ?? ""),
+    enabled: !!wsId,
+  });
+  const count = inboxCount + (wsId ? countUnreadChatMessages(sessions, undefined, rooms) : 0);
   useEffect(() => {
     getDesktopAPI()?.setUnreadBadge?.(count);
   }, [count]);

@@ -62,6 +62,7 @@ type ChatRoomResponse struct {
 	NextSequence     int64                        `json:"next_sequence"`
 	LastReadSequence int64                        `json:"last_read_sequence"`
 	UnreadCount      int                          `json:"unread_count"`
+	Pinned           bool                         `json:"pinned"`
 	PendingApprovals int                          `json:"pending_approvals"`
 	ActiveTasks      int                          `json:"active_tasks"`
 	Members          []ChatRoomMemberResponse     `json:"members,omitempty"`
@@ -245,7 +246,19 @@ func (h *Handler) loadRoomMemberAgent(ctx context.Context, agentID pgtype.UUID) 
 	return h.Queries.GetAgent(ctx, agentID)
 }
 
+func normalizeChatRoomReadCursor(room db.ChatRoom) int64 {
+	cursor := room.LastReadSequence
+	if cursor < 0 {
+		return 0
+	}
+	if cursor > room.NextSequence {
+		return room.NextSequence
+	}
+	return cursor
+}
+
 func (h *Handler) buildChatRoomResponse(ctx context.Context, room db.ChatRoom, detail bool) (ChatRoomResponse, error) {
+	effectiveRead := normalizeChatRoomReadCursor(room)
 	resp := ChatRoomResponse{
 		ID:               uuidToString(room.ID),
 		WorkspaceID:      uuidToString(room.WorkspaceID),
@@ -257,7 +270,8 @@ func (h *Handler) buildChatRoomResponse(ctx context.Context, room db.ChatRoom, d
 		Instructions:     room.Instructions,
 		Status:           room.Status,
 		NextSequence:     room.NextSequence,
-		LastReadSequence: room.LastReadSequence,
+		LastReadSequence: effectiveRead,
+		Pinned:           room.PinnedAt.Valid,
 		CreatedAt:        timestampToString(room.CreatedAt),
 		UpdatedAt:        timestampToString(room.UpdatedAt),
 	}
@@ -291,14 +305,11 @@ func (h *Handler) buildChatRoomResponse(ctx context.Context, room db.ChatRoom, d
 			CreatedAt:  timestampToString(last.CreatedAt),
 		}
 	}
-	if room.LastReadSequence < room.NextSequence {
-		after, aerr := h.Queries.ListChatRoomMessagesAfter(ctx, room.ID, room.LastReadSequence, 500)
-		if aerr == nil {
-			for _, m := range after {
-				if m.SenderType != "member" {
-					resp.UnreadCount++
-				}
-			}
+	// Archived rooms are read-only and hidden from the active list, so they
+	// never contribute unread — mirrors archived 1:1 sessions (MUL-4360).
+	if room.Status != "archived" && effectiveRead < room.NextSequence {
+		if unread, uerr := h.Queries.CountChatRoomUnreadMessages(ctx, room.ID, effectiveRead); uerr == nil {
+			resp.UnreadCount = unread
 		}
 	}
 	if pending, perr := h.Queries.CountPendingChatRoomApprovals(ctx, room.ID); perr == nil {
@@ -603,6 +614,78 @@ func (h *Handler) UpdateChatRoom(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+type setChatRoomPinnedRequest struct {
+	Pinned bool `json:"pinned"`
+}
+
+// SetChatRoomPinned pins or unpins a group chat room for its creator, mirroring
+// SetChatSessionPinned so both row types share ordering and interaction.
+func (h *Handler) SetChatRoomPinned(w http.ResponseWriter, r *http.Request) {
+	userID, ok := requireUserID(w, r)
+	if !ok {
+		return
+	}
+	workspaceID := ctxWorkspaceID(r.Context())
+	room, ok := h.humanRoomAccess(w, r, userID, workspaceID, chi.URLParam(r, "roomId"), false)
+	if !ok {
+		return
+	}
+	var req setChatRoomPinnedRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	updated, err := h.Queries.SetChatRoomPinned(r.Context(), room.ID, room.WorkspaceID, req.Pinned)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to update chat room")
+		return
+	}
+	resp, err := h.buildChatRoomResponse(r.Context(), updated, false)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load chat room")
+		return
+	}
+	h.publishChatRoom(protocol.EventChatRoomUpdated, workspaceID, userID, uuidToString(room.ID), map[string]any{"room_id": uuidToString(room.ID)})
+	writeJSON(w, http.StatusOK, resp)
+}
+
+type setChatRoomArchivedRequest struct {
+	Archived bool `json:"archived"`
+}
+
+// SetChatRoomArchived archives or unarchives a group chat room for its
+// creator. Archiving is the reversible sibling of delete: the room stays in
+// the Archived view and SendChatRoomMessage refuses archived rooms, while
+// hard delete remains available only from the archived list.
+func (h *Handler) SetChatRoomArchived(w http.ResponseWriter, r *http.Request) {
+	userID, ok := requireUserID(w, r)
+	if !ok {
+		return
+	}
+	workspaceID := ctxWorkspaceID(r.Context())
+	room, ok := h.humanRoomAccess(w, r, userID, workspaceID, chi.URLParam(r, "roomId"), false)
+	if !ok {
+		return
+	}
+	var req setChatRoomArchivedRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	updated, err := h.Queries.SetChatRoomArchived(r.Context(), room.ID, room.WorkspaceID, req.Archived)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to update chat room")
+		return
+	}
+	resp, err := h.buildChatRoomResponse(r.Context(), updated, false)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load chat room")
+		return
+	}
+	h.publishChatRoom(protocol.EventChatRoomUpdated, workspaceID, userID, uuidToString(room.ID), map[string]any{"room_id": uuidToString(room.ID)})
+	writeJSON(w, http.StatusOK, resp)
+}
+
 func (h *Handler) DeleteChatRoom(w http.ResponseWriter, r *http.Request) {
 	userID, ok := requireUserID(w, r)
 	if !ok {
@@ -878,7 +961,7 @@ func (h *Handler) SendChatRoomMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to send chat room message")
 		return
 	}
-	_ = h.Queries.MarkChatRoomRead(r.Context(), room.ID, seq)
+	_, _ = h.Queries.MarkChatRoomRead(r.Context(), room.ID, seq)
 
 	// A human message always wins: cancel queued/running hidden maintenance
 	// tasks for this room before enqueueing user work so internal upkeep can
@@ -968,11 +1051,12 @@ func (h *Handler) MarkChatRoomRead(w http.ResponseWriter, r *http.Request) {
 	if seq <= 0 {
 		seq = room.NextSequence
 	}
-	if err := h.Queries.MarkChatRoomRead(r.Context(), room.ID, seq); err != nil {
+	clamped, err := h.Queries.MarkChatRoomRead(r.Context(), room.ID, seq)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to mark room read")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"last_read_sequence": seq})
+	writeJSON(w, http.StatusOK, map[string]any{"last_read_sequence": clamped})
 }
 
 // ---- Memories (human) ----
