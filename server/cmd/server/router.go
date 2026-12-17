@@ -309,6 +309,9 @@ type RouterOptions struct {
 	// than read here, for the same fail-the-boot-in-main-only reason: the raw
 	// value is validated by parseLLMDisableThinking before the router exists.
 	LLMDisableThinking bool
+	// LLMExtraHeaders carries parsed MULTICA_LLM_EXTRA_HEADERS default request
+	// headers for gateways requiring session/routing headers.
+	LLMExtraHeaders map[string]string
 	// EmailService optionally overrides the default service.NewEmailService()
 	// instance (primarily for integration tests capturing verification codes).
 	EmailService *service.EmailService
