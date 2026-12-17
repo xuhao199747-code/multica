@@ -415,6 +415,7 @@ export function ChatPage() {
     setSessionTransition(null);
     c.setActiveSession(null);
     setComposingNew(false);
+    setActiveRoomId(null);
   };
 
   // The conversation pane: message list / skeleton / empty above a persistent

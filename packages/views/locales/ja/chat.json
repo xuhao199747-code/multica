@@ -321,7 +321,6 @@
     "queue_fallback": "ウェイクアップ"
   },
   "room": {
-    "section_title": "グループチャット",
     "new_group_chat": "新しいグループチャット",
     "list": {
       "running": "タスク実行中",
@@ -362,26 +361,8 @@
       "loading": "グループチャットを読み込み中…",
       "not_found": "このグループチャットは存在しないか削除されました",
       "back_to_list": "一覧に戻る",
-      "back_aria": "グループチャット一覧に戻る",
-      "leader_name": "{{name}}（リーダー）",
-      "project_suffix": "プロジェクト：{{name}}",
-      "project_fallback": "紐づいたプロジェクト",
-      "stop_all_aria": "すべて停止",
-      "stop_all": "すべて停止",
       "stop_all_success_other": "{{count}} 件のタスクを停止しました",
-      "stop_all_failed": "すべてのタスクの停止に失敗しました",
-      "members_tab": "メンバー",
-      "members_aria": "グループメンバー",
-      "memories_tab": "メモリ",
-      "memories_aria": "共有ルームメモリ",
-      "settings_tab": "設定",
-      "settings_aria": "グループチャット設定",
-      "panel_close": "パネルを閉じる"
-    },
-    "panel": {
-      "members": "グループメンバー",
-      "memories": "共有ルームメモリ",
-      "settings": "グループチャット設定"
+      "stop_all_failed": "すべてのタスクの停止に失敗しました"
     },
     "members": {
       "leader": "リーダー",
@@ -451,7 +432,6 @@
       "cancel": "キャンセル"
     },
     "approvals": {
-      "banner_other": "承認待ち {{count}} 件 — メッセージ内で処理してください",
       "needs_confirmation": "確認が必要",
       "approve": "承認",
       "reject": "却下",
@@ -466,8 +446,6 @@
       "running": "実行中",
       "stop_aria": "このタスクを停止",
       "stop_failed": "タスクの停止に失敗しました",
-      "reassign_aria": "再割り当て",
-      "reassign_placeholder": "再割り当て…",
       "reassign_success": "{{name}} に再割り当てしました",
       "reassign_failed": "再割り当てに失敗しました",
       "heading": "実行中のタスク",
@@ -493,8 +471,7 @@
       "send": "送信"
     },
     "header": {
-      "rename": "グループチャット名を変更",
-      "squad_fallback": "スクワッド"
+      "rename": "グループチャット名を変更"
     },
     "menu": {
       "members": "メンバー管理",

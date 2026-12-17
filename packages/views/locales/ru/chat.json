@@ -336,7 +336,6 @@
     "queue_fallback": "Напоминание"
   },
   "room": {
-    "section_title": "Групповые чаты",
     "new_group_chat": "Новый групповой чат",
     "list": {
       "running": "Задача выполняется",
@@ -383,29 +382,11 @@
       "loading": "Загрузка группового чата…",
       "not_found": "Групповой чат не найден или удалён",
       "back_to_list": "К списку",
-      "back_aria": "Назад к списку групповых чатов",
-      "leader_name": "{{name}} (лидер)",
-      "project_suffix": "Проект: {{name}}",
-      "project_fallback": "Связанный проект",
-      "stop_all_aria": "Остановить все",
-      "stop_all": "Остановить все",
       "stop_all_success_one": "Остановлена {{count}} задача",
       "stop_all_success_other": "Остановлено задач: {{count}}",
       "stop_all_failed": "Не удалось остановить все задачи",
-      "members_tab": "Участники",
-      "members_aria": "Участники чата",
-      "memories_tab": "Память",
-      "memories_aria": "Общая память комнаты",
-      "settings_tab": "Настройки",
-      "settings_aria": "Настройки группового чата",
-      "panel_close": "Закрыть панель",
       "stop_all_success_few": "Остановлено {{count}} задачи",
       "stop_all_success_many": "Остановлено задач: {{count}}"
-    },
-    "panel": {
-      "members": "Участники чата",
-      "memories": "Общая память комнаты",
-      "settings": "Настройки группового чата"
     },
     "members": {
       "leader": "Лидер",
@@ -475,17 +456,13 @@
       "cancel": "Отмена"
     },
     "approvals": {
-      "banner_one": "{{count}} ожидает одобрения — обработайте в ленте сообщений",
-      "banner_other": "{{count}} ожидают одобрения — обработайте в ленте сообщений",
       "needs_confirmation": "Требуется подтверждение",
       "approve": "Одобрить",
       "reject": "Отклонить",
       "approved": "Одобрено",
       "rejected": "Отклонено",
       "approve_failed": "Не удалось одобрить",
-      "reject_failed": "Не удалось отклонить",
-      "banner_few": "{{count}} ожидают одобрения — обработайте в ленте сообщений",
-      "banner_many": "{{count}} ожидают одобрения — обработайте в ленте сообщений"
+      "reject_failed": "Не удалось отклонить"
     },
     "tasks": {
       "paused": "Ожидает подтверждения",
@@ -493,8 +470,6 @@
       "running": "Выполняется",
       "stop_aria": "Остановить задачу",
       "stop_failed": "Не удалось остановить задачу",
-      "reassign_aria": "Переназначить",
-      "reassign_placeholder": "Переназначить…",
       "reassign_success": "Переназначено на {{name}}",
       "reassign_failed": "Не удалось переназначить",
       "heading": "Активные задачи",
@@ -520,8 +495,7 @@
       "send": "Отправить"
     },
     "header": {
-      "rename": "Переименовать групповой чат",
-      "squad_fallback": "Отряд"
+      "rename": "Переименовать групповой чат"
     },
     "menu": {
       "members": "Управление участниками",

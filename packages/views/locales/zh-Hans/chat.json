@@ -321,7 +321,6 @@
     "queue_fallback": "唤醒"
   },
   "room": {
-    "section_title": "群聊",
     "new_group_chat": "新建群聊",
     "list": {
       "running": "任务运行中",
@@ -362,26 +361,8 @@
       "loading": "加载群聊…",
       "not_found": "群聊不存在或已删除",
       "back_to_list": "返回列表",
-      "back_aria": "返回群聊列表",
-      "leader_name": "{{name}}（队长）",
-      "project_suffix": "项目：{{name}}",
-      "project_fallback": "已关联项目",
-      "stop_all_aria": "全部停止",
-      "stop_all": "全部停止",
       "stop_all_success_other": "已停止 {{count}} 个任务",
-      "stop_all_failed": "停止全部任务失败",
-      "members_tab": "成员",
-      "members_aria": "群成员",
-      "memories_tab": "记忆",
-      "memories_aria": "群共享记忆",
-      "settings_tab": "设置",
-      "settings_aria": "群聊设置",
-      "panel_close": "关闭面板"
-    },
-    "panel": {
-      "members": "群成员",
-      "memories": "群共享记忆",
-      "settings": "群聊设置"
+      "stop_all_failed": "停止全部任务失败"
     },
     "members": {
       "leader": "队长",
@@ -451,7 +432,6 @@
       "cancel": "取消"
     },
     "approvals": {
-      "banner_other": "{{count}} 项待审批，请在消息流中处理",
       "needs_confirmation": "需要确认",
       "approve": "批准",
       "reject": "拒绝",
@@ -466,8 +446,6 @@
       "running": "执行中",
       "stop_aria": "停止该任务",
       "stop_failed": "停止任务失败",
-      "reassign_aria": "重新指派",
-      "reassign_placeholder": "重新指派…",
       "reassign_success": "已重新指派给 {{name}}",
       "reassign_failed": "重新指派失败",
       "heading": "进行中的任务",
@@ -493,8 +471,7 @@
       "send": "发送"
     },
     "header": {
-      "rename": "重命名群聊",
-      "squad_fallback": "小队"
+      "rename": "重命名群聊"
     },
     "menu": {
       "members": "成员管理",

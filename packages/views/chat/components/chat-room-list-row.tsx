@@ -2,8 +2,7 @@
 
 import { useState } from "react";
 import { toast } from "sonner";
-import { Ellipsis, Pencil, Trash2 } from "@multica/ui/icons";
-import { IconButton } from "@multica/ui/components/common/icon-button";
+import { Pencil, Trash2 } from "@multica/ui/icons";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -14,17 +13,14 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@multica/ui/components/ui/alert-dialog";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@multica/ui/components/ui/dropdown-menu";
 import { cn } from "@multica/ui/lib/utils";
 import type { ChatRoom, Squad } from "@multica/core/types";
 import { useDeleteChatRoom, useUpdateChatRoom } from "@multica/core/chat/rooms";
+import { DeferredTooltip } from "../../common/deferred-tooltip";
 import {
+  RowActionsMenu,
   RowActionsPointMenu,
+  handleRowActivationKey,
   type RowActionItem,
 } from "../../common/row-actions-menu";
 import {
@@ -52,10 +48,52 @@ function roomPreview(content: string): string {
   return content.replace(/\s+/g, " ").trim().slice(0, 120);
 }
 
+function RoomRowAction({
+  icon,
+  label,
+  onClick,
+  danger,
+}: {
+  icon: React.ReactNode;
+  label: string;
+  onClick: () => void;
+  danger?: boolean;
+}) {
+  return (
+    <DeferredTooltip
+      content={label}
+      trigger={
+        <button
+          type="button"
+          aria-label={label}
+          onPointerDown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          onClick={(e) => {
+            e.stopPropagation();
+            e.preventDefault();
+            onClick();
+          }}
+          className={cn(
+            "inline-flex size-7 items-center justify-center rounded-xs text-muted-foreground transition-colors focus-visible:outline-none",
+            danger
+              ? "hover:bg-destructive/10 hover:text-destructive focus-visible:bg-destructive/10 focus-visible:text-destructive"
+              : "hover:bg-accent hover:text-foreground focus-visible:bg-accent focus-visible:text-foreground",
+          )}
+        >
+          {icon}
+        </button>
+      }
+    />
+  );
+}
+
 /**
- * Sidebar row for a group chat. Mirrors the 1:1 session row (same two-line
- * layout, height, avatar treatment, hover actions and unread counter) so rooms
- * sit inside the normal chat list instead of a separate widget.
+ * Sidebar row for a group chat. Mirrors the 1:1 session row DOM and
+ * interaction model: a focusable div row (so inline rename inputs and menu
+ * triggers are valid descendants), hover icon actions, a compact touch menu
+ * from RowActionsMenu, and the same right-click menu via RowActionsPointMenu.
  */
 export function ChatRoomListRow({
   room,
@@ -71,7 +109,7 @@ export function ChatRoomListRow({
   onSelect: (roomId: string) => void;
   squad?: Squad | null;
   onDeleted?: (roomId: string) => void;
-} & Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, "onSelect" | "type">) {
+} & Omit<React.HTMLAttributes<HTMLDivElement>, "onSelect">) {
   const { t } = useT("chat");
   const locale = useLocale();
   const updateRoom = useUpdateChatRoom(room.id);
@@ -116,38 +154,39 @@ export function ChatRoomListRow({
 
   return (
     <div className={cn("group/row relative", className)}>
-      <button
-        type="button"
+      <div
+        tabIndex={0}
         aria-current={active ? "true" : undefined}
         onClick={() => {
           if (!renaming) onSelect(room.id);
         }}
+        onKeyDown={(e) => {
+          if (renaming) return;
+          handleRowActivationKey(e, () => onSelect(room.id));
+        }}
         onContextMenu={(e) => {
-          if (!shouldOpenRowMenu(e)) return;
+          if (renaming || !shouldOpenRowMenu(e)) return;
           e.preventDefault();
-          setContextMenu({
-            open: true,
-            point: { x: e.clientX, y: e.clientY },
-          });
+          setContextMenu({ open: true, point: { x: e.clientX, y: e.clientY } });
         }}
         className={cn(
-          "relative flex h-14 min-w-0 w-full items-center gap-3 rounded-md px-2 text-left outline-none transition-colors focus-visible:ring-1 focus-visible:ring-ring",
+          "group/row relative flex h-14 min-w-0 cursor-default items-center gap-3 rounded-md px-2 outline-none transition-colors focus-visible:ring-1 focus-visible:ring-ring",
           active ? "bg-accent" : "hover:bg-accent/50",
         )}
         {...props}
       >
         <ChatRoomAvatar room={room} squad={squad} size="lg" />
-        <span className="min-w-0 flex-1">
-          <span className="flex items-center gap-1.5">
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
             {renaming ? (
-              <span className="min-w-0 flex-1">
+              <div className="min-w-0 flex-1">
                 <SessionRenameInput
                   initialValue={room.title}
                   ariaLabel={t(($) => $.room.header.rename)}
                   onSubmit={(value) => void commitRename(value)}
                   onCancel={() => setRenaming(false)}
                 />
-              </span>
+              </div>
             ) : (
               <span
                 className={cn(
@@ -163,9 +202,9 @@ export function ChatRoomListRow({
                 {formatRoomTime(last.created_at, locale)}
               </span>
             )}
-          </span>
-          <span className="mt-0.5 flex items-center gap-2">
-            <span className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-caption">
+          </div>
+          <div className="mt-0.5 flex items-center gap-2">
+            <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-caption">
               {running && (
                 <span
                   role="img"
@@ -191,7 +230,7 @@ export function ChatRoomListRow({
                   {t(($) => $.room.list.no_messages)}
                 </span>
               )}
-            </span>
+            </div>
             {pending > 0 && (
               <span
                 aria-label={pendingLabel}
@@ -210,40 +249,29 @@ export function ChatRoomListRow({
                 {unread > 99 ? "99+" : unread}
               </span>
             )}
-          </span>
-        </span>
-      </button>
-
-      <div className="pointer-events-none absolute inset-y-0 right-1 flex items-center rounded-md bg-gradient-to-l from-accent from-40% to-transparent pl-8 pr-1 opacity-0 transition-opacity group-hover/row:opacity-100 group-focus-within/row:opacity-100 [@media(hover:none)]:opacity-100">
-        <div className="pointer-events-auto">
-          <DropdownMenu>
-            <DropdownMenuTrigger
-              render={
-                <IconButton
-                  variant="ghost"
-                  size="icon-xs"
-                  className="text-muted-foreground"
-                  label={t(($) => $.room.list.actions_aria)}
-                />
-              }
-            >
-              <Ellipsis aria-hidden="true" />
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-auto">
-              <DropdownMenuItem onClick={() => setRenaming(true)}>
-                <Pencil aria-hidden="true" />
-                {t(($) => $.room.list.rename)}
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                variant="destructive"
-                onClick={() => setConfirmDelete(true)}
-              >
-                <Trash2 aria-hidden="true" />
-                {t(($) => $.room.settings.delete)}
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
+          </div>
         </div>
+
+        {!renaming && (
+          <RowActionsMenu
+            label={t(($) => $.room.list.actions_aria)}
+            groups={[rowActions]}
+          />
+        )}
+
+        {!renaming && (
+          <div className="absolute inset-y-0 right-1 hidden items-center gap-0.5 rounded-md bg-gradient-to-l from-accent from-40% to-transparent pl-10 pr-1 [@media(hover:hover)]:group-hover/row:flex [@media(hover:hover)]:group-focus-within/row:flex">
+            {rowActions.map((action) => (
+              <RoomRowAction
+                key={action.key}
+                icon={action.icon}
+                label={action.label}
+                danger={action.danger}
+                onClick={action.onSelect}
+              />
+            ))}
+          </div>
+        )}
       </div>
 
       <RowActionsPointMenu

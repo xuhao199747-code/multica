@@ -326,7 +326,6 @@
     "queue_fallback": "Wakeup"
   },
   "room": {
-    "section_title": "Group chats",
     "new_group_chat": "New group chat",
     "list": {
       "running": "Task running",
@@ -369,27 +368,9 @@
       "loading": "Loading group chat…",
       "not_found": "This group chat doesn't exist or was deleted",
       "back_to_list": "Back to list",
-      "back_aria": "Back to group chat list",
-      "leader_name": "{{name}} (leader)",
-      "project_suffix": "Project: {{name}}",
-      "project_fallback": "Linked project",
-      "stop_all_aria": "Stop all",
-      "stop_all": "Stop all",
       "stop_all_success_one": "Stopped {{count}} task",
       "stop_all_success_other": "Stopped {{count}} tasks",
-      "stop_all_failed": "Failed to stop all tasks",
-      "members_tab": "Members",
-      "members_aria": "Group members",
-      "memories_tab": "Memory",
-      "memories_aria": "Shared room memory",
-      "settings_tab": "Settings",
-      "settings_aria": "Group chat settings",
-      "panel_close": "Close panel"
-    },
-    "panel": {
-      "members": "Group members",
-      "memories": "Shared room memory",
-      "settings": "Group chat settings"
+      "stop_all_failed": "Failed to stop all tasks"
     },
     "members": {
       "leader": "Leader",
@@ -459,8 +440,6 @@
       "cancel": "Cancel"
     },
     "approvals": {
-      "banner_one": "{{count}} pending approval — review it in the message stream",
-      "banner_other": "{{count}} pending approvals — review them in the message stream",
       "needs_confirmation": "Confirmation needed",
       "approve": "Approve",
       "reject": "Reject",
@@ -475,8 +454,6 @@
       "running": "Running",
       "stop_aria": "Stop this task",
       "stop_failed": "Failed to stop task",
-      "reassign_aria": "Reassign",
-      "reassign_placeholder": "Reassign…",
       "reassign_success": "Reassigned to {{name}}",
       "reassign_failed": "Failed to reassign",
       "heading": "Active tasks",
@@ -502,8 +479,7 @@
       "send": "Send"
     },
     "header": {
-      "rename": "Rename group chat",
-      "squad_fallback": "Squad"
+      "rename": "Rename group chat"
     },
     "menu": {
       "members": "Manage members",

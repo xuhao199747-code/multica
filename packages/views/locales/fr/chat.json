@@ -326,7 +326,6 @@
     "queue_fallback": "Réveil"
   },
   "room": {
-    "section_title": "Discussions de groupe",
     "new_group_chat": "Nouvelle discussion de groupe",
     "list": {
       "running": "Tâche en cours",
@@ -369,27 +368,9 @@
       "loading": "Chargement de la discussion de groupe…",
       "not_found": "Cette discussion de groupe n'existe pas ou a été supprimée",
       "back_to_list": "Retour à la liste",
-      "back_aria": "Retour à la liste des discussions de groupe",
-      "leader_name": "{{name}} (chef)",
-      "project_suffix": "Projet : {{name}}",
-      "project_fallback": "Projet lié",
-      "stop_all_aria": "Tout arrêter",
-      "stop_all": "Tout arrêter",
       "stop_all_success_one": "{{count}} tâche arrêtée",
       "stop_all_success_other": "{{count}} tâches arrêtées",
-      "stop_all_failed": "Impossible d'arrêter toutes les tâches",
-      "members_tab": "Membres",
-      "members_aria": "Membres du groupe",
-      "memories_tab": "Mémoire",
-      "memories_aria": "Mémoire partagée du salon",
-      "settings_tab": "Paramètres",
-      "settings_aria": "Paramètres de la discussion de groupe",
-      "panel_close": "Fermer le panneau"
-    },
-    "panel": {
-      "members": "Membres du groupe",
-      "memories": "Mémoire partagée du salon",
-      "settings": "Paramètres de la discussion de groupe"
+      "stop_all_failed": "Impossible d'arrêter toutes les tâches"
     },
     "members": {
       "leader": "Chef",
@@ -459,8 +440,6 @@
       "cancel": "Annuler"
     },
     "approvals": {
-      "banner_one": "{{count}} approbation en attente — à traiter dans le fil des messages",
-      "banner_other": "{{count}} approbations en attente — à traiter dans le fil des messages",
       "needs_confirmation": "Confirmation requise",
       "approve": "Approuver",
       "reject": "Rejeter",
@@ -475,8 +454,6 @@
       "running": "En cours",
       "stop_aria": "Arrêter cette tâche",
       "stop_failed": "Impossible d'arrêter la tâche",
-      "reassign_aria": "Réassigner",
-      "reassign_placeholder": "Réassigner…",
       "reassign_success": "Réassigné à {{name}}",
       "reassign_failed": "Impossible de réassigner",
       "heading": "Tâches actives",
@@ -502,8 +479,7 @@
       "send": "Envoyer"
     },
     "header": {
-      "rename": "Renommer la discussion de groupe",
-      "squad_fallback": "Escadron"
+      "rename": "Renommer la discussion de groupe"
     },
     "menu": {
       "members": "Gérer les membres",

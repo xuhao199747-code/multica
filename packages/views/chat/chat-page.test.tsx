@@ -72,11 +72,13 @@ vi.mock("./components/chat-thread-list", () => ({
     onSelectSession,
     onArchive,
     onNewProjectChat,
+    onSelectRoom,
   }: {
     activeSessionId: string | null;
     onSelectSession: (s: { id: string; agent_id: string }) => void;
     onArchive: (s: { id: string; agent_id: string }) => void;
     onNewProjectChat?: (projectId: string, agent: { id: string; name: string }) => void;
+    onSelectRoom?: (roomId: string) => void;
   }) => (
     <div>
       <button
@@ -84,6 +86,12 @@ vi.mock("./components/chat-thread-list", () => ({
         onClick={() => onSelectSession({ id: "session-9", agent_id: "agent-9" })}
       >
         select-thread
+      </button>
+      <button
+        type="button"
+        onClick={() => onSelectRoom?.("room-1")}
+      >
+        select-room
       </button>
       <button
         type="button"
@@ -119,6 +127,18 @@ vi.mock("./components/chat-session-header", () => ({
       {onArchive && (
         <button type="button" onClick={() => onArchive(session)}>
           archive-from-header
+        </button>
+      )}
+    </div>
+  ),
+}));
+vi.mock("./components/chat-room-view", () => ({
+  ChatRoomView: ({ onBack }: { onBack?: () => void }) => (
+    <div>
+      <span>chat-room-view</span>
+      {onBack && (
+        <button type="button" onClick={onBack}>
+          room-back
         </button>
       )}
     </div>
@@ -580,6 +600,20 @@ describe("ChatPage responsive layout", () => {
     ).not.toBeInTheDocument();
     expect(screen.getByText("chat-input")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Chat" })).toBeInTheDocument();
+  });
+
+  it("returns from an open room to the list on compact layouts", () => {
+    layout.width = FOLD_INNER_PORTRAIT;
+    renderPage("");
+
+    fireEvent.click(screen.getByRole("button", { name: "select-room" }));
+    expect(screen.getByText("chat-room-view")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "select-thread" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "room-back" }));
+
+    expect(screen.getByRole("button", { name: "select-thread" })).toBeInTheDocument();
+    expect(screen.queryByText("chat-room-view")).not.toBeInTheDocument();
   });
 
   it.each([TABLET, FOLD_INNER_LANDSCAPE])("keeps both panes at %spx", (width) => {

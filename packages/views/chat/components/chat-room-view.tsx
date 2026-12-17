@@ -742,7 +742,7 @@ export function ChatRoomView({
       >
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
-            <DialogTitle>{t(($) => $.room.panel.members)}</DialogTitle>
+            <DialogTitle>{t(($) => $.room.menu.members)}</DialogTitle>
             <DialogDescription>{t(($) => $.room.members.sync_hint)}</DialogDescription>
           </DialogHeader>
           <div className="max-h-[55vh] space-y-2 overflow-y-auto pr-1">
@@ -861,7 +861,7 @@ export function ChatRoomView({
       >
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
-            <DialogTitle>{t(($) => $.room.panel.memories)}</DialogTitle>
+            <DialogTitle>{t(($) => $.room.menu.memories)}</DialogTitle>
             <DialogDescription>
               {t(($) => $.room.memories.count, {
                 count: memories.length,
@@ -1021,9 +1021,9 @@ export function ChatRoomView({
       >
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
-            <DialogTitle>{t(($) => $.room.panel.settings)}</DialogTitle>
+            <DialogTitle>{t(($) => $.room.menu.settings)}</DialogTitle>
             <DialogDescription className="sr-only">
-              {t(($) => $.room.panel.settings)}
+              {t(($) => $.room.menu.settings)}
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3">
@@ -1384,7 +1384,7 @@ function RoomMessageRow({
       </div>
       <div
         className={cn(
-          "max-w-[85%] whitespace-pre-wrap break-words rounded-2xl px-3.5 py-2 text-body",
+          "max-w-[80%] whitespace-pre-wrap break-words rounded-2xl px-3.5 py-2 text-body",
           isMember ? "bg-muted" : "border border-surface-border bg-surface-raised",
         )}
       >

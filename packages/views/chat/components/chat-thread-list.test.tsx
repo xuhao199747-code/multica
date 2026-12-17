@@ -497,6 +497,40 @@ describe("ChatThreadList project groups", () => {
     expect(screen.queryByText("Group chats")).not.toBeInTheDocument();
   });
 
+  it("collapses mixed room + session history with the shared toggle", () => {
+    const rooms = Array.from({ length: 7 }, (_, index) =>
+      ({
+        id: `room-history-${index}`,
+        workspace_id: "ws-1",
+        squad_id: "squad-1",
+        project_id: null,
+        creator_id: "user-1",
+        lead_agent_id: "agent-lead",
+        title: `历史群聊 ${index}`,
+        instructions: "",
+        status: "active",
+        next_sequence: 0,
+        last_read_sequence: 0,
+        unread_count: 0,
+        pending_approvals: 0,
+        active_tasks: 0,
+        created_at: new Date(0).toISOString(),
+        updated_at: new Date(index * 1000).toISOString(),
+      }) as unknown as import("@multica/core/types").ChatRoom,
+    );
+    renderList(null, {
+      renderedSessions: [sessions[0]!],
+      rooms,
+    });
+    const toggle = screen.getByRole("button", { name: /Show 2 more/ });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("历史群聊 0")).not.toBeInTheDocument();
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("历史群聊 0")).toBeInTheDocument();
+    expect(screen.getByText("历史群聊 6")).toBeInTheDocument();
+  });
+
   it("offers a new group chat in the project menu and opens it for that project", () => {
     const { onNewProjectGroupChat } = renderList(null, {
       renderedSessions: [],
@@ -538,9 +572,14 @@ describe("ChatThreadList project groups", () => {
       "aria-expanded",
       "true",
     );
-    const roomButton = screen.getByText("项目群聊").closest("button")!;
-    expect(roomButton).toHaveAttribute("data-chat-project-room", "room-1");
-    fireEvent.click(roomButton);
+    const roomRow = screen.getByText("项目群聊").closest("[data-chat-project-room]")!;
+    expect(roomRow).toHaveAttribute("data-chat-project-room", "room-1");
+    expect(roomRow).toHaveAttribute("tabindex", "0");
+    expect(roomRow).toHaveAttribute("aria-current", "true");
+    fireEvent.click(roomRow);
+    expect(onSelectRoom).toHaveBeenCalledWith("room-1");
+    onSelectRoom.mockClear();
+    fireEvent.keyDown(roomRow, { key: "Enter" });
     expect(onSelectRoom).toHaveBeenCalledWith("room-1");
   });
 
@@ -579,7 +618,7 @@ describe("ChatThreadList project groups", () => {
       archived_at: null,
       archived_by: null,
     } as unknown as import("@multica/core/types").Squad;
-    const { onRoomDeleted } = renderList(null, {
+    const { onSelectRoom, onRoomDeleted } = renderList(null, {
       renderedSessions: [],
       projects: [projects[2]!],
       rooms: [room],
@@ -594,7 +633,7 @@ describe("ChatThreadList project groups", () => {
     expect(badges[0]).toHaveAttribute("data-chat-room-badge");
 
     // Right-click uses the same row menu as 1:1 chats.
-    fireEvent.contextMenu(screen.getByText("项目群聊").closest("button")!, {
+    fireEvent.contextMenu(screen.getByText("项目群聊").closest("[data-chat-project-room]")!, {
       clientX: 40,
       clientY: 40,
     });
@@ -604,6 +643,7 @@ describe("ChatThreadList project groups", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Group chat actions" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "Rename" }));
+    expect(onSelectRoom).not.toHaveBeenCalled();
     const renameInput = screen.getByLabelText("Rename group chat");
     fireEvent.change(renameInput, { target: { value: "改后的群聊" } });
     fireEvent.keyDown(renameInput, { key: "Enter" });

@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlarmClock,
@@ -71,6 +71,7 @@ import { useLocale, useT } from "../../i18n";
 import { ProjectMenu } from "../../projects/components/project-row-actions";
 import { getProjectFoldersExtension, useProjectFolders } from "../../extensions";
 import {
+  HistoryItemsList,
   SESSION_LIST_COLLAPSE_AFTER,
   SESSION_LIST_VIRTUALIZE_AFTER,
   SessionHistoryList,
@@ -197,7 +198,6 @@ export function ChatThreadList({
   const wsId = useWorkspaceId();
   const projectPickerUserId = useAuthStore((s) => s.user?.id);
   const [projectPickerId, setProjectPickerId] = useState<string | null>(null);
-  const [expandedHistoryKeys, setExpandedHistoryKeys] = useState<string[]>([]);
   // Null-safe slug (not useWorkspacePaths, which throws): the list renders in
   // tests outside a workspace route; without a slug the web modifier-click
   // affordance simply stays off.
@@ -1037,19 +1037,12 @@ export function ChatThreadList({
   };
 
   const renderMixedRoomList = (
-    key: string,
     listSessions: ChatSession[],
     listRooms: ChatRoom[],
     alwaysVisibleId: string | null,
     projectId?: string,
   ) => {
-    type MixedEntry = {
-      key: string;
-      pinned: boolean;
-      timestamp: number;
-      node: React.ReactNode;
-    };
-    const entries: MixedEntry[] = [
+    const entries = [
       ...listSessions.map((session) => ({
         key: `session:${session.id}`,
         pinned: !!session.pinned,
@@ -1078,46 +1071,16 @@ export function ChatThreadList({
     entries.sort(
       (a, b) => Number(b.pinned) - Number(a.pinned) || b.timestamp - a.timestamp,
     );
-    const unpinned = entries.filter((entry) => !entry.pinned);
-    const canCollapse = unpinned.length > SESSION_LIST_COLLAPSE_AFTER;
-    const expanded = expandedHistoryKeys.includes(key);
-    const visible = (() => {
-      if (!canCollapse || expanded) return entries;
-      const visibleKeys = new Set(
-        entries.filter((entry) => entry.pinned).map((entry) => entry.key),
-      );
-      for (const entry of unpinned.slice(0, SESSION_LIST_COLLAPSE_AFTER)) {
-        visibleKeys.add(entry.key);
-      }
-      if (alwaysVisibleId) visibleKeys.add(`session:${alwaysVisibleId}`);
-      if (activeRoomId) visibleKeys.add(`room:${activeRoomId}`);
-      return entries.filter((entry) => visibleKeys.has(entry.key));
-    })();
-    const hiddenCount = entries.length - visible.length;
     return (
-      <>
-        {visible.map((entry) => (
-          <Fragment key={entry.key}>{entry.node}</Fragment>
-        ))}
-        {canCollapse && (
-          <button
-            type="button"
-            aria-expanded={expanded}
-            onClick={() =>
-              setExpandedHistoryKeys((current) =>
-                expanded
-                  ? current.filter((item) => item !== key)
-                  : [...current, key],
-              )
-            }
-            className="flex w-full items-center justify-center gap-1 rounded-md px-2 py-1 text-center text-caption font-medium text-faint-foreground outline-none transition-colors hover:bg-accent/50 hover:text-muted-foreground focus-visible:ring-1 focus-visible:ring-ring"
-          >
-            {expanded
-              ? t(($) => $.list.show_less)
-              : t(($) => $.list.show_more, { count: hiddenCount })}
-          </button>
-        )}
-      </>
+      <HistoryItemsList
+        items={entries}
+        collapseAfter={SESSION_LIST_COLLAPSE_AFTER}
+        alwaysVisibleKeys={[
+          alwaysVisibleId ? `session:${alwaysVisibleId}` : null,
+          activeRoomId ? `room:${activeRoomId}` : null,
+        ]}
+        scrollable={entries.length > SESSION_LIST_VIRTUALIZE_AFTER}
+      />
     );
   };
 
@@ -1312,7 +1275,6 @@ export function ChatThreadList({
         {!collapsed && projectRooms.length > 0 && (
           <div data-chat-project-rooms={project.id}>
             {renderMixedRoomList(
-              `project:${project.id}`,
               projectSessions,
               projectRooms,
               activeSessionId,
@@ -1553,7 +1515,6 @@ export function ChatThreadList({
           {!historyCollapsed && ungroupedRooms.length > 0 && (
             <div data-chat-history-rooms="">
               {renderMixedRoomList(
-                "history",
                 ungroupedSessions,
                 ungroupedRooms,
                 activeSessionId,

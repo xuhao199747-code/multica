@@ -326,7 +326,6 @@
     "queue_fallback": "Recordatorio"
   },
   "room": {
-    "section_title": "Chats grupales",
     "new_group_chat": "Nuevo chat grupal",
     "list": {
       "running": "Tarea en ejecución",
@@ -369,27 +368,9 @@
       "loading": "Cargando chat grupal…",
       "not_found": "Este chat grupal no existe o fue eliminado",
       "back_to_list": "Volver a la lista",
-      "back_aria": "Volver a la lista de chats grupales",
-      "leader_name": "{{name}} (líder)",
-      "project_suffix": "Proyecto: {{name}}",
-      "project_fallback": "Proyecto vinculado",
-      "stop_all_aria": "Detener todo",
-      "stop_all": "Detener todo",
       "stop_all_success_one": "{{count}} tarea detenida",
       "stop_all_success_other": "{{count}} tareas detenidas",
-      "stop_all_failed": "No se pudieron detener todas las tareas",
-      "members_tab": "Miembros",
-      "members_aria": "Miembros del grupo",
-      "memories_tab": "Memoria",
-      "memories_aria": "Memoria compartida de la sala",
-      "settings_tab": "Ajustes",
-      "settings_aria": "Ajustes del chat grupal",
-      "panel_close": "Cerrar panel"
-    },
-    "panel": {
-      "members": "Miembros del grupo",
-      "memories": "Memoria compartida de la sala",
-      "settings": "Ajustes del chat grupal"
+      "stop_all_failed": "No se pudieron detener todas las tareas"
     },
     "members": {
       "leader": "Líder",
@@ -459,8 +440,6 @@
       "cancel": "Cancelar"
     },
     "approvals": {
-      "banner_one": "{{count}} aprobación pendiente — revísala en el hilo de mensajes",
-      "banner_other": "{{count}} aprobaciones pendientes — revísalas en el hilo de mensajes",
       "needs_confirmation": "Se requiere confirmación",
       "approve": "Aprobar",
       "reject": "Rechazar",
@@ -475,8 +454,6 @@
       "running": "En ejecución",
       "stop_aria": "Detener esta tarea",
       "stop_failed": "No se pudo detener la tarea",
-      "reassign_aria": "Reasignar",
-      "reassign_placeholder": "Reasignar…",
       "reassign_success": "Reasignado a {{name}}",
       "reassign_failed": "No se pudo reasignar",
       "heading": "Tareas activas",
@@ -502,8 +479,7 @@
       "send": "Enviar"
     },
     "header": {
-      "rename": "Cambiar nombre del chat grupal",
-      "squad_fallback": "Escuadrón"
+      "rename": "Cambiar nombre del chat grupal"
     },
     "menu": {
       "members": "Gestionar miembros",
