@@ -440,8 +440,8 @@ describe("ChatRoomView", () => {
       await screen.findByRole("menuitem", { name: "图片或文件" }),
     ).toBeInTheDocument();
     expect(
-      screen.queryByRole("menuitem", { name: /项目上下文/ }),
-    ).not.toBeInTheDocument();
+      screen.getByRole("menuitem", { name: /项目上下文/ }),
+    ).toBeInTheDocument();
     fireEvent.keyDown(document, { key: "Escape" });
 
     // Manually typed @member / @all text is sent verbatim for server routing.
@@ -452,6 +452,38 @@ describe("ChatRoomView", () => {
         content: "@成员乙 请看下接口 @all",
         replyToMessageId: undefined,
         attachmentIds: undefined,
+      }),
+    );
+  });
+
+  it("switches and clears the group room's linked project from the plus menu", async () => {
+    state.room = makeRoom({ project_id: "project-1" });
+    const projectList = [
+      { id: "project-1", title: "企业官网" },
+      { id: "project-2", title: "官网二期" },
+    ] as unknown as Project[];
+    renderRoom({ projects: projectList });
+    await screen.findByText("产品小队");
+
+    fireEvent.click(screen.getByRole("button", { name: "添加" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /项目上下文/ }));
+    const current = await screen.findByRole("menuitem", { name: /企业官网/ });
+    expect(current.querySelector(".ml-auto")).not.toBeNull();
+    fireEvent.click(screen.getByRole("menuitem", { name: /官网二期/ }));
+    await waitFor(() =>
+      expect(mocks.updateRoom).toHaveBeenCalledWith({
+        project_id: "project-2",
+        clear_project: false,
+      }),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "添加" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /项目上下文/ }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "移除项目上下文" }));
+    await waitFor(() =>
+      expect(mocks.updateRoom).toHaveBeenCalledWith({
+        project_id: null,
+        clear_project: true,
       }),
     );
   });

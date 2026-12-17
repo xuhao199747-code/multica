@@ -463,7 +463,7 @@
       "queued_hint": "Procesando el mensaje anterior, te respondo en un momento…"
     },
     "messages": {
-      "empty": "Aún no hay mensajes. Un mensaje normal lo recibe primero el líder; usa @ para llamar a un miembro o @all para despertar a todos.",
+      "empty": "Aún no hay mensajes. Saluda al grupo.",
       "you": "Tú",
       "leader": "Líder",
       "kind_assignment": "Asignación",

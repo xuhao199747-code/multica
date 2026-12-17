@@ -463,7 +463,7 @@
       "queued_hint": "Je traite le message précédent, je te réponds tout de suite…"
     },
     "messages": {
-      "empty": "Aucun message pour l'instant. Un message simple est d'abord reçu par le chef ; utilisez @ pour appeler un membre, ou @all pour réveiller tout le monde.",
+      "empty": "Aucun message pour l'instant. Dites bonjour au groupe.",
       "you": "Vous",
       "leader": "Chef",
       "kind_assignment": "Affectation",

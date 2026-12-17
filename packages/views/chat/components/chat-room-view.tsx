@@ -531,6 +531,19 @@ export function ChatRoomView({
     }
   };
 
+  const handleProjectChange = async (projectId: string | null) => {
+    if ((room?.project_id ?? null) === projectId) return;
+    try {
+      await updateRoom.mutateAsync({
+        project_id: projectId,
+        clear_project: !projectId,
+      });
+      setSettingsProjectId(projectId ?? "");
+    } catch (err) {
+      toastError(err, t(($) => $.room.settings.save_failed));
+    }
+  };
+
   const handleStopAll = async () => {
     try {
       const res = await taskControls.stopAll.mutateAsync();
@@ -935,6 +948,9 @@ export function ChatRoomView({
                 <div className="flex items-center gap-1">
                   <ChatAddMenu
                     onSelectFile={(file) => void handleUpload(file)}
+                    projects={projects}
+                    projectId={room.project_id ?? null}
+                    onSelectProject={(projectId) => void handleProjectChange(projectId)}
                   />
                 </div>
                 <Button

@@ -463,7 +463,7 @@
       "queued_hint": "Handling the previous message — I'll reply shortly…"
     },
     "messages": {
-      "empty": "No messages yet. A plain message goes to the leader first; use @ to call one member, or @all to wake everyone.",
+      "empty": "No messages yet. Say hello to the group.",
       "you": "You",
       "leader": "Leader",
       "kind_assignment": "Assignment",

@@ -463,7 +463,7 @@
       "queued_hint": "Processando a mensagem anterior, já te respondo…"
     },
     "messages": {
-      "empty": "Nenhuma mensagem ainda. Uma mensagem simples vai primeiro para o líder; use @ para chamar um membro ou @all para acordar todos.",
+      "empty": "Nenhuma mensagem ainda. Diga olá para o grupo.",
       "you": "Você",
       "leader": "Líder",
       "kind_assignment": "Atribuição",
