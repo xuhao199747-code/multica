@@ -156,3 +156,32 @@ func TestMatchRoomPlainNameCalloutsConservative(t *testing.T) {
 		}
 	}
 }
+
+func TestAmbiguousShortAliasesAreNotSelected(t *testing.T) {
+	infos := []roomMemberInfo{
+		testRoomMemberInfo("11111111-1111-1111-1111-111111111111", "研发-前端", "", ""),
+		testRoomMemberInfo("22222222-2222-2222-2222-222222222222", "研发-后端", "", ""),
+		testRoomMemberInfo("33333333-3333-3333-3333-333333333333", "设计-视觉", "", ""),
+	}
+	// Duplicate short alias "研发" must not select both members or guess one.
+	if targets, _ := matchRoomMentions("@研发 你来看下", infos); len(targets) != 0 {
+		t.Fatalf("@研发 ambiguous alias selected %+v, want none", targets)
+	}
+	if targets := matchRoomPlainNameCallouts("研发，你来看下", infos); len(targets) != 0 {
+		t.Fatalf("plain 研发 ambiguous alias selected %+v, want none", targets)
+	}
+	// Unique full names still resolve exactly one member.
+	targets, _ := matchRoomMentions("@研发-前端 你来看下", infos)
+	if len(targets) != 1 || uuidToString(targets[0].Member.AgentID) != "11111111-1111-1111-1111-111111111111" {
+		t.Fatalf("@研发-前端 targets = %+v, want only 研发-前端", targets)
+	}
+	plain := matchRoomPlainNameCallouts("研发-后端，你来看下", infos)
+	if len(plain) != 1 || uuidToString(plain[0].Member.AgentID) != "22222222-2222-2222-2222-222222222222" {
+		t.Fatalf("plain 研发-后端 targets = %+v, want only 研发-后端", plain)
+	}
+	// Unique alias stays usable.
+	targets, _ = matchRoomMentions("@设计 你来看下", infos)
+	if len(targets) != 1 || uuidToString(targets[0].Member.AgentID) != "33333333-3333-3333-3333-333333333333" {
+		t.Fatalf("@设计 targets = %+v, want only 设计-视觉", targets)
+	}
+}

@@ -89,6 +89,42 @@ func roomLeaderInfo(infos []roomMemberInfo, room db.ChatRoom) (roomMemberInfo, b
 // @Name tokens) and @all/@everyone/@全体. Plain name matching keeps the
 // existing behavior (case-insensitive substring) so the UI composer's plain
 // "@名字" text works without special markup.
+type roomNameCandidate struct {
+	info roomMemberInfo
+	name string
+}
+
+// roomNameCandidates returns unambiguous name/alias candidates for each
+// member. If a short alias (e.g. "研发" from both "研发-前端" and "研发-后端")
+// or full name is shared by more than one member, it is dropped entirely so
+// conservative matching never selects multiple members or guesses.
+func roomNameCandidates(infos []roomMemberInfo) []roomNameCandidate {
+	counts := map[string]map[string]bool{}
+	for _, info := range infos {
+		for _, name := range roomMemberNameCandidates(info.Agent) {
+			key := strings.ToLower(strings.TrimSpace(name))
+			if key == "" {
+				continue
+			}
+			if counts[key] == nil {
+				counts[key] = map[string]bool{}
+			}
+			counts[key][uuidToString(info.Member.AgentID)] = true
+		}
+	}
+	var out []roomNameCandidate
+	for _, info := range infos {
+		for _, name := range roomMemberNameCandidates(info.Agent) {
+			key := strings.ToLower(strings.TrimSpace(name))
+			if key == "" || len(counts[key]) > 1 {
+				continue
+			}
+			out = append(out, roomNameCandidate{info: info, name: name})
+		}
+	}
+	return out
+}
+
 func matchRoomMentions(content string, infos []roomMemberInfo) (targets []roomMemberInfo, all bool) {
 	if containsRoomAllMention(content) {
 		return append([]roomMemberInfo(nil), infos...), true
@@ -105,16 +141,7 @@ func matchRoomMentions(content string, infos []roomMemberInfo) (targets []roomMe
 	// shorter member name cannot be accidentally matched inside a longer one.
 	// Accepts both full roster names and the short prefix before a role suffix
 	// (e.g. "@葛力姆乔" for "葛力姆乔-研发").
-	type nameCandidate struct {
-		info roomMemberInfo
-		name string
-	}
-	var candidates []nameCandidate
-	for _, info := range infos {
-		for _, candidate := range roomMemberNameCandidates(info.Agent) {
-			candidates = append(candidates, nameCandidate{info: info, name: candidate})
-		}
-	}
+	candidates := roomNameCandidates(infos)
 	sort.SliceStable(candidates, func(i, j int) bool {
 		return len([]rune(candidates[i].name)) > len([]rune(candidates[j].name))
 	})
@@ -370,16 +397,12 @@ func deterministicRoomKeywordTargets(infos []roomMemberInfo, room db.ChatRoom, m
 }
 
 func (h *Handler) roomHasActiveRouteTask(ctx context.Context, roomID pgtype.UUID) bool {
-	tasks, err := h.Queries.ListChatRoomTasks(ctx, roomID, 100)
+	exists, err := h.Queries.HasActiveChatRoomTaskByKind(ctx, roomID, service.ChatRoomInternalKindRoute)
 	if err != nil {
-		return false
+		slog.Warn("chat room route: active route lookup failed", "room_id", uuidToString(roomID), "error", err)
+		return true // conservative: avoid stacking a second hidden route on lookup errors
 	}
-	for _, t := range tasks {
-		if t.Kind == service.ChatRoomInternalKindRoute && (t.State == "queued" || t.State == "running") {
-			return true
-		}
-	}
-	return false
+	return exists
 }
 
 // roomLeaderSupportsRouting reports whether the leader runtime can execute the
@@ -429,22 +452,16 @@ func isRoomCalloutSuffixCue(r rune) bool {
 // callout boundary or is preceded by a summoning cue and followed by a
 // boundary/call cue; prose mentions such as "这件事冬狮郎已经做过了" are ignored.
 func matchRoomPlainNameCallouts(content string, infos []roomMemberInfo) []roomMemberInfo {
-	type candidate struct {
-		info roomMemberInfo
-		name string
-	}
 	lower := strings.ToLower(content)
 	type span struct{ start, end int }
 	var used []span
 	matched := map[string]bool{}
-	var candidates []candidate
-	for _, info := range infos {
-		for _, name := range roomMemberNameCandidates(info.Agent) {
-			if len([]rune(name)) < 2 {
-				continue
-			}
-			candidates = append(candidates, candidate{info: info, name: strings.ToLower(name)})
+	var candidates []roomNameCandidate
+	for _, cand := range roomNameCandidates(infos) {
+		if len([]rune(cand.name)) < 2 {
+			continue
 		}
+		candidates = append(candidates, roomNameCandidate{info: cand.info, name: strings.ToLower(cand.name)})
 	}
 	sort.SliceStable(candidates, func(i, j int) bool {
 		return len([]rune(candidates[i].name)) > len([]rune(candidates[j].name))

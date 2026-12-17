@@ -143,14 +143,21 @@ func TestBuildChatRoomPromptBindsEachMembersOwnIdentity(t *testing.T) {
 			Instruction: "报一下名字和职责", RoomLeadAgentID: "lead-1", MemoryLimit: 32,
 			Members: members,
 		}}, promptOpts{})
+		identityIdx := strings.Index(out, "你是群里的「"+self.Name+"」")
+		genericIdx := strings.Index(out, "You are running as an agent member")
+		if identityIdx < 0 || genericIdx < 0 || identityIdx > genericIdx {
+			t.Errorf("%s identity binding must appear at the very beginning of prompt", self.Name)
+		}
 		for _, want := range []string{
 			"你是群里的「" + self.Name + "」",
 			"Agent ID: " + self.AgentID,
 			"本群身份：" + roleLabel,
 			"职责：" + self.Description,
-			"成员名单里只有你自己是「" + self.Name + "」",
+			"成员名单（roster）里只有你自己是你「" + self.Name + "」",
 			"禁止自称、扮演或冒充其他成员",
 			"禁止替其他成员报到或作答",
+			"回复落款/自我介绍必须用你自己的名字与角色",
+			"回应群内点名时只用自己的身份",
 			"- 山本-指挥（队长；职责：负责统筹协调） [leader]",
 			"[你/当前成员]",
 		} {

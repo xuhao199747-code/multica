@@ -109,6 +109,10 @@ func buildLegacyChatRoomPrompt(room db.ChatRoom, ctxRoom *ChatRoomRunContext, rt
 		selfDescription = "职责未填写"
 	}
 	var b strings.Builder
+	// Bind the current member's own identity at the very top for legacy
+	// runtimes too (e.g. company 0.13.0).
+	fmt.Fprintf(&b, "你是群里的「%s」（Agent ID: %s；本群身份：%s；职责：%s）。\n", selfName, selfID, role, selfDescription)
+	fmt.Fprintf(&b, "成员名单（roster）里只有你自己是你「%s」，其他名字都是别的成员。禁止自称、扮演或冒充其他成员，禁止替其他成员报到或作答；回复落款/自我介绍必须用你自己的名字与角色（「%s」/「%s」），回应群内点名时只用自己的身份。\n", selfName, selfName, role)
 	b.WriteString("你正在 Multica 的群聊房间里，是大王和团队一起聊天。像平时群里聊天一样自然回应就好；你最后说的话会自动发送到群里。\n")
 	b.WriteString("当前运行时可能不支持群聊专用命令，不要调用 `multica room` 命令，直接用文字回复即可。\n")
 	b.WriteString("回复风格：像群成员一样自然、简短。简单问题、寒暄、确认 1–2 句直接回答；调研、方案等复杂内容才按需要分点说明，先给结论再展开。不要用“收到，结果如下”式汇报腔，也不要提任何内部调度/元数据；不要复述工具调用过程。\n")
@@ -124,8 +128,6 @@ func buildLegacyChatRoomPrompt(room db.ChatRoom, ctxRoom *ChatRoomRunContext, rt
 	if strings.TrimSpace(room.Instructions) != "" {
 		fmt.Fprintf(&b, "群聊说明 / 额外规则：%s\n", strings.TrimSpace(room.Instructions))
 	}
-	fmt.Fprintf(&b, "你是群里的「%s」（Agent ID: %s；本群身份：%s；职责：%s）\n", selfName, selfID, role, selfDescription)
-	fmt.Fprintf(&b, "成员名单里只有你自己是「%s」，其他名字都是别的成员。禁止自称、扮演或冒充其他成员，禁止替其他成员报到或作答；自我介绍、被点名回应或落款时只能使用你自己的名字「%s」和身份「%s」。\n", selfName, selfName, role)
 	if len(ctxRoom.Members) > 0 {
 		b.WriteString("群成员（只有标注 [你/当前成员] 的那一项是你自己；[队长] 是队长）：\n")
 		for _, m := range ctxRoom.Members {
@@ -135,7 +137,7 @@ func buildLegacyChatRoomPrompt(room db.ChatRoom, ctxRoom *ChatRoomRunContext, rt
 			}
 			marker := ""
 			if m.AgentID == ctxRoom.RoomLeadAgentID {
-				marker += " [队长]"
+				marker += " [leader/队长]"
 			}
 			if m.AgentID == selfID {
 				marker += " [你/当前成员]"

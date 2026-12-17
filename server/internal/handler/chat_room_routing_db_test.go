@@ -852,8 +852,10 @@ func TestChatRoomDB_RoomClaimPromptBindsEachMembersOwnIdentity(t *testing.T) {
 					"Agent ID: " + selfID,
 					"本群身份：" + selfRole,
 					"职责：" + descriptions[selfID],
-					"成员名单里只有你自己是「" + selfName + "」",
+					"成员名单（roster）里只有你自己是你「" + selfName + "」",
 					"禁止自称、扮演或冒充其他成员",
+					"回复落款/自我介绍必须用你自己的名字与角色",
+					"回应群内点名时只用自己的身份",
 				} {
 					if !strings.Contains(prompt, want) {
 						t.Fatalf("%s prompt missing identity %q\n--- prompt ---\n%s", selfName, want, prompt)
