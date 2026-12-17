@@ -17,14 +17,14 @@ import (
 
 const chatRoomColumns = `
 	id, workspace_id, project_id, squad_id, creator_id, lead_agent_id,
-	title, instructions, status, next_sequence, last_read_sequence, pinned_at,
+	title, instructions, status, next_sequence, last_read_sequence, memory_reviewed_through, pinned_at,
 	created_at, updated_at`
 
 func scanChatRoom(row pgx.Row) (ChatRoom, error) {
 	var r ChatRoom
 	err := row.Scan(
 		&r.ID, &r.WorkspaceID, &r.ProjectID, &r.SquadID, &r.CreatorID, &r.LeadAgentID,
-		&r.Title, &r.Instructions, &r.Status, &r.NextSequence, &r.LastReadSequence, &r.PinnedAt,
+		&r.Title, &r.Instructions, &r.Status, &r.NextSequence, &r.LastReadSequence, &r.MemoryReviewedThrough, &r.PinnedAt,
 		&r.CreatedAt, &r.UpdatedAt,
 	)
 	return r, err
@@ -73,7 +73,7 @@ func (q *Queries) ListChatRoomsByCreator(ctx context.Context, workspaceID, creat
 	rows, err := q.db.Query(ctx, `
 		SELECT chat_room.id, chat_room.workspace_id, chat_room.project_id, chat_room.squad_id,
 		       chat_room.creator_id, chat_room.lead_agent_id, chat_room.title, chat_room.instructions,
-		       chat_room.status, chat_room.next_sequence, chat_room.last_read_sequence, chat_room.pinned_at,
+		       chat_room.status, chat_room.next_sequence, chat_room.last_read_sequence, chat_room.memory_reviewed_through, chat_room.pinned_at,
 		       chat_room.created_at, chat_room.updated_at,
 		       COALESCE(lm.content, ''),
 		       COALESCE(lm.sender_type, ''),
@@ -105,7 +105,7 @@ func (q *Queries) ListChatRoomsByCreator(ctx context.Context, workspaceID, creat
 		var r ChatRoomListRow
 		if err := rows.Scan(
 			&r.ID, &r.WorkspaceID, &r.ProjectID, &r.SquadID, &r.CreatorID, &r.LeadAgentID,
-			&r.Title, &r.Instructions, &r.Status, &r.NextSequence, &r.LastReadSequence, &r.PinnedAt,
+			&r.Title, &r.Instructions, &r.Status, &r.NextSequence, &r.LastReadSequence, &r.MemoryReviewedThrough, &r.PinnedAt,
 			&r.CreatedAt, &r.UpdatedAt,
 			&r.LastMessageContent, &r.LastMessageSenderType, &r.LastMessageSenderID, &r.LastMessageAt,
 			&r.MemberCount, &r.PendingApprovalCount, &r.ActiveTaskCount,
@@ -751,11 +751,11 @@ func (q *Queries) CountPendingChatRoomApprovals(ctx context.Context, roomID pgty
 // ---- Memories ----
 
 const chatRoomMemoryColumns = `
-	id, room_id, text, origin, protected, source_turn_id, version, created_at, updated_at`
+	id, room_id, text, origin, protected, layer, source_turn_id, version, created_at, updated_at`
 
 func scanChatRoomMemory(row pgx.Row) (ChatRoomMemory, error) {
 	var m ChatRoomMemory
-	err := row.Scan(&m.ID, &m.RoomID, &m.Text, &m.Origin, &m.Protected, &m.SourceTurnID,
+	err := row.Scan(&m.ID, &m.RoomID, &m.Text, &m.Origin, &m.Protected, &m.Layer, &m.SourceTurnID,
 		&m.Version, &m.CreatedAt, &m.UpdatedAt)
 	return m, err
 }
@@ -784,6 +784,7 @@ type CreateChatRoomMemoryParams struct {
 	Text         string
 	Origin       string
 	Protected    bool
+	Layer        string
 	SourceTurnID pgtype.UUID
 }
 
@@ -791,17 +792,23 @@ func (q *Queries) CreateChatRoomMemory(ctx context.Context, arg CreateChatRoomMe
 	if arg.Origin == "" {
 		arg.Origin = "automatic"
 	}
+	if arg.Layer == "" {
+		arg.Layer = "essential"
+	}
+	if arg.Origin == "manual" || arg.Protected {
+		arg.Layer = "essential"
+	}
 	return scanChatRoomMemory(q.db.QueryRow(ctx, `
-		INSERT INTO chat_room_memory (id, room_id, text, origin, protected, source_turn_id)
-		VALUES ($1,$2,$3,$4,$5,$6)
+		INSERT INTO chat_room_memory (id, room_id, text, origin, protected, layer, source_turn_id)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)
 		RETURNING `+chatRoomMemoryColumns,
-		arg.ID, arg.RoomID, arg.Text, arg.Origin, arg.Protected, arg.SourceTurnID))
+		arg.ID, arg.RoomID, arg.Text, arg.Origin, arg.Protected, arg.Layer, arg.SourceTurnID))
 }
 
 func (q *Queries) UpdateChatRoomMemoryManual(ctx context.Context, id, roomID pgtype.UUID, text string) (ChatRoomMemory, error) {
 	return scanChatRoomMemory(q.db.QueryRow(ctx, `
 		UPDATE chat_room_memory
-		SET text = $3, origin = 'manual', protected = true, version = version + 1, updated_at = now()
+		SET text = $3, origin = 'manual', protected = true, layer = 'essential', version = version + 1, updated_at = now()
 		WHERE id = $1 AND room_id = $2
 		RETURNING `+chatRoomMemoryColumns, id, roomID, text))
 }
@@ -810,8 +817,8 @@ func (q *Queries) UpdateChatRoomMemoryManual(ctx context.Context, id, roomID pgt
 func (q *Queries) UpdateChatRoomMemoryAutomatic(ctx context.Context, id, roomID pgtype.UUID, text string) (ChatRoomMemory, error) {
 	return scanChatRoomMemory(q.db.QueryRow(ctx, `
 		UPDATE chat_room_memory
-		SET text = $3, origin = 'automatic', version = version + 1, updated_at = now()
-		WHERE id = $1 AND room_id = $2 AND NOT protected
+		SET text = $3, version = version + 1, updated_at = now()
+		WHERE id = $1 AND room_id = $2 AND origin = 'automatic' AND NOT protected
 		RETURNING `+chatRoomMemoryColumns, id, roomID, text))
 }
 
@@ -821,7 +828,42 @@ func (q *Queries) DeleteChatRoomMemory(ctx context.Context, id, roomID pgtype.UU
 }
 
 func (q *Queries) DeleteChatRoomMemoryAutomatic(ctx context.Context, id, roomID pgtype.UUID) error {
-	_, err := q.db.Exec(ctx, `DELETE FROM chat_room_memory WHERE id = $1 AND room_id = $2 AND NOT protected`, id, roomID)
+	_, err := q.db.Exec(ctx, `DELETE FROM chat_room_memory WHERE id = $1 AND room_id = $2 AND origin = 'automatic' AND NOT protected`, id, roomID)
+	return err
+}
+
+// UpdateChatRoomMemoryLayerAutomatic changes only the layer of an automatic,
+// unprotected memory; content, version and updated_at are intentionally left
+// untouched so deterministic ordering stays stable.
+func (q *Queries) UpdateChatRoomMemoryLayerAutomatic(ctx context.Context, id, roomID pgtype.UUID, layer string) (bool, error) {
+	tag, err := q.db.Exec(ctx, `
+		UPDATE chat_room_memory SET layer = $3
+		WHERE id = $1 AND room_id = $2 AND origin = 'automatic' AND NOT protected AND layer <> $3`,
+		id, roomID, layer)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// EnsureChatRoomMemoryManualEssential repairs any manual/protected row that
+// is not in the always-on essential layer. Human-owned memories never downgrade.
+func (q *Queries) EnsureChatRoomMemoryManualEssential(ctx context.Context, roomID pgtype.UUID) (int64, error) {
+	tag, err := q.db.Exec(ctx, `
+		UPDATE chat_room_memory SET layer = 'essential'
+		WHERE room_id = $1 AND (origin = 'manual' OR protected) AND layer <> 'essential'`, roomID)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
+// UpdateChatRoomMemoryReviewedThrough persists the background memory review
+// watermark so a server restart does not re-review all quiet active rooms.
+func (q *Queries) UpdateChatRoomMemoryReviewedThrough(ctx context.Context, roomID pgtype.UUID, through int64) error {
+	_, err := q.db.Exec(ctx, `
+		UPDATE chat_room SET memory_reviewed_through = GREATEST(memory_reviewed_through, $2)
+		WHERE id = $1`, roomID, through)
 	return err
 }
 

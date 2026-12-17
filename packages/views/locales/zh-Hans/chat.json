@@ -411,6 +411,9 @@
       "create_failed": "保存群记忆失败",
       "origin_manual": "人工内容（自动整理不会覆盖）",
       "origin_auto": "自动整理",
+      "layers_summary": "常驻 {{essential}} 条（已用 {{used}}/{{budget}} 字节）· 按需 {{searchable}} 条",
+      "layer_essential": "常驻",
+      "layer_searchable": "按需",
       "confirm": "删除"
     },
     "settings": {

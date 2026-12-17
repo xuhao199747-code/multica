@@ -185,6 +185,14 @@ export function ChatRoomView({
   const memories = memoriesQuery.data?.memories ?? [];
   const memoryLimit = memoriesQuery.data?.limit ?? 32;
   const memoryMaxChars = memoriesQuery.data?.max_chars ?? 500;
+  const memoryEssentialBudgetBytes = memoriesQuery.data?.essential_budget_bytes ?? 8000;
+  const memoryEssentialUsedBytes = memoriesQuery.data?.essential_used_bytes ?? 0;
+  const memoryEssentialCount =
+    memoriesQuery.data?.essential_count ??
+    memories.filter((m) => m.layer !== "searchable").length;
+  const memorySearchableCount =
+    memoriesQuery.data?.searchable_count ??
+    memories.filter((m) => m.layer === "searchable").length;
   const squad = squads.find((item) => item.id === room?.squad_id);
 
   const sendMessage = useSendChatRoomMessage(roomId);
@@ -1142,6 +1150,14 @@ export function ChatRoomView({
                 limit: memoryLimit,
                 max: memoryMaxChars,
               })}
+              <span className="mt-1 block">
+                {t(($) => $.room.memories.layers_summary, {
+                  essential: memoryEssentialCount,
+                  searchable: memorySearchableCount,
+                  used: memoryEssentialUsedBytes,
+                  budget: memoryEssentialBudgetBytes,
+                })}
+              </span>
             </DialogDescription>
           </DialogHeader>
           <div className="flex flex-wrap gap-2">
@@ -1249,11 +1265,24 @@ export function ChatRoomView({
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
                       <p className="whitespace-pre-wrap break-words text-body">{m.text}</p>
-                      <span className="text-micro text-muted-foreground">
-                        {m.origin === "manual" || m.protected
-                          ? t(($) => $.room.memories.origin_manual)
-                          : t(($) => $.room.memories.origin_auto)}
-                      </span>
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={
+                            m.layer === "searchable"
+                              ? "rounded bg-muted px-1.5 py-0.5 text-micro font-medium text-muted-foreground"
+                              : "rounded bg-primary/10 px-1.5 py-0.5 text-micro font-medium text-primary"
+                          }
+                        >
+                          {m.layer === "searchable"
+                            ? t(($) => $.room.memories.layer_searchable)
+                            : t(($) => $.room.memories.layer_essential)}
+                        </span>
+                        <span className="text-micro text-muted-foreground">
+                          {m.origin === "manual" || m.protected
+                            ? t(($) => $.room.memories.origin_manual)
+                            : t(($) => $.room.memories.origin_auto)}
+                        </span>
+                      </div>
                     </div>
                     <div className="flex shrink-0 gap-1">
                       <Button

@@ -867,12 +867,12 @@ func (h *Handler) populateChatRoomClaim(ctx context.Context, task *db.AgentTaskQ
 		}
 	}
 	// Memories + rolling summary (loaded before messages so summarized history
-	// is replaced by the summary instead of being re-sent verbatim).
+	// is replaced by the summary instead of being re-sent verbatim). Only
+	// essential memories plus topic-relevant searchable memories are injected
+	// into this member's context; the full list stays available to management
+	// and background review.
 	memories, err := h.Queries.ListChatRoomMemories(ctx, room.ID)
 	if err == nil {
-		for _, m := range memories {
-			ctxRoom.Memories = append(ctxRoom.Memories, m.Text)
-		}
 		ctxRoom.MemoryCount = len(memories)
 	}
 	var summaryThrough int64
@@ -907,6 +907,28 @@ func (h *Handler) populateChatRoomClaim(ctx context.Context, task *db.AgentTaskQ
 			}
 		}
 		ctxRoom.Messages = append(ctxRoom.Messages, v)
+	}
+	if err == nil {
+		contextParts := []string{roomTask.Instruction}
+		if ctxRoom.TriggerMessage != nil {
+			contextParts = append(contextParts, ctxRoom.TriggerMessage.Content)
+		}
+		if ctxRoom.ReplyToMessage != nil {
+			contextParts = append(contextParts, ctxRoom.ReplyToMessage.Content)
+		}
+		recentStart := len(ctxRoom.Messages) - 6
+		if recentStart < 0 {
+			recentStart = 0
+		}
+		for _, m := range ctxRoom.Messages[recentStart:] {
+			if m.SenderType != "system" {
+				contextParts = append(contextParts, m.Content)
+			}
+		}
+		selected := selectChatRoomMemoriesForPrompt(memories, strings.Join(contextParts, "\n"))
+		for _, m := range selected {
+			ctxRoom.Memories = append(ctxRoom.Memories, m.Text)
+		}
 	}
 	// Attach Download ids/filenames to trigger, quoted reply, and history rows
 	// in one batch so the agent can fetch room attachments like 1:1 chat files.
@@ -990,7 +1012,9 @@ Rules:
 - Do NOT store task progress, work logs, step-by-step procedures, temporary todos, or chatter.
 - One fact per memory, declarative sentence, never an instruction.
 - Prefer updating/merging an existing memory over adding a duplicate; forget outdated or wrong memories.
-- NEVER update or forget memories marked "protected": true (human-authored/edited). Only add if genuinely new.
+- Only memories with "origin": "automatic" and "protected": false may be updated or forgotten.
+- NEVER update or forget memories with "origin": "manual" or "protected": true (human-authored/edited). Those human memories are always "layer": "essential"; only add if genuinely new.
+- Memory layers ("essential" = always injected, "searchable" = injected only when relevant) are assigned deterministically by the server from the byte budget; do not try to change layers.
 - Most conversations need no change: return empty arrays.
 Return strict JSON only; no markdown fences.`
 
@@ -1076,10 +1100,17 @@ func (h *Handler) applyChatRoomMemoryOps(ctx context.Context, roomID pgtype.UUID
 		}
 		if _, cerr := h.Queries.CreateChatRoomMemory(ctx, db.CreateChatRoomMemoryParams{
 			ID: dbid.NewV7(), RoomID: roomID, Text: text, Origin: "automatic", Protected: false,
+			Layer: chatRoomMemoryLayerEssential,
 		}); cerr == nil {
 			added++
 			count++
 		}
+	}
+	// Layer assignment is deterministic by budget after any content change;
+	// this never alters manual/protected memories other than keeping them in
+	// essential.
+	if _, layerChanged, rerr := h.reclassifyChatRoomMemoryLayers(ctx, roomID); rerr == nil {
+		updated += layerChanged
 	}
 	return added, updated, forgotten, nil
 }
@@ -1596,11 +1627,16 @@ func (h *Handler) AgentRoomRemember(w http.ResponseWriter, r *http.Request) {
 	}
 	created, err := h.Queries.CreateChatRoomMemory(r.Context(), db.CreateChatRoomMemoryParams{
 		ID: dbid.NewV7(), RoomID: scope.Room.ID, Text: text, Origin: "automatic", Protected: false,
-		SourceTurnID: scope.Task.ID,
+		Layer: chatRoomMemoryLayerEssential, SourceTurnID: scope.Task.ID,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to write memory")
 		return
+	}
+	if layers, _, lerr := h.reclassifyChatRoomMemoryLayers(r.Context(), scope.Room.ID); lerr == nil {
+		if layer := layers[uuidToString(created.ID)]; layer != "" {
+			created.Layer = layer
+		}
 	}
 	h.publishChatRoom(protocol.EventChatRoomUpdated, uuidToString(scope.Room.WorkspaceID), uuidToString(scope.Room.CreatorID), uuidToString(scope.Room.ID), map[string]any{"room_id": uuidToString(scope.Room.ID)})
 	writeJSON(w, http.StatusCreated, chatRoomMemoryToResponse(created))
@@ -1655,7 +1691,8 @@ func (h *Handler) AgentRoomForget(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "memory_id or query is required")
 		return
 	}
-	if deleted > 0 {
+	_, layerChanged, _ := h.reclassifyChatRoomMemoryLayers(r.Context(), scope.Room.ID)
+	if deleted > 0 || layerChanged > 0 {
 		h.publishChatRoom(protocol.EventChatRoomUpdated, uuidToString(scope.Room.WorkspaceID), uuidToString(scope.Room.CreatorID), uuidToString(scope.Room.ID), map[string]any{"room_id": uuidToString(scope.Room.ID)})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": deleted})

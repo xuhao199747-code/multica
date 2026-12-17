@@ -51,7 +51,7 @@ const state = vi.hoisted(() => ({
   room: null as ChatRoom | null,
   messages: [] as ChatRoomMessage[],
   hasMore: false,
-  memories: [] as { id: string; room_id: string; text: string; origin: string; protected: boolean; version: number; created_at: string; updated_at: string }[],
+  memories: [] as { id: string; room_id: string; text: string; origin: string; protected: boolean; layer: string; version: number; created_at: string; updated_at: string }[],
   limit: 32,
   maxChars: 500,
   nextSequence: 10,
@@ -125,6 +125,12 @@ vi.mock("@multica/core/chat/rooms", () => ({
       memories: state.memories,
       limit: state.limit,
       max_chars: state.maxChars,
+      essential_budget_bytes: 8000,
+      essential_used_bytes: 42,
+      essential_count: state.memories.filter((m) => m.layer !== "searchable").length,
+      searchable_count: state.memories.filter((m) => m.layer === "searchable").length,
+      searchable_max_items: 3,
+      searchable_max_bytes: 2000,
     }),
   }),
   useSendChatRoomMessage: () => mutation(mocks.send),
@@ -599,6 +605,7 @@ describe("ChatRoomView", () => {
         text: "客户叫老王，偏好中文",
         origin: "manual",
         protected: true,
+        layer: "essential",
         version: 1,
         created_at: NOW,
         updated_at: NOW,
@@ -609,6 +616,7 @@ describe("ChatRoomView", () => {
         text: "官网配色以蓝色为主",
         origin: "automatic",
         protected: false,
+        layer: "searchable",
         version: 1,
         created_at: NOW,
         updated_at: NOW,
@@ -624,6 +632,11 @@ describe("ChatRoomView", () => {
     expect(await screen.findByText("客户叫老王，偏好中文")).toBeInTheDocument();
     expect(screen.getByText("人工内容（自动整理不会覆盖）")).toBeInTheDocument();
     expect(screen.getByText("自动整理")).toBeInTheDocument();
+    expect(screen.getAllByText("常驻").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("按需").length).toBeGreaterThan(0);
+    expect(
+      screen.getByText("常驻 1 条（已用 42/8000 字节）· 按需 1 条"),
+    ).toBeInTheDocument();
     expect(screen.getByText("共 2/32 条，每条最多 500 字")).toBeInTheDocument();
 
     // Add memory
@@ -661,6 +674,7 @@ describe("ChatRoomView", () => {
         text: "一条记忆",
         origin: "manual",
         protected: true,
+        layer: "essential",
         version: 1,
         created_at: NOW,
         updated_at: NOW,

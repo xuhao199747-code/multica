@@ -411,6 +411,9 @@
       "create_failed": "방 기억을 저장하지 못했습니다",
       "origin_manual": "수동(자동 정리로 덮어쓰지 않음)",
       "origin_auto": "자동 정리",
+      "layers_summary": "필수 {{essential}}개({{used}}/{{budget}}바이트 사용) · 검색형 {{searchable}}개",
+      "layer_essential": "필수",
+      "layer_searchable": "검색형",
       "confirm": "삭제"
     },
     "settings": {

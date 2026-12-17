@@ -231,6 +231,7 @@ export type {
   ChatRoomApproval,
   ChatRoomMessage,
   ChatRoomMemory,
+  ChatRoomMemoriesPayload,
 } from "./chat-room";
 export type { StorageAdapter } from "./storage";
 export type {

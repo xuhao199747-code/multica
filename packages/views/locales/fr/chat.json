@@ -419,6 +419,9 @@
       "create_failed": "Impossible d'enregistrer le souvenir",
       "origin_manual": "Manuel (jamais écrasé par l'organisation auto)",
       "origin_auto": "Organisé automatiquement",
+      "layers_summary": "Toujours actives : {{essential}} ({{used}}/{{budget}} octets utilisés) · à la demande : {{searchable}}",
+      "layer_essential": "Toujours active",
+      "layer_searchable": "À la demande",
       "confirm": "Supprimer"
     },
     "settings": {

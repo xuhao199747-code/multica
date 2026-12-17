@@ -4939,11 +4939,42 @@ export class ApiClient {
     });
   }
 
-  async listChatRoomMemories(id: string): Promise<{ memories: ChatRoomMemory[]; limit: number; max_chars: number }> {
-    const raw = await this.fetch<{ memories?: ChatRoomMemory[]; limit?: number; max_chars?: number }>(
-      `/api/chat/rooms/${id}/memories`,
-    );
-    return { memories: raw?.memories ?? [], limit: raw?.limit ?? 32, max_chars: raw?.max_chars ?? 500 };
+  async listChatRoomMemories(id: string): Promise<{
+    memories: ChatRoomMemory[];
+    limit: number;
+    max_chars: number;
+    essential_budget_bytes: number;
+    essential_used_bytes: number;
+    essential_count: number;
+    searchable_count: number;
+    searchable_max_items: number;
+    searchable_max_bytes: number;
+  }> {
+    const raw = await this.fetch<{
+      memories?: ChatRoomMemory[];
+      limit?: number;
+      max_chars?: number;
+      essential_budget_bytes?: number;
+      essential_used_bytes?: number;
+      essential_count?: number;
+      searchable_count?: number;
+      searchable_max_items?: number;
+      searchable_max_bytes?: number;
+    }>(`/api/chat/rooms/${id}/memories`);
+    const memories = raw?.memories ?? [];
+    const essentialCount =
+      raw?.essential_count ?? memories.filter((m) => m.layer !== "searchable").length;
+    return {
+      memories,
+      limit: raw?.limit ?? 32,
+      max_chars: raw?.max_chars ?? 500,
+      essential_budget_bytes: raw?.essential_budget_bytes ?? 8000,
+      essential_used_bytes: raw?.essential_used_bytes ?? 0,
+      essential_count: essentialCount,
+      searchable_count: raw?.searchable_count ?? Math.max(memories.length - essentialCount, 0),
+      searchable_max_items: raw?.searchable_max_items ?? 3,
+      searchable_max_bytes: raw?.searchable_max_bytes ?? 2000,
+    };
   }
 
   async createChatRoomMemory(id: string, text: string): Promise<ChatRoomMemory> {

@@ -95,6 +95,7 @@ type ChatRoomMemoryResponse struct {
 	Text         string `json:"text"`
 	Origin       string `json:"origin"`
 	Protected    bool   `json:"protected"`
+	Layer        string `json:"layer"`
 	SourceTurnID string `json:"source_turn_id,omitempty"`
 	Version      int32  `json:"version"`
 	CreatedAt    string `json:"created_at"`
@@ -195,6 +196,7 @@ func chatRoomMemoryToResponse(m db.ChatRoomMemory) ChatRoomMemoryResponse {
 		Text:         m.Text,
 		Origin:       m.Origin,
 		Protected:    m.Protected,
+		Layer:        chatRoomMemoryRowLayer(m),
 		SourceTurnID: uuidToString(m.SourceTurnID),
 		Version:      m.Version,
 		CreatedAt:    timestampToString(m.CreatedAt),
@@ -1187,10 +1189,26 @@ func (h *Handler) ListChatRoomMemories(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := make([]ChatRoomMemoryResponse, 0, len(memories))
+	essentialCount, searchableCount := 0, 0
 	for _, m := range memories {
 		out = append(out, chatRoomMemoryToResponse(m))
+		if chatRoomMemoryRowLayer(m) == chatRoomMemoryLayerEssential {
+			essentialCount++
+		} else {
+			searchableCount++
+		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"memories": out, "limit": chatRoomMaxMemories, "max_chars": chatRoomMaxMemoryChars})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"memories":               out,
+		"limit":                  chatRoomMaxMemories,
+		"max_chars":              chatRoomMaxMemoryChars,
+		"essential_budget_bytes": chatRoomEssentialMemoryBudgetBytes,
+		"essential_used_bytes":   chatRoomEssentialMemoryUsageBytes(memories),
+		"essential_count":        essentialCount,
+		"searchable_count":       searchableCount,
+		"searchable_max_items":   chatRoomSearchableMemoryMaxItems,
+		"searchable_max_bytes":   chatRoomSearchableMemoryMaxBytes,
+	})
 }
 
 type memoryRequest struct {
@@ -1227,11 +1245,16 @@ func (h *Handler) CreateChatRoomMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	created, err := h.Queries.CreateChatRoomMemory(r.Context(), db.CreateChatRoomMemoryParams{
-		ID: dbid.NewV7(), RoomID: room.ID, Text: text, Origin: "manual", Protected: true,
+		ID: dbid.NewV7(), RoomID: room.ID, Text: text, Origin: "manual", Protected: true, Layer: chatRoomMemoryLayerEssential,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to create room memory")
 		return
+	}
+	if layers, _, lerr := h.reclassifyChatRoomMemoryLayers(r.Context(), room.ID); lerr == nil {
+		if layer := layers[uuidToString(created.ID)]; layer != "" {
+			created.Layer = layer
+		}
 	}
 	h.publishChatRoom(protocol.EventChatRoomUpdated, workspaceID, userID, uuidToString(room.ID), map[string]any{"room_id": uuidToString(room.ID)})
 	writeJSON(w, http.StatusCreated, chatRoomMemoryToResponse(created))
@@ -1280,6 +1303,11 @@ func (h *Handler) UpdateChatRoomMemory(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to update room memory")
 		return
 	}
+	if layers, _, lerr := h.reclassifyChatRoomMemoryLayers(r.Context(), room.ID); lerr == nil {
+		if layer := layers[uuidToString(updated.ID)]; layer != "" {
+			updated.Layer = layer
+		}
+	}
 	h.publishChatRoom(protocol.EventChatRoomUpdated, workspaceID, userID, uuidToString(room.ID), map[string]any{"room_id": uuidToString(room.ID)})
 	writeJSON(w, http.StatusOK, chatRoomMemoryToResponse(updated))
 }
@@ -1302,6 +1330,7 @@ func (h *Handler) DeleteChatRoomMemory(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to delete room memory")
 		return
 	}
+	_, _, _ = h.reclassifyChatRoomMemoryLayers(r.Context(), room.ID)
 	h.publishChatRoom(protocol.EventChatRoomUpdated, workspaceID, userID, uuidToString(room.ID), map[string]any{"room_id": uuidToString(room.ID)})
 	w.WriteHeader(http.StatusNoContent)
 }

@@ -99,6 +99,30 @@ func (m *chatRoomMaintenanceManager) reviewedThrough(roomID string) int64 {
 	return 0
 }
 
+func (m *chatRoomMaintenanceManager) effectiveReviewedThrough(roomID string, persisted int64) int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	through := persisted
+	if st := m.rooms[roomID]; st != nil && st.memoryReviewedThrough > through {
+		through = st.memoryReviewedThrough
+	}
+	return through
+}
+
+// pruneRooms drops idle per-room state for deleted/archived rooms so the
+// in-memory map cannot grow without bound. Running jobs keep their state until
+// the job finishes and the next scan prunes it.
+func (m *chatRoomMaintenanceManager) pruneRooms(active map[string]bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for roomID, st := range m.rooms {
+		if active[roomID] || st.running {
+			continue
+		}
+		delete(m.rooms, roomID)
+	}
+}
+
 func chatRoomMaintenanceBackoffDelay(failures int) time.Duration {
 	delay := chatRoomMaintenanceBackoffBase
 	for i := 1; i < failures && delay < chatRoomMaintenanceBackoffMax; i++ {
@@ -129,6 +153,11 @@ func (h *Handler) ScheduleChatRoomInternalMaintenance(ctx context.Context, now t
 		slog.Warn("chat room maintenance: list active rooms failed", "error", err)
 		return 0
 	}
+	active := make(map[string]bool, len(rooms))
+	for _, room := range rooms {
+		active[uuidToString(room.ID)] = true
+	}
+	h.chatRoomMaintenance().pruneRooms(active)
 	started := 0
 	for _, room := range rooms {
 		if ctx.Err() != nil {
@@ -169,7 +198,8 @@ func (h *Handler) startChatRoomMaintenance(ctx context.Context, roomID pgtype.UU
 		return false
 	}
 	roomKey := uuidToString(room.ID)
-	memoryDue := room.NextSequence > h.chatRoomMaintenance().reviewedThrough(roomKey)
+	effectiveReviewed := h.chatRoomMaintenance().effectiveReviewedThrough(roomKey, room.MemoryReviewedThrough)
+	memoryDue := room.NextSequence > effectiveReviewed
 	summaryDue, err := h.chatRoomSummaryDue(ctx, room)
 	if err != nil {
 		slog.Warn("chat room maintenance: summary due check failed", "room_id", roomKey, "error", err)
@@ -242,8 +272,13 @@ func (h *Handler) runChatRoomMaintenanceJob(ctx context.Context, roomID pgtype.U
 	var fromThrough int64
 	runMemory := false
 	mgr.mu.Lock()
-	if st := mgr.stateLocked(roomKey); room.NextSequence > st.memoryReviewedThrough && (st.memoryBackoffUntil.IsZero() || !now.Before(st.memoryBackoffUntil)) {
-		fromThrough = st.memoryReviewedThrough
+	st := mgr.stateLocked(roomKey)
+	effectiveReviewed := st.memoryReviewedThrough
+	if room.MemoryReviewedThrough > effectiveReviewed {
+		effectiveReviewed = room.MemoryReviewedThrough
+	}
+	if room.NextSequence > effectiveReviewed && (st.memoryBackoffUntil.IsZero() || !now.Before(st.memoryBackoffUntil)) {
+		fromThrough = effectiveReviewed
 		runMemory = true
 	}
 	mgr.mu.Unlock()
@@ -252,11 +287,12 @@ func (h *Handler) runChatRoomMaintenanceJob(ctx context.Context, roomID pgtype.U
 			mgr.mu.Lock()
 			st := mgr.stateLocked(roomKey)
 			st.memoryFailures++
-			delay := chatRoomMaintenanceBackoffDelay(st.memoryFailures)
+			failures := st.memoryFailures
+			delay := chatRoomMaintenanceBackoffDelay(failures)
 			st.memoryBackoffUntil = now.Add(delay)
 			mgr.mu.Unlock()
 			slog.Warn("chat room maintenance: memory review failed; retrying later",
-				"room_id", roomKey, "failures", st.memoryFailures, "backoff", delay, "error", err)
+				"room_id", roomKey, "failures", failures, "backoff", delay, "error", err)
 		}
 	}
 
@@ -275,11 +311,12 @@ func (h *Handler) runChatRoomMaintenanceJob(ctx context.Context, roomID pgtype.U
 				mgr.mu.Lock()
 				st := mgr.stateLocked(roomKey)
 				st.summaryFailures++
-				delay := chatRoomMaintenanceBackoffDelay(st.summaryFailures)
+				failures := st.summaryFailures
+				delay := chatRoomMaintenanceBackoffDelay(failures)
 				st.summaryBackoffUntil = now.Add(delay)
 				mgr.mu.Unlock()
 				slog.Warn("chat room maintenance: rolling summary failed; retrying later",
-					"room_id", roomKey, "failures", st.summaryFailures, "backoff", delay, "error", err)
+					"room_id", roomKey, "failures", failures, "backoff", delay, "error", err)
 			}
 		}
 	} else if serr != nil {
@@ -306,6 +343,9 @@ func (h *Handler) runBackendChatRoomMemoryReview(ctx context.Context, room db.Ch
 	}
 	if !visibleAfter {
 		// System-only churn (e.g. route hints) does not need a model call.
+		if err := h.Queries.UpdateChatRoomMemoryReviewedThrough(ctx, room.ID, snapshotThrough); err != nil {
+			return fmt.Errorf("persist memory review cursor: %w", err)
+		}
 		h.chatRoomMaintenance().mu.Lock()
 		st := h.chatRoomMaintenance().stateLocked(roomKey)
 		if snapshotThrough > st.memoryReviewedThrough {
@@ -343,11 +383,19 @@ func (h *Handler) runBackendChatRoomMemoryReview(ctx context.Context, room db.Ch
 	type memLine struct {
 		ID        string `json:"id"`
 		Text      string `json:"text"`
+		Origin    string `json:"origin"`
 		Protected bool   `json:"protected"`
+		Layer     string `json:"layer"`
 	}
 	memLines := make([]memLine, 0, len(memories))
 	for _, m := range memories {
-		memLines = append(memLines, memLine{ID: uuidToString(m.ID), Text: m.Text, Protected: m.Protected})
+		memLines = append(memLines, memLine{
+			ID:        uuidToString(m.ID),
+			Text:      m.Text,
+			Origin:    m.Origin,
+			Protected: m.Protected,
+			Layer:     chatRoomMemoryRowLayer(m),
+		})
 	}
 	payload := map[string]any{
 		"room_title":   room.Title,
@@ -374,6 +422,9 @@ func (h *Handler) runBackendChatRoomMemoryReview(ctx context.Context, room db.Ch
 		h.publishChatRoom(protocol.EventChatRoomUpdated, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{"room_id": uuidToString(room.ID)})
 		slog.Info("chat room maintenance: memories updated",
 			"room_id", roomKey, "added", added, "updated", updated, "forgotten", forgotten)
+	}
+	if err := h.Queries.UpdateChatRoomMemoryReviewedThrough(ctx, room.ID, snapshotThrough); err != nil {
+		return fmt.Errorf("persist memory review cursor: %w", err)
 	}
 	mgr := h.chatRoomMaintenance()
 	mgr.mu.Lock()
@@ -594,10 +645,12 @@ func (h *Handler) handleHumanChatRoomMemoryCommand(ctx context.Context, room db.
 		}
 		if _, err := h.Queries.CreateChatRoomMemory(ctx, db.CreateChatRoomMemoryParams{
 			ID: parseUUID(uuid.NewString()), RoomID: room.ID, Text: text, Origin: "manual", Protected: true,
+			Layer: chatRoomMemoryLayerEssential,
 		}); err != nil {
 			slog.Warn("chat room memory command: create failed", "room_id", uuidToString(room.ID), "error", err)
 			return false
 		}
+		_, _, _ = h.reclassifyChatRoomMemoryLayers(ctx, room.ID)
 		h.publishChatRoom(protocol.EventChatRoomUpdated, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{"room_id": uuidToString(room.ID)})
 		h.postRoomSystemMessage(ctx, room, "已记住群记忆："+text)
 		return true
@@ -639,6 +692,7 @@ func (h *Handler) handleHumanChatRoomMemoryCommand(ctx context.Context, room db.
 	if deleted == 0 {
 		return false
 	}
+	_, _, _ = h.reclassifyChatRoomMemoryLayers(ctx, room.ID)
 	h.publishChatRoom(protocol.EventChatRoomUpdated, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{"room_id": uuidToString(room.ID)})
 	if deleted == 1 {
 		h.postRoomSystemMessage(ctx, room, "已忘掉群记忆："+strings.TrimSpace(targets[0].Text))

@@ -411,6 +411,9 @@
       "create_failed": "儲存群記憶失敗",
       "origin_manual": "人工內容（自動整理不會覆蓋）",
       "origin_auto": "自動整理",
+      "layers_summary": "常駐 {{essential}} 條（已用 {{used}}/{{budget}} 位元組）· 按需 {{searchable}} 條",
+      "layer_essential": "常駐",
+      "layer_searchable": "按需",
       "confirm": "刪除"
     },
     "settings": {

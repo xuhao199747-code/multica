@@ -419,6 +419,9 @@
       "create_failed": "Failed to save room memory",
       "origin_manual": "Manual (never overwritten by auto-organization)",
       "origin_auto": "Auto-organized",
+      "layers_summary": "{{essential}} always-on ({{used}}/{{budget}} bytes used) · {{searchable}} on-demand",
+      "layer_essential": "Always-on",
+      "layer_searchable": "On-demand",
       "confirm": "Delete"
     },
     "settings": {

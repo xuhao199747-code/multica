@@ -411,6 +411,9 @@
       "create_failed": "ルームメモリの保存に失敗しました",
       "origin_manual": "手動（自動整理では上書きされません）",
       "origin_auto": "自動整理",
+      "layers_summary": "常駐 {{essential}} 件（{{used}}/{{budget}} バイト使用）· 検索時 {{searchable}} 件",
+      "layer_essential": "常駐",
+      "layer_searchable": "検索時",
       "confirm": "削除"
     },
     "settings": {

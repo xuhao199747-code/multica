@@ -419,6 +419,9 @@
       "create_failed": "Não foi possível salvar a memória",
       "origin_manual": "Manual (nunca sobrescrita pela organização automática)",
       "origin_auto": "Organizada automaticamente",
+      "layers_summary": "Sempre ativas: {{essential}} ({{used}}/{{budget}} bytes usados) · sob demanda: {{searchable}}",
+      "layer_essential": "Sempre ativa",
+      "layer_searchable": "Sob demanda",
       "confirm": "Excluir"
     },
     "settings": {

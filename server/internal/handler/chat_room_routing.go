@@ -790,19 +790,23 @@ func resolveRoomRouteAgentStrict(token string, infos []roomMemberInfo) (roomMemb
 	return roomMemberInfo{}, fmt.Errorf("unknown room member %q", token)
 }
 
+var roomEnglishGroupCueRe = regexp.MustCompile(`\b(?:all|everyone|everybody|each\s+of\s+you)\b`)
+
+// roomMessageAddressesGroup is the server-side safety guard for model-chosen
+// all broadcasts. It only allows explicit group-address cues: Chinese group
+// words/phrases (never single-character "都"), and English whole words with
+// word boundaries (so "call"/"small"/"install" cannot match "all").
 func roomMessageAddressesGroup(content string) bool {
 	normalized := normalizeRoomCueText(content)
-	if normalized == "" {
-		return false
-	}
 	for _, cue := range []string{
-		"你们", "大家", "各位", "全体", "全员", "所有人", "一起", "咱们", "都", "each", "everyone", "everybody", "all",
+		"你们", "大家", "各位", "全体", "全员", "所有人", "每个人", "大伙", "诸位", "咱们", "一起",
+		"everyone", "everybody",
 	} {
 		if strings.Contains(normalized, cue) {
 			return true
 		}
 	}
-	return false
+	return roomEnglishGroupCueRe.MatchString(strings.ToLower(content))
 }
 
 func roomTaskMetadata(autoRouted bool, routeMode string) []byte {

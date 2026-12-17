@@ -102,8 +102,21 @@ export interface ChatRoomMemory {
   text: string;
   origin: "manual" | "automatic" | string;
   protected: boolean;
+  layer: "essential" | "searchable" | string;
   source_turn_id?: string;
   version: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface ChatRoomMemoriesPayload {
+  memories: ChatRoomMemory[];
+  limit: number;
+  max_chars: number;
+  essential_budget_bytes: number;
+  essential_used_bytes: number;
+  essential_count: number;
+  searchable_count: number;
+  searchable_max_items: number;
+  searchable_max_bytes: number;
 }

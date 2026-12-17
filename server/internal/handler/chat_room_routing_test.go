@@ -224,6 +224,7 @@ func TestParseBackendRoomRouteDecisionStrict(t *testing.T) {
 		{"reply_agent_id", `{"action":"reply","agents":["22222222-2222-2222-2222-222222222222"]}`, "帮我接单", "route_auto", 1},
 		{"all_with_group_cue", `{"action":"all","agents":[]}`, "你们给我唱个歌", "route_all", 2},
 		{"all_omitted_agents", `{"action":"all"}`, "大家都说说", "route_all", 2},
+		{"all_english_word", `{"action":"all","agents":[]}`, "all of you sing a song", "route_all", 2},
 		{"leader", `{"action":"leader","agents":[]}`, "群里现在什么情况", "route_leader", 0},
 		{"idle", `{"action":"idle","agents":[]}`, "谢谢", "idle", 0},
 		{"continue", `{"action":"continue","agents":[]}`, "接着把刚才的事说完", "continue", 0},
@@ -258,6 +259,10 @@ func TestParseBackendRoomRouteDecisionStrict(t *testing.T) {
 		{"leader_with_agents", `{"action":"leader","agents":["赫丽贝尔-设计"]}`, "问问看"},
 		{"all_with_agents", `{"action":"all","agents":["赫丽贝尔-设计"]}`, "大家都说说"},
 		{"all_without_group_cue", `{"action":"all","agents":[]}`, "帮我看看这个代码"},
+		{"all_english_call_substring", `{"action":"all","agents":[]}`, "please call me"},
+		{"all_english_install_substring", `{"action":"all","agents":[]}`, "install the package"},
+		{"all_english_small_substring", `{"action":"all","agents":[]}`, "make it small"},
+		{"all_chinese_single_dou", `{"action":"all","agents":[]}`, "我都知道了"},
 		{"idle_with_agents", `{"action":"idle","agents":["市丸银-接单"]}`, "谢谢"},
 	}
 	for _, tc := range bad {

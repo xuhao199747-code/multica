@@ -65,10 +65,32 @@ export function chatRoomMessagesOptions(wsId: string, roomId: string | null) {
 }
 
 export function chatRoomMemoriesOptions(wsId: string, roomId: string | null) {
-  return queryOptions<{ memories: ChatRoomMemory[]; limit: number; max_chars: number }>({
+  return queryOptions<{
+    memories: ChatRoomMemory[];
+    limit: number;
+    max_chars: number;
+    essential_budget_bytes: number;
+    essential_used_bytes: number;
+    essential_count: number;
+    searchable_count: number;
+    searchable_max_items: number;
+    searchable_max_bytes: number;
+  }>({
     queryKey: chatRoomKeys.memories(wsId, roomId ?? ""),
     queryFn: async () => {
-      if (!roomId) return { memories: [], limit: 32, max_chars: 500 };
+      if (!roomId) {
+        return {
+          memories: [],
+          limit: 32,
+          max_chars: 500,
+          essential_budget_bytes: 8000,
+          essential_used_bytes: 0,
+          essential_count: 0,
+          searchable_count: 0,
+          searchable_max_items: 3,
+          searchable_max_bytes: 2000,
+        };
+      }
       return api.listChatRoomMemories(roomId);
     },
     enabled: !!wsId && !!roomId,

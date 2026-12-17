@@ -435,6 +435,9 @@
       "create_failed": "Не удалось сохранить запись памяти",
       "origin_manual": "Вручную (автоорганизация не перезапишет)",
       "origin_auto": "Автоорганизация",
+      "layers_summary": "Постоянных: {{essential}} (использовано {{used}}/{{budget}} байт) · по запросу: {{searchable}}",
+      "layer_essential": "Постоянная",
+      "layer_searchable": "По запросу",
       "confirm": "Удалить"
     },
     "settings": {
