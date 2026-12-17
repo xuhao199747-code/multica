@@ -34,6 +34,7 @@ export interface ChatRoomTask {
   assignment_count: number;
   reply_count: number;
   pause_reason?: string;
+  wait_reason?: string;
   result_message_id?: string;
   created_at: string;
   updated_at: string;

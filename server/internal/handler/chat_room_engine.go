@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
@@ -322,8 +323,9 @@ func (h *Handler) chatRoomOrchestrateCompletedTask(ctx context.Context, room db.
 		h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
 			"room_id": uuidToString(room.ID),
 		})
-		h.chatRoomMaybeEnqueueInternal(ctx, room.ID, service.ChatRoomInternalKindMemoryReview)
-		h.chatRoomMaybeEnqueueInternal(ctx, room.ID, service.ChatRoomInternalKindRoomSummary)
+		// Hidden maintenance is intentionally not enqueued here: the periodic
+		// scheduler creates it only after the room stays quiet so consecutive
+		// chat turns are debounced and user messages never wait behind it.
 		return
 	}
 	if isLead {
@@ -481,10 +483,16 @@ func (h *Handler) StopAllChatRoomTasks(w http.ResponseWriter, r *http.Request) {
 	}
 	stopped := 0
 	for _, t := range tasks {
-		if t.State == "queued" || t.State == "running" || t.State == "paused" {
-			h.stopRoomTaskWithoutNotice(r.Context(), room, t)
-			stopped++
+		if t.State != "queued" && t.State != "running" && t.State != "paused" {
+			continue
 		}
+		h.stopRoomTaskWithoutNotice(r.Context(), room, t)
+		if service.IsInternalChatRoomKind(t.Kind) {
+			// Hidden maintenance is stopped too, but never counted in the
+			// user-facing "stopped N" total.
+			continue
+		}
+		stopped++
 	}
 	if stopped > 0 {
 		// One summary notice per stop-all action, never one per stopped task.
@@ -1008,27 +1016,40 @@ func (h *Handler) applyChatRoomMemoryOps(ctx context.Context, roomID pgtype.UUID
 // chatRoomMaybeEnqueueInternal queues a hidden internal maintenance task on
 // the room leader agent's daemon runtime. It never uses the server-side LLM
 // layer (MULTICA_LLM_*), skips cleanly when no work is needed or the leader
-// runtime is offline, and relies on the partial unique index to prevent
-// duplicate active tasks of the same kind.
+// runtime is offline/legacy, ignores tasks still in failure backoff, and
+// relies on the partial unique index to prevent duplicate active tasks.
 func (h *Handler) chatRoomMaybeEnqueueInternal(ctx context.Context, roomID pgtype.UUID, kind string) {
 	room, err := h.Queries.GetChatRoom(ctx, roomID)
 	if err != nil || room.Status != "active" {
 		return
 	}
-	leader, err := h.Queries.GetAgent(ctx, room.LeadAgentID)
-	if err != nil || leader.ArchivedAt.Valid || !leader.RuntimeID.Valid {
-		return
+	h.chatRoomMaybeEnqueueInternalAt(ctx, room, kind, time.Now())
+}
+
+// chatRoomMaybeEnqueueInternalAt is the time-injectable core behind
+// chatRoomMaybeEnqueueInternal and the periodic maintenance scheduler. It
+// reports whether a hidden room task was actually enqueued.
+func (h *Handler) chatRoomMaybeEnqueueInternalAt(ctx context.Context, room db.ChatRoom, kind string, now time.Time) bool {
+	if room.Status != "active" {
+		return false
 	}
-	runtime, err := h.Queries.GetAgentRuntime(ctx, leader.RuntimeID)
-	if err != nil || runtime.Status != "online" {
-		slog.Debug("chat room internal task skipped: leader runtime unavailable",
+	if _, ok := h.chatRoomInternalRuntime(ctx, room); !ok {
+		slog.Debug("chat room internal task skipped: leader runtime unavailable, offline, or lacks internal support",
 			"room_id", uuidToString(room.ID), "kind", kind)
-		return
+		return false
 	}
-	if !runtimeSupportsChatRoomInternal(runtime.Metadata) {
-		slog.Debug("chat room internal task skipped: leader runtime lacks internal support",
-			"room_id", uuidToString(room.ID), "kind", kind)
-		return
+	recent, err := h.Queries.ListRecentChatRoomInternalTasks(ctx, room.ID, chatRoomInternalTaskHistoryLimit)
+	if err != nil {
+		slog.Warn("chat room internal task history load failed", "room_id", uuidToString(room.ID), "kind", kind, "error", err)
+		return false
+	}
+	if _, backoff := chatRoomInternalBackoff(recent, kind, now); backoff {
+		return false
+	}
+	if kind == service.ChatRoomInternalKindMemoryReview && room.NextSequence > 0 {
+		if chatRoomInternalThroughSequence(recent, kind) >= room.NextSequence {
+			return false
+		}
 	}
 	var (
 		instruction    string
@@ -1045,15 +1066,18 @@ func (h *Handler) chatRoomMaybeEnqueueInternal(ctx context.Context, roomID pgtyp
 		instruction, through, err = h.buildChatRoomSummaryInstruction(ctx, room)
 		expectedResult = "Compact plain-text rolling summary with source sequence numbers."
 		meta = map[string]any{"through_sequence": through}
+		if err == nil && through > 0 && chatRoomInternalThroughSequence(recent, kind) >= through {
+			return false
+		}
 	default:
-		return
+		return false
 	}
 	if err != nil {
 		slog.Warn("chat room internal task build failed", "room_id", uuidToString(room.ID), "kind", kind, "error", err)
-		return
+		return false
 	}
 	if strings.TrimSpace(instruction) == "" {
-		return
+		return false
 	}
 	metadata, _ := json.Marshal(meta)
 	rt, created, err := h.Queries.CreateChatRoomInternalTaskIfAbsent(ctx, db.CreateChatRoomTaskParams{
@@ -1067,15 +1091,17 @@ func (h *Handler) chatRoomMaybeEnqueueInternal(ctx context.Context, roomID pgtyp
 	})
 	if err != nil {
 		slog.Warn("chat room internal task create failed", "room_id", uuidToString(room.ID), "kind", kind, "error", err)
-		return
+		return false
 	}
 	if !created {
-		return
+		return false
 	}
 	if _, err := h.enqueueRoomTask(ctx, room, rt); err != nil {
 		slog.Warn("chat room internal task enqueue failed", "room_id", uuidToString(room.ID), "kind", kind, "error", err)
 		_, _ = h.Queries.UpdateChatRoomTaskState(ctx, rt.ID, "failed", pgtype.UUID{}, pgtype.UUID{})
+		return false
 	}
+	return true
 }
 
 func (h *Handler) buildChatRoomMemoryReviewInstruction(ctx context.Context, room db.ChatRoom) (string, error) {

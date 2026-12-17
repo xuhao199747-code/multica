@@ -122,6 +122,7 @@ type ChatRoomTaskResponse struct {
 	AssignmentCount int32  `json:"assignment_count"`
 	ReplyCount      int32  `json:"reply_count"`
 	PauseReason     string `json:"pause_reason,omitempty"`
+	WaitReason      string `json:"wait_reason,omitempty"`
 	ResultMessageID string `json:"result_message_id,omitempty"`
 	CreatedAt       string `json:"created_at"`
 	UpdatedAt       string `json:"updated_at"`
@@ -320,7 +321,9 @@ func (h *Handler) buildChatRoomResponse(ctx context.Context, room db.ChatRoom, d
 		if tasks, terr := h.Queries.ListVisibleChatRoomTasks(ctx, room.ID, 50); terr == nil {
 			resp.Tasks = make([]ChatRoomTaskResponse, 0, len(tasks))
 			for _, t := range tasks {
-				resp.Tasks = append(resp.Tasks, chatRoomTaskToResponse(t))
+				item := chatRoomTaskToResponse(t)
+				item.WaitReason = h.chatRoomTaskWaitReason(ctx, t)
+				resp.Tasks = append(resp.Tasks, item)
 			}
 		}
 	}
@@ -860,6 +863,11 @@ func (h *Handler) SendChatRoomMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = h.Queries.MarkChatRoomRead(r.Context(), room.ID, seq)
+
+	// A human message always wins: cancel queued/running hidden maintenance
+	// tasks for this room before enqueueing user work so internal upkeep can
+	// never block a reply (especially on serial/legacy runtimes).
+	h.preemptChatRoomInternalTasks(r.Context(), room)
 
 	members, err := h.Queries.ListChatRoomMembers(r.Context(), room.ID)
 	if err != nil {

@@ -705,12 +705,18 @@ export function ChatRoomView({
           {activeTasks.map((t) => (
             <span
               key={t.id}
-              title={t.instruction}
+              title={t.wait_reason ? `${t.instruction}\n${t.wait_reason}` : t.instruction}
               className="inline-flex items-center gap-1 rounded-full border bg-muted/40 px-2 py-0.5"
             >
               <span className="font-medium">{memberName(t.owner_agent_id)}</span>
               <span className="text-muted-foreground">
-                {t.state === "paused" ? "等待确认" : t.state === "queued" ? "排队中" : "执行中"}
+                {t.state === "paused"
+                  ? "等待确认"
+                  : t.state === "queued"
+                    ? t.wait_reason
+                      ? `排队中 · ${t.wait_reason}`
+                      : "排队中"
+                    : "执行中"}
               </span>
               <button
                 type="button"
