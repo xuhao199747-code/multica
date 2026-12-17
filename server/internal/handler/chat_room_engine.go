@@ -378,7 +378,7 @@ func (h *Handler) chatRoomOrchestrateCompletedTask(ctx context.Context, room db.
 			resultText = msg.Content
 		}
 	}
-	instruction := fmt.Sprintf("成员 %s 已完成你或大王之前交给的任务，结果如下：\n\n%s\n\n请向大王给出本轮最终汇总（若还需要其他成员协作，可继续派活；否则直接汇总结果）。", memberName, strings.TrimSpace(resultText))
+	instruction := fmt.Sprintf("%s 刚刚在群里回复：\n\n%s\n\n请顺着这条回复，像平时群聊一样自然地接大王的话：简单就短短说一句；事情确实复杂时才分点总结。不要提“任务、指派、结果如下”等内部说法。", memberName, strings.TrimSpace(resultText))
 	summaryTask, terr := h.Queries.CreateChatRoomTask(ctx, db.CreateChatRoomTaskParams{
 		ID:               dbid.NewV7(),
 		RoomID:           room.ID,
@@ -388,7 +388,7 @@ func (h *Handler) chatRoomOrchestrateCompletedTask(ctx context.Context, room db.
 		Kind:             "summary",
 		State:            "queued",
 		Instruction:      instruction,
-		ExpectedResult:   "向大王汇总本轮结果。",
+		ExpectedResult:   "像群成员一样自然、简短地回复大王，必要时再汇总。",
 		TriggerMessageID: fresh.TriggerMessageID,
 		RequestedByType:  "system",
 	})

@@ -82,6 +82,7 @@ import { stripChatQuickActionsProtocol } from "../lib/quick-actions";
 import { useLocale, useT } from "../../i18n";
 import { isAnnotatableChatMessage, type ChatAnnotations } from "./use-chat-annotations";
 import { ChatWakeupCards, ChatWakeupDivider, useWakeupsBySourceTask } from "./chat-wakeups";
+import { ActorAvatar } from "../../common/actor-avatar";
 
 // ─── Public component ────────────────────────────────────────────────────
 
@@ -883,14 +884,21 @@ export function LiveTaskMessageRow({
   taskId,
   createdAt,
   status,
+  agentId,
   agentName,
+  isLeader,
+  timeLabel,
 }: {
-  taskId: string;
+  taskId?: string;
   createdAt: string;
   status?: string;
+  agentId?: string;
   agentName?: string;
+  isLeader?: boolean;
+  timeLabel?: string;
 }) {
-  const { data: taskMessages } = useTaskMessages(taskId, true);
+  const { t } = useT("chat");
+  const { data: taskMessages } = useTaskMessages(taskId ?? "", true);
   const timeline: ChatTimelineItem[] = useMemo(
     () => transformTimeline(buildTimeline(taskMessages ?? [])),
     [taskMessages],
@@ -900,26 +908,49 @@ export function LiveTaskMessageRow({
     status: status ?? "running",
     created_at: createdAt,
   };
+  const isQueued = status === "queued";
 
   return (
     <div
-      className="flex flex-col gap-1 items-start"
-      data-room-live-task={taskId}
+      className="flex max-w-[88%] items-start gap-2"
+      data-room-live-task={taskId ?? ""}
+      data-room-live-state={status ?? "running"}
     >
-      {agentName ? (
+      <ActorAvatar
+        actorType="agent"
+        actorId={agentId ?? ""}
+        name={agentName}
+        size="sm"
+        profileLink={false}
+      />
+      <div className="flex min-w-0 flex-1 flex-col items-start gap-1">
         <div className="flex items-center gap-1.5 text-micro text-muted-foreground">
           <span className="font-medium text-foreground/80">{agentName}</span>
+          {isLeader ? (
+            <span className="rounded-sm bg-muted px-1.5 py-0.5 text-micro">
+              {t(($) => $.room.messages.leader)}
+            </span>
+          ) : null}
+          {timeLabel ? <span>{timeLabel}</span> : null}
         </div>
-      ) : null}
-      <div className="w-full max-w-[80%] space-y-1.5 rounded-2xl border border-surface-border bg-surface-raised px-3.5 py-2 text-body">
-        {timeline.length > 0 && (
-          <TimelineView items={timeline} phase="streaming" isStreaming />
-        )}
-        <TaskStatusPill
-          pendingTask={pendingTask}
-          taskMessages={taskMessages ?? []}
-          availability={undefined}
-        />
+        <div className="w-full space-y-1.5 rounded-2xl border border-surface-border bg-surface-raised px-3.5 py-2 text-body">
+          {isQueued ? (
+            <p className="text-caption text-muted-foreground">
+              {t(($) => $.room.tasks.queued_hint)}
+            </p>
+          ) : (
+            <>
+              {timeline.length > 0 && (
+                <TimelineView items={timeline} phase="streaming" isStreaming />
+              )}
+              <TaskStatusPill
+                pendingTask={pendingTask}
+                taskMessages={taskMessages ?? []}
+                availability={undefined}
+              />
+            </>
+          )}
+        </div>
       </div>
     </div>
   );

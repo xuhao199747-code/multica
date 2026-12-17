@@ -459,7 +459,8 @@
       "heading": "Active tasks",
       "more_aria": "Task actions",
       "reassign_to": "Reassign to {{name}}",
-      "stop": "Stop task"
+      "stop": "Stop task",
+      "queued_hint": "Handling the previous message — I'll reply shortly…"
     },
     "messages": {
       "empty": "No messages yet. A plain message goes to the leader first; use @ to call one member, or @all to wake everyone.",

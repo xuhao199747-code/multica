@@ -85,12 +85,24 @@ func buildChatRoomPrompt(task Task, opts promptOpts) string {
 	}
 	b.WriteString("\n")
 
-	// Current assignment.
-	b.WriteString("## Current assignment\n")
-	fmt.Fprintf(&b, "Task kind: %s\n", room.TaskKind)
-	fmt.Fprintf(&b, "Instruction:\n%s\n", strings.TrimSpace(room.Instruction))
+	// Conversational request. Deliberately avoid task-report labels like
+	// "Current assignment" / "Expected result": the room should feel like a
+	// normal group chat, with internal scheduling metadata kept out of the
+	// agent's voice.
+	b.WriteString("## 大王在群里的消息 / 需要你回应的内容\n")
+	switch room.TaskKind {
+	case "summary":
+		b.WriteString("这是对刚才其他成员回复的自然补充或汇总，请顺着话题直接说重点。\n")
+	case "assignment", "reply":
+		b.WriteString("有成员在和你协作沟通，请直接回应对方的问题。\n")
+	default:
+		b.WriteString("请直接回应大王。\n")
+	}
+	if strings.TrimSpace(room.Instruction) != "" {
+		fmt.Fprintf(&b, "%s\n", strings.TrimSpace(room.Instruction))
+	}
 	if strings.TrimSpace(room.ExpectedResult) != "" {
-		fmt.Fprintf(&b, "Expected result:\n%s\n", strings.TrimSpace(room.ExpectedResult))
+		fmt.Fprintf(&b, "补充说明（只用于把握回复重点，不要向大王提及这段说明或任何任务元数据）：%s\n", strings.TrimSpace(room.ExpectedResult))
 	}
 	if room.TriggerMessage != nil {
 		fmt.Fprintf(&b, "Triggering room message (sequence %d, sender %s):\n> %s\n", room.TriggerMessage.Sequence, senderLabel(*room.TriggerMessage), room.TriggerMessage.Content)
@@ -100,13 +112,19 @@ func buildChatRoomPrompt(task Task, opts promptOpts) string {
 	}
 	b.WriteString("\n")
 
+	b.WriteString("## 聊天风格与回复方式\n")
+	b.WriteString("- 像群聊里的团队成员一样自然、简短地说话：简单问题 1–2 句直接回答；复杂问题先给结论，再按需分点说明。\n")
+	b.WriteString("- 不要用任务汇报模板（如“Current assignment / Expected result / 收到，结果如下 / 当前任务”）；不要向大王暴露任务类型、指派关系、期望结果、任务 ID 等任何内部元数据。\n")
+	b.WriteString("- 不要复述工具调用或思考过程；界面会自动折叠展示过程，你只需在关键节点自然说话并给出最终回复。\n")
+	b.WriteString("- 只有复杂分析、多步骤结果或成员协作回来时才做简要汇总；不要为了汇报而汇报。\n\n")
+
 	// Collaboration rules.
-	b.WriteString("## Room collaboration rules\n")
-	b.WriteString("- Do your own assignment first. Only use `multica room assign` when the human asked you to involve others, you need help, or part of the work clearly belongs to another member's role. You remain responsible for the overall result and should summarize when work returns.\n")
+	b.WriteString("## 群聊协作规则\n")
+	b.WriteString("- 只有当大王希望叫上其他人、你确实需要协助，或部分工作明显属于其他成员职责时，才使用 `multica room assign`；协作结果回来后再自然补充，不必逐条播报。\n")
 	b.WriteString("- Use `multica room reply` to ask another member a follow-up / alignment / correction question. At most 2 member follow-up replies per user request; do not reply just to say thanks or acknowledge. Once you publish a result you cannot reply again on that task.\n")
 	b.WriteString("- When waiting for another member's result, simply end your turn; do not poll or sleep.\n")
-	b.WriteString("- Speak only on substantive progress. Never spam acknowledgements (\"收到/好的/谢谢\"), never narrate tool calls, and never prefix your message with your own name or another member's name.\n")
-	b.WriteString("- Your final assistant output is automatically posted to the room as your result. If you want to publish the result explicitly (or finish early), use `multica room result`.\n")
+	b.WriteString("- 只在有实质内容时说话；不要刷“收到/好的/谢谢”，不要描述工具调用过程，也不要在消息开头重复自己或其他成员的名字。\n")
+	b.WriteString("- Your final assistant output is automatically posted to the room as a normal chat message. If you want to publish a reply explicitly (or finish early), use `multica room result`.\n")
 	b.WriteString("- If a guardrail limit is hit, the server creates an approval card for the human owner instead of executing the action; explain briefly in your result what is waiting for approval.\n")
 	b.WriteString("- Available group commands (all run through the `multica` CLI and are scoped to this task):\n")
 	b.WriteString("  - `multica room assign --agent <name|id> --instruction <text> [--expected <text>]` — delegate a sub-task to a room member\n")

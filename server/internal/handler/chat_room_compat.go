@@ -69,8 +69,9 @@ func chatRoomRunContextView(m ChatRoomMessageView) string {
 // server writes the agent's final output into the room on completion.
 func buildLegacyChatRoomPrompt(room db.ChatRoom, ctxRoom *ChatRoomRunContext, rt db.ChatRoomTask) string {
 	var b strings.Builder
-	b.WriteString("你正在 Multica 的一个群聊房间里回复大王。请直接给出给大王的最终回复，你的最终回答会自动发送到群里。\n")
-	b.WriteString("当前运行时可能不支持群聊专用命令，不要调用 `multica room` 命令，直接用文字回复即可。\n\n")
+	b.WriteString("你正在 Multica 的一个群聊房间里，像团队一员一样自然地和大王聊天。直接给出给大王的最终回复，你的最终回答会自动发送到群里。\n")
+	b.WriteString("当前运行时可能不支持群聊专用命令，不要调用 `multica room` 命令，直接用文字回复即可。\n")
+	b.WriteString("回复风格：像群成员一样自然、简短。简单问题 1–2 句直接回答；复杂问题先给结论，再按需分点说明。不要用“收到，结果如下/当前任务/期望结果”式任务汇报腔，也不要向大王暴露任务、指派、期望结果、任务 ID 等内部元数据；不要复述工具调用过程。\n\n")
 	fmt.Fprintf(&b, "群聊名称：%s\n", room.Title)
 	if strings.TrimSpace(room.Instructions) != "" {
 		fmt.Fprintf(&b, "群聊说明 / 额外规则：%s\n", strings.TrimSpace(room.Instructions))
@@ -108,10 +109,10 @@ func buildLegacyChatRoomPrompt(room db.ChatRoom, ctxRoom *ChatRoomRunContext, rt
 			b.WriteString("\n")
 		}
 	}
-	b.WriteString("\n当前任务：\n")
+	b.WriteString("\n需要你回应的是：\n")
 	b.WriteString(strings.TrimSpace(rt.Instruction))
 	if strings.TrimSpace(rt.ExpectedResult) != "" {
-		fmt.Fprintf(&b, "\n期望结果：%s", strings.TrimSpace(rt.ExpectedResult))
+		fmt.Fprintf(&b, "\n补充说明（只用于把握回复重点，不要向大王提及）：%s", strings.TrimSpace(rt.ExpectedResult))
 	}
 	b.WriteString("\n")
 	return b.String()

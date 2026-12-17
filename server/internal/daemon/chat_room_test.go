@@ -60,9 +60,19 @@ func TestBuildChatRoomPromptInjectsRoomContextAndSafetyMarkers(t *testing.T) {
 		"5 older messages omitted",
 		"#3 [message] 大王: 帮我调研一下",
 		"#4 [message] 队长: 需要你先查资料",
+		"自然、简短",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("room prompt missing %q\n--- output ---\n%s", want, out)
+		}
+	}
+	for _, forbidden := range []string{
+		"## Current assignment",
+		"Task kind:",
+		"Expected result:",
+	} {
+		if strings.Contains(out, forbidden) {
+			t.Errorf("room prompt still exposes task-report metadata %q\n--- output ---\n%s", forbidden, out)
 		}
 	}
 }

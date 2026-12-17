@@ -459,7 +459,8 @@
       "heading": "Tareas activas",
       "more_aria": "Acciones de la tarea",
       "reassign_to": "Reasignar a {{name}}",
-      "stop": "Detener tarea"
+      "stop": "Detener tarea",
+      "queued_hint": "Procesando el mensaje anterior, te respondo en un momento…"
     },
     "messages": {
       "empty": "Aún no hay mensajes. Un mensaje normal lo recibe primero el líder; usa @ para llamar a un miembro o @all para despertar a todos.",

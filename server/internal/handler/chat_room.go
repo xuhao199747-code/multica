@@ -888,9 +888,9 @@ func (h *Handler) SendChatRoomMessage(w http.ResponseWriter, r *http.Request) {
 	var created []db.ChatRoomTask
 	for _, target := range targets {
 		instruction := content
-		expected := "回答大王的消息；如需要分工，可派给其他成员并在结果回来后汇总。"
+		expected := "像群里的队长一样自然回复大王；简单问题 1–2 句，复杂问题再分点，需要时再安排其他成员。"
 		if target.Role != "leader" {
-			expected = "完成被叫到的任务，并把结果发回群里。"
+			expected = "像群成员一样自然回复大王，直接把结果说清楚。"
 		}
 		roomTask, terr := h.createAndEnqueueRoomRootTask(r.Context(), room, target.AgentID, target.Role, instruction, expected, message.ID, parseUUID(userID), all)
 		if terr != nil {

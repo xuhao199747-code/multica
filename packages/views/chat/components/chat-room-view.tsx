@@ -9,10 +9,7 @@ import {
   Brain,
   Check,
   Clock,
-  CornerDownRight,
-  Ellipsis,
   FolderKanban,
-  Loader2,
   MoreHorizontal,
   Pencil,
   RefreshCw,
@@ -58,7 +55,6 @@ import type {
   Agent,
   ChatRoomApproval,
   ChatRoomMessage,
-  ChatRoomTask,
   Project,
   Squad,
 } from "@multica/core/types";
@@ -108,7 +104,7 @@ type ConfirmAction =
   | { kind: "clear-memories" }
   | { kind: "delete-room" };
 
-type RoomDialog = "none" | "members" | "memories" | "settings" | "project";
+type RoomDialog = "none" | "members" | "memories" | "settings" | "project" | "tasks";
 
 export function ChatRoomView({
   wsId,
@@ -275,8 +271,7 @@ export function ChatRoomView({
       activeTasks.filter(
         (task) =>
           (task.state === "queued" || task.state === "running") &&
-          !!task.agent_task_id &&
-          !persistedTaskIds.has(task.agent_task_id) &&
+          !(task.agent_task_id && persistedTaskIds.has(task.agent_task_id)) &&
           !(task.result_message_id && persistedMessageIds.has(task.result_message_id)),
       ),
     [activeTasks, persistedTaskIds, persistedMessageIds],
@@ -371,6 +366,27 @@ export function ChatRoomView({
       toast.success(t(($) => $.room.view.stop_all_success, { count: res.stopped }));
     } catch (err) {
       toastError(err, t(($) => $.room.view.stop_all_failed));
+    }
+  };
+
+  const handleStopTask = async (taskId: string) => {
+    try {
+      await taskControls.stop.mutateAsync(taskId);
+    } catch (err) {
+      toastError(err, t(($) => $.room.tasks.stop_failed));
+    }
+  };
+
+  const handleReassignTask = async (taskId: string, agentId: string) => {
+    try {
+      await taskControls.reassign.mutateAsync({ taskId, agentId });
+      toast.success(
+        t(($) => $.room.tasks.reassign_success, {
+          name: memberName(agentId),
+        }),
+      );
+    } catch (err) {
+      toastError(err, t(($) => $.room.tasks.reassign_failed));
     }
   };
 
@@ -576,6 +592,10 @@ export function ChatRoomView({
               {activeTasks.length > 0 && (
                 <>
                   <DropdownMenuSeparator />
+                  <DropdownMenuItem onClick={() => setDialog("tasks")}>
+                    <Clock className="h-4 w-4" />
+                    {t(($) => $.room.tasks.heading)}
+                  </DropdownMenuItem>
                   <DropdownMenuItem
                     disabled={taskControls.stopAll.isPending}
                     onClick={() => void handleStopAll()}
@@ -640,48 +660,20 @@ export function ChatRoomView({
               }}
             />
           ))}
-          {liveTasks.map((task) =>
-            task.agent_task_id ? (
-              <LiveTaskMessageRow
-                key={`live:${task.agent_task_id}`}
-                taskId={task.agent_task_id}
-                createdAt={task.created_at}
-                status={task.state}
-                agentName={memberName(task.owner_agent_id)}
-              />
-            ) : null,
-          )}
+          {liveTasks.map((task) => (
+            <LiveTaskMessageRow
+              key={`live:${task.id}`}
+              taskId={task.agent_task_id}
+              createdAt={task.created_at}
+              status={task.state}
+              agentId={task.owner_agent_id}
+              agentName={memberName(task.owner_agent_id)}
+              isLeader={task.owner_agent_id === room.lead_agent_id}
+              timeLabel={timeLabel(task.created_at, locale)}
+            />
+          ))}
         </div>
       </div>
-
-      {activeTasks.length > 0 && (
-        <RoomTaskQueue
-          tasks={activeTasks}
-          room={room}
-          memberName={memberName}
-          stopPending={taskControls.stop.isPending}
-          reassignPending={taskControls.reassign.isPending}
-          onStop={async (taskId) => {
-            try {
-              await taskControls.stop.mutateAsync(taskId);
-            } catch (err) {
-              toastError(err, t(($) => $.room.tasks.stop_failed));
-            }
-          }}
-          onReassign={async (taskId, agentId) => {
-            try {
-              await taskControls.reassign.mutateAsync({ taskId, agentId });
-              toast.success(
-                t(($) => $.room.tasks.reassign_success, {
-                  name: memberName(agentId),
-                }),
-              );
-            } catch (err) {
-              toastError(err, t(($) => $.room.tasks.reassign_failed));
-            }
-          }}
-        />
-      )}
 
       <div className={cn(CHAT_GUTTER, "relative z-10 pb-3 pt-0")}>
         <div className={CHAT_COLUMN}>
@@ -1180,6 +1172,103 @@ export function ChatRoomView({
         </DialogContent>
       </Dialog>
 
+      <Dialog
+        open={dialog === "tasks"}
+        onOpenChange={(open) => {
+          if (!open) setDialog("none");
+        }}
+      >
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{t(($) => $.room.tasks.heading)}</DialogTitle>
+            <DialogDescription className="sr-only">
+              {t(($) => $.room.tasks.heading)}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="max-h-[55vh] space-y-2 overflow-y-auto pr-1">
+            {activeTasks.map((task) => {
+              const isPaused = task.state === "paused";
+              const stateLabel = isPaused
+                ? t(($) => $.room.tasks.paused)
+                : task.state === "queued"
+                  ? t(($) => $.room.tasks.queued)
+                  : t(($) => $.room.tasks.running);
+              const targets = (room.members ?? []).filter(
+                (m) => m.agent_id !== task.owner_agent_id,
+              );
+              return (
+                <div
+                  key={task.id}
+                  className="space-y-2 rounded-lg border border-surface-border bg-surface-raised px-2.5 py-2"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <ActorAvatar
+                      actorType="agent"
+                      actorId={task.owner_agent_id}
+                      name={memberName(task.owner_agent_id)}
+                      size="sm"
+                      profileLink={false}
+                    />
+                    <span className="min-w-0 truncate text-body font-medium">
+                      {memberName(task.owner_agent_id)}
+                    </span>
+                    <span className="ml-auto shrink-0 text-micro text-muted-foreground">
+                      {stateLabel}
+                    </span>
+                  </div>
+                  {task.instruction ? (
+                    <p className="whitespace-pre-wrap break-words text-caption text-muted-foreground">
+                      {task.instruction}
+                    </p>
+                  ) : null}
+                  {task.wait_reason ? (
+                    <p className="text-micro text-muted-foreground">{task.wait_reason}</p>
+                  ) : null}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={taskControls.stop.isPending}
+                      onClick={() => void handleStopTask(task.id)}
+                    >
+                      <Square className="size-3" aria-hidden="true" />
+                      {t(($) => $.room.tasks.stop)}
+                    </Button>
+                    {!isPaused && targets.length > 0 && (
+                      <select
+                        aria-label={t(($) => $.room.tasks.more_aria)}
+                        className={cn(roomSelectClassName, "w-auto min-w-36 flex-1")}
+                        defaultValue=""
+                        disabled={taskControls.reassign.isPending}
+                        onChange={(e) => {
+                          const agentId = e.target.value;
+                          e.currentTarget.value = "";
+                          if (agentId) void handleReassignTask(task.id, agentId);
+                        }}
+                      >
+                        <option value="">{t(($) => $.room.tasks.more_aria)}</option>
+                        {targets.map((m) => (
+                          <option key={m.agent_id} value={m.agent_id}>
+                            {t(($) => $.room.tasks.reassign_to, {
+                              name: m.name ?? m.agent_id.slice(0, 8),
+                            })}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDialog("none")}>
+              {t(($) => $.room.settings.cancel)}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <AlertDialog
         open={!!confirmAction}
         onOpenChange={(open) => {
@@ -1207,146 +1296,6 @@ export function ChatRoomView({
     if (!el) return;
     stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 80;
   }
-}
-
-function RoomTaskQueue({
-  tasks,
-  room,
-  memberName,
-  stopPending,
-  reassignPending,
-  onStop,
-  onReassign,
-}: {
-  tasks: ChatRoomTask[];
-  room: { members?: { agent_id: string; name?: string; role: string }[] };
-  memberName: (id?: string) => string;
-  stopPending: boolean;
-  reassignPending: boolean;
-  onStop: (taskId: string) => void | Promise<void>;
-  onReassign: (taskId: string, agentId: string) => void | Promise<void>;
-}) {
-  const { t } = useT("chat");
-
-  return (
-    <div className={cn(CHAT_GUTTER, "relative z-0 -mb-3")}>
-      <div className={CHAT_COLUMN}>
-        <section
-          aria-label={t(($) => $.room.tasks.heading)}
-          className="mx-3 overflow-hidden rounded-lg border border-surface-border bg-surface pb-4"
-        >
-          <div className="max-h-40 overflow-y-auto px-2 py-1">
-            {tasks.map((task) => {
-              const isPaused = task.state === "paused";
-              const isQueued = task.state === "queued";
-              const stateLabel = isPaused
-                ? t(($) => $.room.tasks.paused)
-                : isQueued
-                  ? task.wait_reason
-                    ? `${t(($) => $.room.tasks.queued)} · ${task.wait_reason}`
-                    : t(($) => $.room.tasks.queued)
-                  : t(($) => $.room.tasks.running);
-              const taskTitle = task.wait_reason
-                ? `${task.instruction}\n${task.wait_reason}`
-                : task.instruction;
-              const targets = (room.members ?? []).filter(
-                (m) => m.agent_id !== task.owner_agent_id,
-              );
-              return (
-                <div
-                  key={task.id}
-                  className="flex min-h-7 w-full min-w-0 items-center gap-2 rounded-md px-1.5 py-0.5 text-caption"
-                >
-                  {isPaused ? (
-                    <TriangleAlert
-                      className="size-3.5 shrink-0 text-warning"
-                      aria-hidden="true"
-                    />
-                  ) : isQueued ? (
-                    <Clock
-                      className="size-3.5 shrink-0 text-faint-foreground"
-                      aria-hidden="true"
-                    />
-                  ) : (
-                    <Loader2
-                      className="size-3.5 shrink-0 animate-spin text-success motion-reduce:animate-none"
-                      aria-hidden="true"
-                    />
-                  )}
-                  <span
-                    className="min-w-0 flex-1 truncate text-muted-foreground"
-                    title={taskTitle}
-                  >
-                    <span className="font-medium text-foreground/80">
-                      {memberName(task.owner_agent_id)}
-                    </span>
-                    <span> · {stateLabel}</span>
-                    {task.instruction ? <span> — {task.instruction}</span> : null}
-                  </span>
-                  <div className="flex shrink-0 items-center gap-0.5">
-                    <IconButton
-                      variant="ghost"
-                      size="icon-xs"
-                      className="shrink-0 text-muted-foreground"
-                      disabled={stopPending}
-                      label={t(($) => $.room.tasks.stop_aria)}
-                      onClick={() => void onStop(task.id)}
-                    >
-                      <Square aria-hidden="true" />
-                    </IconButton>
-                    <DropdownMenu>
-                      <DropdownMenuTrigger
-                        render={
-                          <IconButton
-                            variant="ghost"
-                            size="icon-xs"
-                            className="shrink-0 text-muted-foreground"
-                            disabled={reassignPending}
-                            label={t(($) => $.room.tasks.more_aria)}
-                          />
-                        }
-                      >
-                        <Ellipsis aria-hidden="true" />
-                      </DropdownMenuTrigger>
-                      <DropdownMenuContent
-                        align="end"
-                        side="top"
-                        sideOffset={6}
-                        className="w-auto"
-                      >
-                        {!isPaused &&
-                          targets.map((m) => (
-                            <DropdownMenuItem
-                              key={m.agent_id}
-                              disabled={reassignPending}
-                              onClick={() => void onReassign(task.id, m.agent_id)}
-                            >
-                              <CornerDownRight aria-hidden="true" />
-                              {t(($) => $.room.tasks.reassign_to, {
-                                name: m.name ?? m.agent_id.slice(0, 8),
-                              })}
-                            </DropdownMenuItem>
-                          ))}
-                        {!isPaused && targets.length > 0 && <DropdownMenuSeparator />}
-                        <DropdownMenuItem
-                          variant="destructive"
-                          disabled={stopPending}
-                          onClick={() => void onStop(task.id)}
-                        >
-                          <Square aria-hidden="true" />
-                          {t(($) => $.room.tasks.stop)}
-                        </DropdownMenuItem>
-                      </DropdownMenuContent>
-                    </DropdownMenu>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </section>
-      </div>
-    </div>
-  );
 }
 
 function RoomMessageRow({
@@ -1424,33 +1373,41 @@ function RoomMessageRow({
     ? currentUserName?.trim() || t(($) => $.room.messages.you)
     : memberName(message.sender_id);
   const isLeader = !isMember && message.sender_id === room.lead_agent_id;
-  const kindLabel =
-    message.message_kind === "assignment"
-      ? t(($) => $.room.messages.kind_assignment)
-      : message.message_kind === "reply"
-        ? t(($) => $.room.messages.kind_reply)
-        : undefined;
-  return (
-    <div className={cn("flex flex-col gap-1", isMember ? "items-end" : "items-start")}>
-      <div className="flex items-center gap-1.5 text-micro text-muted-foreground">
-        <span className="font-medium text-foreground/80">{sender}</span>
-        {isLeader && (
-          <span className="rounded-sm bg-muted px-1.5 py-0.5 text-micro">
-            {t(($) => $.room.messages.leader)}
-          </span>
-        )}
-        {kindLabel && (
-          <span className="rounded-sm bg-muted px-1.5 py-0.5 text-micro">{kindLabel}</span>
-        )}
-        <span>{timeLabel(message.created_at, locale)}</span>
+  if (isMember) {
+    return (
+      <div className="flex flex-col items-end gap-1">
+        <div className="flex items-center gap-1.5 text-micro text-muted-foreground">
+          <span className="font-medium text-foreground/80">{sender}</span>
+          <span>{timeLabel(message.created_at, locale)}</span>
+        </div>
+        <div className="max-w-[80%] whitespace-pre-wrap break-words rounded-2xl bg-muted px-3.5 py-2 text-body">
+          {message.content}
+        </div>
       </div>
-      <div
-        className={cn(
-          "max-w-[80%] whitespace-pre-wrap break-words rounded-2xl px-3.5 py-2 text-body",
-          isMember ? "bg-muted" : "border border-surface-border bg-surface-raised",
-        )}
-      >
-        {message.content}
+    );
+  }
+  return (
+    <div className="flex max-w-[88%] items-start gap-2">
+      <ActorAvatar
+        actorType="agent"
+        actorId={message.sender_id ?? ""}
+        name={sender}
+        size="sm"
+        profileLink={false}
+      />
+      <div className="flex min-w-0 flex-1 flex-col items-start gap-1">
+        <div className="flex items-center gap-1.5 text-micro text-muted-foreground">
+          <span className="font-medium text-foreground/80">{sender}</span>
+          {isLeader && (
+            <span className="rounded-sm bg-muted px-1.5 py-0.5 text-micro">
+              {t(($) => $.room.messages.leader)}
+            </span>
+          )}
+          <span>{timeLabel(message.created_at, locale)}</span>
+        </div>
+        <div className="max-w-[80%] whitespace-pre-wrap break-words rounded-2xl border border-surface-border bg-surface-raised px-3.5 py-2 text-body">
+          {message.content}
+        </div>
       </div>
     </div>
   );

@@ -459,7 +459,8 @@
       "heading": "Tarefas ativas",
       "more_aria": "Ações da tarefa",
       "reassign_to": "Reatribuir para {{name}}",
-      "stop": "Parar tarefa"
+      "stop": "Parar tarefa",
+      "queued_hint": "Processando a mensagem anterior, já te respondo…"
     },
     "messages": {
       "empty": "Nenhuma mensagem ainda. Uma mensagem simples vai primeiro para o líder; use @ para chamar um membro ou @all para acordar todos.",

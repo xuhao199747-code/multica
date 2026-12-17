@@ -451,7 +451,8 @@
       "heading": "進行中的任務",
       "more_aria": "任務操作",
       "reassign_to": "重新指派給 {{name}}",
-      "stop": "停止任務"
+      "stop": "停止任務",
+      "queued_hint": "正在處理上一則，稍後回覆…"
     },
     "messages": {
       "empty": "還沒有訊息。直接說話預設由隊長先接；用 @ 可以只叫某位成員，@all 喚醒全體。",
