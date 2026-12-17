@@ -325,6 +325,15 @@ describe("chat store — Ask Multica agent", () => {
     expect(createChatStore({ storage }).getState().quickChatAgentId).toBeNull();
   });
 
+  it("tracks the active group room without persisting it", () => {
+    const storage = memStorage();
+    const store = createChatStore({ storage });
+    expect(store.getState().activeRoomId).toBeNull();
+    store.getState().setActiveRoomId("room-1");
+    expect(store.getState().activeRoomId).toBe("room-1");
+    expect(createChatStore({ storage }).getState().activeRoomId).toBeNull();
+  });
+
   it("starts a new chat with that agent and no project, and asks for composer focus", () => {
     const store = createChatStore({ storage: memStorage() });
     const s = () => store.getState();

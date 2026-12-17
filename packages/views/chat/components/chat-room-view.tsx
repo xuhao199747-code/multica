@@ -5,6 +5,7 @@ import { isImeComposing } from "@multica/core/utils";
 import { useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
+  ArchiveRestore,
   AtSign,
   Brain,
   Check,
@@ -68,6 +69,7 @@ import {
   useDeleteChatRoom,
   useMarkChatRoomRead,
   useSendChatRoomMessage,
+  useSetChatRoomArchived,
   useUpdateChatRoom,
 } from "@multica/core/chat/rooms";
 import { ActorAvatar } from "../../common/actor-avatar";
@@ -152,6 +154,7 @@ export function ChatRoomView({
   const memoryOps = useChatRoomMemoryMutations(roomId);
   const taskControls = useChatRoomTaskControls(roomId);
   const { mutate: markRead } = useMarkChatRoomRead(roomId);
+  const setRoomArchived = useSetChatRoomArchived();
 
   const [draft, setDraft] = useState("");
   const [mentionOpen, setMentionOpen] = useState(false);
@@ -172,6 +175,15 @@ export function ChatRoomView({
   const stickToBottomRef = useRef(true);
   const forceScrollRef = useRef(false);
   const lastMarkedSequenceRef = useRef(0);
+  const roomArchived = room?.status === "archived";
+
+  useEffect(() => {
+    if (!roomArchived) return;
+    setMentionOpen(false);
+    setEditingTitle(false);
+    setEditingMemoryId(null);
+    setNewMemory("");
+  }, [roomArchived]);
 
   useEffect(() => {
     if (!room) return;
@@ -307,6 +319,7 @@ export function ChatRoomView({
   };
 
   const handleSend = async () => {
+    if (roomArchived) return;
     const content = draft.trim();
     if (!content) return;
     forceScrollRef.current = true;
@@ -322,6 +335,7 @@ export function ChatRoomView({
   };
 
   const handleRenameTitle = async (value: string) => {
+    if (roomArchived) return;
     setEditingTitle(false);
     const title = value.trim();
     if (!title || title === room?.title) return;
@@ -334,6 +348,7 @@ export function ChatRoomView({
   };
 
   const handleSaveSettings = async () => {
+    if (roomArchived) return;
     if (!settingsTitle.trim()) {
       toast.error(t(($) => $.room.settings.title_required));
       return;
@@ -351,6 +366,7 @@ export function ChatRoomView({
   };
 
   const handleSaveProject = async () => {
+    if (roomArchived) return;
     try {
       await updateRoom.mutateAsync({
         project_id: settingsProjectId || null,
@@ -364,6 +380,7 @@ export function ChatRoomView({
   };
 
   const handleStopAll = async () => {
+    if (roomArchived) return;
     try {
       const res = await taskControls.stopAll.mutateAsync();
       toast.success(t(($) => $.room.view.stop_all_success, { count: res.stopped }));
@@ -373,6 +390,7 @@ export function ChatRoomView({
   };
 
   const handleStopTask = async (taskId: string) => {
+    if (roomArchived) return;
     try {
       await taskControls.stop.mutateAsync(taskId);
     } catch (err) {
@@ -381,6 +399,7 @@ export function ChatRoomView({
   };
 
   const handleReassignTask = async (taskId: string, agentId: string) => {
+    if (roomArchived) return;
     try {
       await taskControls.reassign.mutateAsync({ taskId, agentId });
       toast.success(
@@ -394,6 +413,7 @@ export function ChatRoomView({
   };
 
   const handleAddMemory = async () => {
+    if (roomArchived) return;
     const text = newMemory.trim();
     if (!text) return;
     if (charCount(text) > memoryMaxChars) {
@@ -413,6 +433,7 @@ export function ChatRoomView({
   };
 
   const handleSaveMemory = async (memoryId: string) => {
+    if (roomArchived) return;
     const text = editingMemoryText.trim();
     if (!text) return;
     if (charCount(text) > memoryMaxChars) {
@@ -432,6 +453,7 @@ export function ChatRoomView({
     setConfirmAction(null);
     if (!action) return;
     if (action.kind === "remove-member") {
+      if (roomArchived) return;
       try {
         await memberOps.remove.mutateAsync(action.agentId);
       } catch (err) {
@@ -440,6 +462,7 @@ export function ChatRoomView({
       return;
     }
     if (action.kind === "delete-memory") {
+      if (roomArchived) return;
       try {
         await memoryOps.remove.mutateAsync(action.memoryId);
       } catch (err) {
@@ -448,6 +471,7 @@ export function ChatRoomView({
       return;
     }
     if (action.kind === "clear-memories") {
+      if (roomArchived) return;
       try {
         await memoryOps.clear.mutateAsync();
         toast.success(t(($) => $.room.memories.clear_success));
@@ -525,7 +549,19 @@ export function ChatRoomView({
               }
             : null;
 
-  const headerTitle = editingTitle ? (
+  const headerTitle = roomArchived ? (
+    <div className="flex min-w-0 items-center gap-1.5">
+      <span className="min-w-0 truncate text-body font-medium text-foreground">
+        {room.title}
+      </span>
+      <span
+        data-room-archived=""
+        className="shrink-0 rounded-sm bg-muted px-1.5 py-0.5 text-micro font-medium text-muted-foreground"
+      >
+        {t(($) => $.list.archived_title)}
+      </span>
+    </div>
+  ) : editingTitle ? (
     <div className="min-w-0 max-w-96 flex-1">
       <SessionRenameInput
         initialValue={room.title}
@@ -571,11 +607,25 @@ export function ChatRoomView({
               <MoreHorizontal className="h-4 w-4" />
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-auto">
-              <DropdownMenuItem onClick={() => setEditingTitle(true)}>
-                <Pencil className="h-4 w-4" />
-                {t(($) => $.room.header.rename)}
-              </DropdownMenuItem>
-              <DropdownMenuSeparator />
+              {roomArchived ? (
+                <>
+                  <DropdownMenuItem
+                    onClick={() => setRoomArchived.mutate({ roomId, archived: false })}
+                  >
+                    <ArchiveRestore className="h-4 w-4" />
+                    {t(($) => $.list.unarchive)}
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                </>
+              ) : (
+                <>
+                  <DropdownMenuItem onClick={() => setEditingTitle(true)}>
+                    <Pencil className="h-4 w-4" />
+                    {t(($) => $.room.header.rename)}
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                </>
+              )}
               <DropdownMenuItem onClick={() => setDialog("members")}>
                 <Users className="h-4 w-4" />
                 {t(($) => $.room.menu.members)}
@@ -584,28 +634,32 @@ export function ChatRoomView({
                 <Brain className="h-4 w-4" />
                 {t(($) => $.room.menu.memories)}
               </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => setDialog("settings")}>
-                <Settings2 className="h-4 w-4" />
-                {t(($) => $.room.menu.settings)}
-              </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => setDialog("project")}>
-                <FolderKanban className="h-4 w-4" />
-                {t(($) => $.room.menu.project)}
-              </DropdownMenuItem>
-              {activeTasks.length > 0 && (
+              {!roomArchived && (
                 <>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem onClick={() => setDialog("tasks")}>
-                    <Clock className="h-4 w-4" />
-                    {t(($) => $.room.tasks.heading)}
+                  <DropdownMenuItem onClick={() => setDialog("settings")}>
+                    <Settings2 className="h-4 w-4" />
+                    {t(($) => $.room.menu.settings)}
                   </DropdownMenuItem>
-                  <DropdownMenuItem
-                    disabled={taskControls.stopAll.isPending}
-                    onClick={() => void handleStopAll()}
-                  >
-                    <Square className="h-4 w-4" />
-                    {t(($) => $.room.menu.stop_all)}
+                  <DropdownMenuItem onClick={() => setDialog("project")}>
+                    <FolderKanban className="h-4 w-4" />
+                    {t(($) => $.room.menu.project)}
                   </DropdownMenuItem>
+                  {activeTasks.length > 0 && (
+                    <>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem onClick={() => setDialog("tasks")}>
+                        <Clock className="h-4 w-4" />
+                        {t(($) => $.room.tasks.heading)}
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        disabled={taskControls.stopAll.isPending}
+                        onClick={() => void handleStopAll()}
+                      >
+                        <Square className="h-4 w-4" />
+                        {t(($) => $.room.menu.stop_all)}
+                      </DropdownMenuItem>
+                    </>
+                  )}
                 </>
               )}
               <DropdownMenuSeparator />
@@ -645,9 +699,10 @@ export function ChatRoomView({
                   ? approvalById.get(String(m.metadata.approval_id))
                   : undefined
               }
-              approving={taskControls.approve.isPending}
-              rejecting={taskControls.reject.isPending}
+              approving={roomArchived || taskControls.approve.isPending}
+              rejecting={roomArchived || taskControls.reject.isPending}
               onApprove={async (id) => {
+                if (roomArchived) return;
                 try {
                   await taskControls.approve.mutateAsync(id);
                 } catch (err) {
@@ -655,6 +710,7 @@ export function ChatRoomView({
                 }
               }}
               onReject={async (id) => {
+                if (roomArchived) return;
                 try {
                   await taskControls.reject.mutateAsync(id);
                 } catch (err) {
@@ -690,7 +746,7 @@ export function ChatRoomView({
               }
             }}
           >
-            {mentionOpen && (
+            {mentionOpen && !roomArchived && (
               <div
                 role="listbox"
                 aria-label={t(($) => $.room.composer.mention_aria)}
@@ -723,10 +779,16 @@ export function ChatRoomView({
             <div className="rounded-lg border border-surface-border bg-surface transition-[border-color,box-shadow] focus-within:border-brand focus-within:ring-2 focus-within:ring-ring/20">
               <textarea
                 aria-label={t(($) => $.room.composer.input_aria)}
-                className="min-h-16 w-full resize-none bg-transparent px-3 py-2 text-body outline-none placeholder:text-muted-foreground"
-                placeholder={t(($) => $.room.composer.placeholder)}
+                disabled={roomArchived}
+                className="min-h-16 w-full resize-none bg-transparent px-3 py-2 text-body outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-60"
+                placeholder={
+                  roomArchived
+                    ? t(($) => $.input.placeholder_archived)
+                    : t(($) => $.room.composer.placeholder)
+                }
                 value={draft}
                 onChange={(e) => {
+                  if (roomArchived) return;
                   const next = e.target.value;
                   setDraft(next);
                   if (next.endsWith("@")) {
@@ -737,7 +799,7 @@ export function ChatRoomView({
                   }
                 }}
                 onKeyDown={(e) => {
-                  if (isImeComposing(e)) return;
+                  if (roomArchived || isImeComposing(e)) return;
                   if (mentionOpen && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
                     e.preventDefault();
                     setMentionIndex((index) =>
@@ -765,7 +827,9 @@ export function ChatRoomView({
                   variant="ghost"
                   size="sm"
                   aria-expanded={mentionOpen}
+                  disabled={roomArchived}
                   onClick={() => {
+                    if (roomArchived) return;
                     setMentionOpen((v) => !v);
                     setMentionIndex(0);
                   }}
@@ -775,7 +839,7 @@ export function ChatRoomView({
                 </Button>
                 <Button
                   size="sm"
-                  disabled={!draft.trim() || sendMessage.isPending}
+                  disabled={roomArchived || !draft.trim() || sendMessage.isPending}
                   onClick={() => void handleSend()}
                 >
                   {t(($) => $.room.composer.send)}
@@ -830,13 +894,15 @@ export function ChatRoomView({
                     variant="ghost"
                     size="sm"
                     className="text-muted-foreground hover:text-destructive"
-                    disabled={memberOps.remove.isPending}
+                    disabled={roomArchived || memberOps.remove.isPending}
                     onClick={() =>
-                      setConfirmAction({
-                        kind: "remove-member",
-                        agentId: m.agent_id,
-                        name: m.name ?? m.agent_id.slice(0, 8),
-                      })
+                      roomArchived
+                        ? undefined
+                        : setConfirmAction({
+                            kind: "remove-member",
+                            agentId: m.agent_id,
+                            name: m.name ?? m.agent_id.slice(0, 8),
+                          })
                     }
                   >
                     <Trash2 className="size-3.5" />
@@ -851,7 +917,7 @@ export function ChatRoomView({
               aria-label={t(($) => $.room.members.add_aria)}
               className={cn(roomSelectClassName, "w-auto min-w-40 flex-1 sm:flex-none")}
               value={addAgentId}
-              disabled={availableToAdd.length === 0 || memberOps.add.isPending}
+              disabled={roomArchived || availableToAdd.length === 0 || memberOps.add.isPending}
               onChange={(e) => setAddAgentId(e.target.value)}
             >
               <option value="">
@@ -867,8 +933,9 @@ export function ChatRoomView({
             </select>
             <Button
               size="sm"
-              disabled={!addAgentId || memberOps.add.isPending}
+              disabled={roomArchived || !addAgentId || memberOps.add.isPending}
               onClick={async () => {
+                if (roomArchived) return;
                 try {
                   await memberOps.add.mutateAsync(addAgentId);
                   setAddAgentId("");
@@ -883,8 +950,9 @@ export function ChatRoomView({
             <Button
               variant="outline"
               size="sm"
-              disabled={!room.squad_id || memberOps.sync.isPending}
+              disabled={roomArchived || !room.squad_id || memberOps.sync.isPending}
               onClick={async () => {
+                if (roomArchived) return;
                 try {
                   await memberOps.sync.mutateAsync();
                   toast.success(t(($) => $.room.members.sync_success));
@@ -931,8 +999,10 @@ export function ChatRoomView({
               })}
               maxLength={memoryMaxChars}
               value={newMemory}
+              disabled={roomArchived}
               onChange={(e) => setNewMemory(e.target.value)}
               onKeyDown={(e) => {
+                if (roomArchived) return;
                 if (e.key === "Enter" && !isImeComposing(e)) {
                   e.preventDefault();
                   void handleAddMemory();
@@ -942,6 +1012,7 @@ export function ChatRoomView({
             <Button
               size="sm"
               disabled={
+                roomArchived ||
                 !newMemory.trim() ||
                 newMemoryChars > memoryMaxChars ||
                 memories.length >= memoryLimit ||
@@ -954,8 +1025,10 @@ export function ChatRoomView({
             <Button
               variant="outline"
               size="sm"
-              disabled={memories.length === 0 || memoryOps.clear.isPending}
-              onClick={() => setConfirmAction({ kind: "clear-memories" })}
+              disabled={roomArchived || memories.length === 0 || memoryOps.clear.isPending}
+              onClick={() =>
+                roomArchived ? undefined : setConfirmAction({ kind: "clear-memories" })
+              }
             >
               {t(($) => $.room.memories.clear)}
             </Button>
@@ -999,6 +1072,7 @@ export function ChatRoomView({
                       <Button
                         size="sm"
                         disabled={
+                          roomArchived ||
                           !editingMemoryText.trim() ||
                           editingMemoryChars > memoryMaxChars ||
                           memoryOps.update.isPending
@@ -1038,7 +1112,9 @@ export function ChatRoomView({
                         variant="ghost"
                         size="icon-sm"
                         aria-label={t(($) => $.room.memories.edit_action_aria)}
+                        disabled={roomArchived}
                         onClick={() => {
+                          if (roomArchived) return;
                           setEditingMemoryId(m.id);
                           setEditingMemoryText(m.text);
                         }}
@@ -1049,9 +1125,11 @@ export function ChatRoomView({
                         variant="ghost"
                         size="icon-sm"
                         aria-label={t(($) => $.room.memories.delete_action_aria)}
-                        disabled={memoryOps.remove.isPending}
+                        disabled={roomArchived || memoryOps.remove.isPending}
                         onClick={() =>
-                          setConfirmAction({ kind: "delete-memory", memoryId: m.id })
+                          roomArchived
+                            ? undefined
+                            : setConfirmAction({ kind: "delete-memory", memoryId: m.id })
                         }
                       >
                         <Trash2 className="size-3.5" />
@@ -1066,7 +1144,7 @@ export function ChatRoomView({
       </Dialog>
 
       <Dialog
-        open={dialog === "settings"}
+        open={dialog === "settings" && !roomArchived}
         onOpenChange={(open) => {
           if (!open) setDialog("none");
         }}
@@ -1124,7 +1202,7 @@ export function ChatRoomView({
       </Dialog>
 
       <Dialog
-        open={dialog === "project"}
+        open={dialog === "project" && !roomArchived}
         onOpenChange={(open) => {
           if (!open) setDialog("none");
         }}
@@ -1176,7 +1254,7 @@ export function ChatRoomView({
       </Dialog>
 
       <Dialog
-        open={dialog === "tasks"}
+        open={dialog === "tasks" && !roomArchived}
         onOpenChange={(open) => {
           if (!open) setDialog("none");
         }}
@@ -1231,7 +1309,7 @@ export function ChatRoomView({
                     <Button
                       variant="outline"
                       size="sm"
-                      disabled={taskControls.stop.isPending}
+                      disabled={roomArchived || taskControls.stop.isPending}
                       onClick={() => void handleStopTask(task.id)}
                     >
                       <Square className="size-3" aria-hidden="true" />
@@ -1242,8 +1320,9 @@ export function ChatRoomView({
                         aria-label={t(($) => $.room.tasks.more_aria)}
                         className={cn(roomSelectClassName, "w-auto min-w-36 flex-1")}
                         defaultValue=""
-                        disabled={taskControls.reassign.isPending}
+                        disabled={roomArchived || taskControls.reassign.isPending}
                         onChange={(e) => {
+                          if (roomArchived) return;
                           const agentId = e.target.value;
                           e.currentTarget.value = "";
                           if (agentId) void handleReassignTask(task.id, agentId);

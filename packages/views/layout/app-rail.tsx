@@ -101,15 +101,22 @@ function useRailBadges(guest: boolean): Partial<Record<RailSpaceId, RailBadge>> 
   // app is in the foreground. Backgrounded, auto mark-read is suppressed
   // (MUL-4485), so the reply stays unread and must count.
   const activeChatSessionId = useChatStore((s) => s.activeSessionId);
+  const activeChatRoomId = useChatStore((s) => s.activeRoomId);
   const floatingChatOpen = useChatStore((s) => s.isOpen);
   const appForeground = useAppForeground();
+  const onChatRoute = isPathWithin(pathname, p.chat());
   const viewedChatSessionId =
-    appForeground && (floatingChatOpen || isPathWithin(pathname, p.chat()))
+    appForeground && (floatingChatOpen || onChatRoute)
       ? activeChatSessionId
       : null;
+  // Floating window never shows group rooms, so only exclude one while the
+  // Chat page itself is on screen; foregrounded chat room reads auto-mark
+  // read, and until that lands the badge must not briefly count it.
+  const viewedChatRoomId =
+    appForeground && onChatRoute ? activeChatRoomId : null;
   const chatUnread = useMemo(
-    () => countUnreadChatMessages(chatSessions, viewedChatSessionId, chatRooms),
-    [chatSessions, viewedChatSessionId, chatRooms],
+    () => countUnreadChatMessages(chatSessions, viewedChatSessionId, chatRooms, viewedChatRoomId),
+    [chatSessions, viewedChatSessionId, chatRooms, viewedChatRoomId],
   );
 
   const { stuck } = useTeamAgentStatus(memberWsId);

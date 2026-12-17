@@ -200,7 +200,10 @@ vi.mock("@multica/core/platform", async (importOriginal) => ({
 // DOM frozen on the first commit — which silently hides exactly the class of
 // bug the StrictMode regression below exists to catch.
 const storeRef = vi.hoisted(() => ({
-  current: { activeSessionId: null as string | null },
+  current: {
+    activeSessionId: null as string | null,
+    activeRoomId: null as string | null | undefined,
+  } as { activeSessionId: string | null; activeRoomId?: string | null },
 }));
 const storeListeners = vi.hoisted(() => new Set<() => void>());
 const availableAgentsRef = vi.hoisted(() => ({ current: [] as Agent[] }));
@@ -210,6 +213,12 @@ const mockToastError = vi.hoisted(() => vi.fn());
 const mockSetActiveSession = vi.hoisted(() =>
   vi.fn((id: string | null) => {
     storeRef.current = { ...storeRef.current, activeSessionId: id };
+    storeListeners.forEach((l) => l());
+  }),
+);
+const mockSetActiveRoomId = vi.hoisted(() =>
+  vi.fn((id: string | null) => {
+    storeRef.current = { ...storeRef.current, activeRoomId: id };
     storeListeners.forEach((l) => l());
   }),
 );
@@ -224,9 +233,15 @@ vi.mock("sonner", () => ({
 
 vi.mock("@multica/core/chat", () => ({
   useChatStore: Object.assign(
-    (selector?: (s: { activeSessionId: string | null }) => unknown) =>
-      selector ? selector(storeRef.current) : storeRef.current,
-    { getState: () => storeRef.current },
+    (selector?: (s: {
+      activeSessionId: string | null;
+      activeRoomId?: string | null;
+      setActiveRoomId: (id: string | null) => void;
+    }) => unknown) =>
+      selector
+        ? selector({ ...storeRef.current, setActiveRoomId: mockSetActiveRoomId })
+        : storeRef.current,
+    { getState: () => ({ ...storeRef.current, setActiveRoomId: mockSetActiveRoomId }) },
   ),
 }));
 
