@@ -792,6 +792,11 @@ func main() {
 		chatRoomTaskTimeout = handler.DefaultChatRoomTaskTimeout
 	}
 	go runChatRoomSweeper(sweepCtx, h, chatRoomTaskTimeout)
+	chatRoomInternalQuiet := envDuration("MULTICA_CHAT_ROOM_INTERNAL_QUIET", handler.ChatRoomInternalQuietPeriod)
+	if chatRoomInternalQuiet <= 0 {
+		chatRoomInternalQuiet = handler.ChatRoomInternalQuietPeriod
+	}
+	go runChatRoomMaintenanceScheduler(sweepCtx, h, chatRoomInternalQuiet)
 	go runRuntimeSweeper(sweepCtx, queries, liveness, taskSvc, bus, runtimeReconnectGrace)
 	if telemetryWorker != nil {
 		go telemetryWorker.Run(sweepCtx)

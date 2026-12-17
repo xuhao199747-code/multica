@@ -5831,6 +5831,9 @@ WHERE agent_id = $1
   -- Keep this predicate in sync with handler.visibleTaskHistory.
   AND NOT (escalation_for_task_id IS NOT NULL AND started_at IS NULL
            AND status IN ('deferred', 'cancelled'))
+  -- Hidden group-chat maintenance tasks (memory review / rolling summary) are
+  -- runtime-internal and must never appear in user-facing task history.
+  AND COALESCE(context->>'internal_kind', '') NOT IN ('memory_review', 'room_summary')
   AND (created_at, id) < ($2::timestamptz, $3::uuid)
 ORDER BY created_at DESC, id DESC
 LIMIT $4

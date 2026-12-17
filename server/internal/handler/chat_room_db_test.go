@@ -250,6 +250,47 @@ func roomTaskByID(t *testing.T, taskID string) db.ChatRoomTask {
 	return task
 }
 
+// makeRoomQuiet backdates visible room activity so the debounce window passes
+// without sleeping in tests.
+func makeRoomQuiet(t *testing.T, roomID string) {
+	t.Helper()
+	ctx := context.Background()
+	past := time.Now().Add(-2 * ChatRoomInternalQuietPeriod)
+	for _, q := range []string{
+		`UPDATE chat_room SET updated_at = $2 WHERE id = $1`,
+		`UPDATE chat_room_message SET created_at = $2 WHERE room_id = $1`,
+		`UPDATE chat_room_task SET updated_at = $2 WHERE room_id = $1 AND kind NOT IN ('memory_review', 'room_summary')`,
+	} {
+		if _, err := testPool.Exec(ctx, q, roomID, past); err != nil {
+			t.Fatalf("make room quiet: %v", err)
+		}
+	}
+}
+
+// scheduleRoomInternal runs the real maintenance scheduler for one room after
+// its quiet window has elapsed.
+func scheduleRoomInternal(t *testing.T, roomID string) bool {
+	t.Helper()
+	makeRoomQuiet(t, roomID)
+	return testHandler.scheduleChatRoomInternalMaintenance(context.Background(), parseUUID(roomID), time.Now(), ChatRoomInternalQuietPeriod)
+}
+
+func seedRoomMessage(t *testing.T, roomID, content string) {
+	t.Helper()
+	ctx := context.Background()
+	roomUUID := parseUUID(roomID)
+	seq, err := testHandler.Queries.NextChatRoomSequence(ctx, roomUUID)
+	if err != nil {
+		t.Fatalf("allocate seq: %v", err)
+	}
+	if _, err := testHandler.Queries.CreateChatRoomMessage(ctx, db.CreateChatRoomMessageParams{
+		ID: parseUUID(uuid.NewString()), RoomID: roomUUID, Sequence: seq,
+		SenderType: "member", SenderID: parseUUID(testUserID), Content: content, MessageKind: "message",
+	}); err != nil {
+		t.Fatalf("seed room message: %v", err)
+	}
+}
+
 // ---- Acceptance 1 & 7: create snapshot, manual sync, member add/remove ----
 
 func TestChatRoomDB_CreateSnapshotAndMemberSync(t *testing.T) {
@@ -1096,6 +1137,12 @@ func TestChatRoomDB_LegacyRuntimeFallbackPromptAndInternalSkip(t *testing.T) {
 	if internal := roomInternalTasks(t, fx.RoomID); len(internal) != 0 {
 		t.Fatalf("legacy runtime received internal maintenance tasks: %+v", internal)
 	}
+	if scheduleRoomInternal(t, fx.RoomID) {
+		t.Fatal("legacy runtime scheduler must not enqueue internal maintenance")
+	}
+	if internal := roomInternalTasks(t, fx.RoomID); len(internal) != 0 {
+		t.Fatalf("legacy runtime scheduler created internal tasks: %+v", internal)
+	}
 }
 
 func TestChatRoomDB_StaleRoomTaskAutoFailsWithNotice(t *testing.T) {
@@ -1234,6 +1281,13 @@ func TestChatRoomDB_MemoryAutoReviewUsesLeaderRuntimeWithoutLLM(t *testing.T) {
 		}
 	})
 
+	// Completing a user turn must not immediately queue hidden maintenance.
+	if internal := roomInternalTasks(t, fx.RoomID); len(internal) != 0 {
+		t.Fatalf("completion enqueued internal tasks immediately: %+v", internal)
+	}
+	if !scheduleRoomInternal(t, fx.RoomID) {
+		t.Fatal("quiet idle room did not schedule internal memory review")
+	}
 	internalTask := claimNextRoomTask(t, runtimeID)
 	if internalTask.ChatRoom == nil || internalTask.ChatRoom.InternalKind != service.ChatRoomInternalKindMemoryReview || internalTask.ChatRoom.TaskKind != service.ChatRoomInternalKindMemoryReview {
 		t.Fatalf("expected internal memory_review claim, got %+v", internalTask.ChatRoom)
@@ -1480,18 +1534,22 @@ func TestChatRoomDB_InternalTasksDedupeOfflineAndFailureAreSilent(t *testing.T) 
 	fx := newChatRoomTestFixture(t, "", 0)
 	roomUUID := parseUUID(fx.RoomID)
 	_, _ = sendRoomMessage(t, fx.RoomID, "请记住我喜欢简洁")
-	// Complete the normal lead turn so the room's internal memory review is
-	// enqueued through the real orchestration path.
+	// Complete the normal lead turn, then let the quiet scheduler enqueue the
+	// room's internal memory review through the real orchestration path.
 	leadTask := claimNextRoomTask(t, runtimeID)
 	startRoomAgentTask(t, leadTask.ID)
 	completeRoomAgentTask(t, leadTask.ID, "收到", "sess-lead-dedupe")
+	if !scheduleRoomInternal(t, fx.RoomID) {
+		t.Fatal("quiet idle room did not schedule internal memory review")
+	}
 	testHandler.chatRoomMaybeEnqueueInternal(ctx, roomUUID, service.ChatRoomInternalKindMemoryReview)
 	testHandler.chatRoomMaybeEnqueueInternal(ctx, roomUUID, service.ChatRoomInternalKindMemoryReview)
 	testHandler.chatRoomMaybeEnqueueInternal(ctx, roomUUID, service.ChatRoomInternalKindRoomSummary)
 	if internal := roomInternalTasks(t, fx.RoomID); len(internal) != 1 || internal[0].Kind != service.ChatRoomInternalKindMemoryReview {
 		t.Fatalf("internal tasks after duplicate triggers = %+v", internal)
 	}
-	// Complete the active internal task, then a later trigger may create a new one.
+	// Complete the active internal task. The same unchanged room must not be
+	// reviewed again (no duplicate work on identical input).
 	internalTask := claimNextRoomTask(t, runtimeID)
 	if internalTask.ChatRoom == nil || internalTask.ChatRoom.InternalKind != service.ChatRoomInternalKindMemoryReview {
 		t.Fatalf("expected internal memory_review claim, got %+v", internalTask.ChatRoom)
@@ -1499,8 +1557,16 @@ func TestChatRoomDB_InternalTasksDedupeOfflineAndFailureAreSilent(t *testing.T) 
 	startRoomAgentTask(t, internalTask.ID)
 	completeRoomAgentTask(t, internalTask.ID, `{"add":[{"text":"大王喜欢简洁回答"}],"update":[],"forget":[]}`, "")
 	testHandler.chatRoomMaybeEnqueueInternal(ctx, roomUUID, service.ChatRoomInternalKindMemoryReview)
-	if internal := roomInternalTasks(t, fx.RoomID); len(internal) != 2 {
-		t.Fatalf("expected a fresh internal task after completion, got %+v", internal)
+	if internal := roomInternalTasks(t, fx.RoomID); len(internal) != 1 {
+		t.Fatalf("unchanged room was reviewed twice: %+v", internal)
+	}
+	// New room activity makes a fresh review eligible again. Seed a message
+	// directly so no user task occupies the claim queue during this assertion.
+	seedRoomMessage(t, fx.RoomID, "新消息需要重新整理记忆")
+	testHandler.chatRoomMaybeEnqueueInternal(ctx, roomUUID, service.ChatRoomInternalKindMemoryReview)
+	internalTasks := roomInternalTasks(t, fx.RoomID)
+	if len(internalTasks) != 2 {
+		t.Fatalf("expected a fresh internal task after new room activity, got %+v", internalTasks)
 	}
 	// Drain the fresh queued task so it cannot leak into later claims.
 	fresh := claimNextRoomTask(t, runtimeID)
@@ -1535,6 +1601,9 @@ func TestChatRoomDB_InternalTasksDedupeOfflineAndFailureAreSilent(t *testing.T) 
 	leadTask2 := claimNextRoomTask(t, runtimeID)
 	startRoomAgentTask(t, leadTask2.ID)
 	completeRoomAgentTask(t, leadTask2.ID, "正常回答", "sess-lead-failtest")
+	if !scheduleRoomInternal(t, failedFx.RoomID) {
+		t.Fatal("quiet idle room did not schedule internal memory review for failure test")
+	}
 	failTask := claimNextRoomTask(t, runtimeID)
 	if failTask.ChatRoom == nil || failTask.ChatRoom.InternalKind != service.ChatRoomInternalKindMemoryReview {
 		t.Fatalf("expected internal memory_review claim for failure test, got %+v", failTask.ChatRoom)
@@ -1550,10 +1619,21 @@ func TestChatRoomDB_InternalTasksDedupeOfflineAndFailureAreSilent(t *testing.T) 
 	if internal := roomInternalTasks(t, failedFx.RoomID); len(internal) != 1 || internal[0].State != "failed" {
 		t.Fatalf("failed internal task state = %+v", internal)
 	}
-	// A later trigger after failure is allowed again.
+	// Immediate retry is suppressed by failure backoff; no new task occupies
+	// the leader queue.
+	testHandler.chatRoomMaybeEnqueueInternal(ctx, parseUUID(failedFx.RoomID), service.ChatRoomInternalKindMemoryReview)
+	if internal := roomInternalTasks(t, failedFx.RoomID); len(internal) != 1 {
+		t.Fatalf("immediate retry after failure was not backed off: %+v", internal)
+	}
+	// Once the backoff elapsed a later trigger is allowed again.
+	past := time.Now().Add(-3 * time.Minute)
+	if _, err := testPool.Exec(ctx, `UPDATE chat_room_task SET updated_at = $2, completed_at = $2 WHERE room_id = $1 AND kind = $3 AND state = 'failed'`,
+		parseUUID(failedFx.RoomID), past, service.ChatRoomInternalKindMemoryReview); err != nil {
+		t.Fatalf("backdate failed internal task: %v", err)
+	}
 	testHandler.chatRoomMaybeEnqueueInternal(ctx, parseUUID(failedFx.RoomID), service.ChatRoomInternalKindMemoryReview)
 	if internal := roomInternalTasks(t, failedFx.RoomID); len(internal) != 2 {
-		t.Fatalf("expected retryable internal task after failure, got %+v", internal)
+		t.Fatalf("expected retryable internal task after failure backoff, got %+v", internal)
 	}
 }
 
@@ -1583,14 +1663,44 @@ func TestChatRoomDB_FinalCompletionTriggersBothInternalTasksWhenRoomLong(t *test
 	leadTask := claimNextRoomTask(t, runtimeID)
 	startRoomAgentTask(t, leadTask.ID)
 	completeRoomAgentTask(t, leadTask.ID, "本轮最终回答", "sess-lead-final")
+	if internal := roomInternalTasks(t, fx.RoomID); len(internal) != 0 {
+		t.Fatalf("final completion enqueued internal tasks immediately: %+v", internal)
+	}
+	// Quiet scheduler enqueues one hidden task at a time: memory_review first.
+	if !scheduleRoomInternal(t, fx.RoomID) {
+		t.Fatal("quiet scheduler did not enqueue memory_review")
+	}
 	internal := roomInternalTasks(t, fx.RoomID)
+	if len(internal) != 1 || internal[0].Kind != service.ChatRoomInternalKindMemoryReview {
+		t.Fatalf("expected only memory_review first, got %+v", internal)
+	}
+	// Finish the memory review; a later quiet tick now schedules room_summary.
+	internalTask := claimNextRoomTask(t, runtimeID)
+	if internalTask.ChatRoom == nil || internalTask.ChatRoom.InternalKind != service.ChatRoomInternalKindMemoryReview {
+		t.Fatalf("expected memory_review claim, got %+v", internalTask.ChatRoom)
+	}
+	startRoomAgentTask(t, internalTask.ID)
+	completeRoomAgentTask(t, internalTask.ID, `{"add":[],"update":[],"forget":[]}`, "")
+	// An immediate tick while the room is not quiet/just active must wait; make
+	// it quiet then schedule room_summary.
+	if !scheduleRoomInternal(t, fx.RoomID) {
+		t.Fatal("quiet scheduler did not enqueue room_summary after memory review")
+	}
+	internal = roomInternalTasks(t, fx.RoomID)
 	kinds := map[string]bool{}
 	for _, task := range internal {
 		kinds[task.Kind] = true
 	}
 	if !kinds[service.ChatRoomInternalKindMemoryReview] || !kinds[service.ChatRoomInternalKindRoomSummary] {
-		t.Fatalf("final completion did not enqueue both internal tasks: %+v", internal)
+		t.Fatalf("expected both internal kinds across quiet ticks, got %+v", internal)
 	}
+	// Drain summary task so cleanup/other assertions see terminal state.
+	summaryTask := claimNextRoomTask(t, runtimeID)
+	if summaryTask.ChatRoom == nil || summaryTask.ChatRoom.InternalKind != service.ChatRoomInternalKindRoomSummary {
+		t.Fatalf("expected room_summary claim, got %+v", summaryTask.ChatRoom)
+	}
+	startRoomAgentTask(t, summaryTask.ID)
+	completeRoomAgentTask(t, summaryTask.ID, "滚动摘要", "")
 	// Room detail/list must hide both, and active task count must stay 0.
 	detail := getChatRoomDetail(t, fx.RoomID)
 	for _, task := range detail.Tasks {

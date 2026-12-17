@@ -915,6 +915,9 @@ type TaskAgentData struct {
 // Keep this predicate in sync with ListAgentTasks in pkg/db/queries/agent.sql.
 func visibleTaskHistory(tasks []db.AgentTaskQueue) []db.AgentTaskQueue {
 	return slices.DeleteFunc(tasks, func(task db.AgentTaskQueue) bool {
+		if service.IsInternalChatRoomAgentTask(task) {
+			return true
+		}
 		return task.EscalationForTaskID.Valid &&
 			!task.StartedAt.Valid &&
 			(task.Status == "deferred" || task.Status == "cancelled")

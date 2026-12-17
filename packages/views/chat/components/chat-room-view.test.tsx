@@ -462,4 +462,30 @@ describe("ChatRoomView", () => {
     fireEvent.click(screen.getByRole("button", { name: /同步小队成员/ }));
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("同步小队成员失败"));
   });
+
+  it("explains why a queued task is waiting instead of only showing 排队中", async () => {
+    state.room = makeRoom({
+      active_tasks: 1,
+      tasks: [
+        {
+          id: "task-queued",
+          room_id: "room-1",
+          root_task_id: "task-queued",
+          owner_agent_id: "agent-lead",
+          kind: "root",
+          state: "queued",
+          instruction: "再回答一次",
+          requested_by_type: "member",
+          assignment_count: 0,
+          reply_count: 0,
+          wait_reason: "当前电脑运行的是旧版 Multica，一次只能执行一个任务；等前一个任务结束后会自动开始。",
+          created_at: NOW,
+          updated_at: NOW,
+        },
+      ],
+    });
+    renderRoom();
+    await screen.findByText("产品小队");
+    expect(screen.getByText(/排队中 · 当前电脑运行的是旧版 Multica/)).toBeInTheDocument();
+  });
 });

@@ -20,6 +20,13 @@ import (
 const (
 	ChatRoomInternalKindMemoryReview = "memory_review"
 	ChatRoomInternalKindRoomSummary  = "room_summary"
+
+	// ChatRoomUserTaskPriority is the queue priority for human-facing room
+	// turns (root / assignment / reply / summary). Hidden internal maintenance
+	// tasks get ChatRoomInternalTaskPriority so claim ordering always drains
+	// user work before background upkeep.
+	ChatRoomUserTaskPriority     int32 = 2
+	ChatRoomInternalTaskPriority int32 = 0
 )
 
 // IsInternalChatRoomKind reports whether a chat_room_task kind is a hidden
@@ -84,11 +91,15 @@ func (s *TaskService) EnqueueChatRoomTask(
 		taskContextMap["internal_kind"] = roomTask.Kind
 	}
 	taskContext, _ := json.Marshal(taskContextMap)
+	priority := ChatRoomUserTaskPriority
+	if internal {
+		priority = ChatRoomInternalTaskPriority
+	}
 	task, err := qtx.CreateChatTask(ctx, db.CreateChatTaskParams{
 		ID:                   dbid.NewV7(),
 		AgentID:              roomTask.OwnerAgentID,
 		RuntimeID:            agent.RuntimeID,
-		Priority:             2,
+		Priority:             priority,
 		ChatSessionID:        pgtype.UUID{},
 		InitiatorUserID:      initiatorUserID,
 		OriginatorUserID:     initiatorUserID,

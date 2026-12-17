@@ -18,7 +18,11 @@ const (
 	// backstop against legacy/online daemons that never report completion; the
 	// normal daemon completion path still finishes tasks long before this.
 	DefaultChatRoomTaskTimeout = 15 * time.Minute
-	chatRoomSweepBatchSize     = 100
+	// DefaultChatRoomInternalTaskTimeout bounds hidden memory_review /
+	// room_summary tasks much more tightly than visible user tasks so a stuck
+	// background task releases the runtime quickly.
+	DefaultChatRoomInternalTaskTimeout = 2 * time.Minute
+	chatRoomSweepBatchSize             = 100
 )
 
 // SweepStaleChatRoomTasks fails queued/running room tasks whose last state
@@ -26,14 +30,26 @@ const (
 // clear system notice for visible tasks, and refreshes the room list so the UI
 // never keeps showing a permanently-running task.
 func (h *Handler) SweepStaleChatRoomTasks(ctx context.Context, timeout time.Duration, limit int) int {
+	return h.SweepStaleChatRoomTasksWithTimeouts(ctx, timeout, DefaultChatRoomInternalTaskTimeout, limit)
+}
+
+// SweepStaleChatRoomTasksWithTimeouts is SweepStaleChatRoomTasks with separate
+// visible/internal task cutoffs, allowing tests and deployments to tune the
+// short hidden-maintenance timeout independently.
+func (h *Handler) SweepStaleChatRoomTasksWithTimeouts(ctx context.Context, timeout, internalTimeout time.Duration, limit int) int {
 	if timeout <= 0 {
 		timeout = DefaultChatRoomTaskTimeout
+	}
+	if internalTimeout <= 0 {
+		internalTimeout = DefaultChatRoomInternalTaskTimeout
 	}
 	if limit <= 0 {
 		limit = chatRoomSweepBatchSize
 	}
-	staleBefore := time.Now().Add(-timeout)
-	tasks, err := h.Queries.ListStaleChatRoomTasks(ctx, staleBefore, limit)
+	now := time.Now()
+	staleBefore := now.Add(-timeout)
+	internalBefore := now.Add(-internalTimeout)
+	tasks, err := h.Queries.ListStaleChatRoomTasks(ctx, internalBefore, staleBefore, limit)
 	if err != nil {
 		slog.Warn("chat room sweeper: list stale tasks failed", "error", err)
 		return 0
@@ -49,12 +65,19 @@ func (h *Handler) SweepStaleChatRoomTasks(ctx context.Context, timeout time.Dura
 				"room_id", uuidToString(rt.RoomID), "room_task_id", uuidToString(rt.ID), "error", err)
 			continue
 		}
+		internal := service.IsInternalChatRoomKind(rt.Kind)
+		cutoff := staleBefore
+		cancelMessage := "群聊任务长时间无响应，已自动结束，请重试。"
+		if internal {
+			cutoff = internalBefore
+			cancelMessage = "群聊后台整理任务超时，已自动结束。"
+		}
 		// Cancel the underlying agent task first so the runtime stops being
 		// counted as busy and any late completion is ignored.
 		if rt.AgentTaskID.Valid {
 			if _, cerr := h.TaskService.CancelTaskWithReason(
 				ctx, rt.AgentTaskID,
-				"群聊任务长时间无响应，已自动结束，请重试。",
+				cancelMessage,
 				"timeout",
 			); cerr != nil && !errors.Is(cerr, pgx.ErrNoRows) {
 				slog.Warn("chat room sweeper: cancel agent task failed",
@@ -64,7 +87,7 @@ func (h *Handler) SweepStaleChatRoomTasks(ctx context.Context, timeout time.Dura
 					"error", cerr)
 			}
 		}
-		updated, ok, uerr := h.Queries.FailStaleChatRoomTask(ctx, rt.ID, staleBefore)
+		updated, ok, uerr := h.Queries.FailStaleChatRoomTask(ctx, rt.ID, cutoff)
 		if uerr != nil {
 			slog.Warn("chat room sweeper: fail stale room task failed",
 				"room_id", uuidToString(rt.RoomID), "room_task_id", uuidToString(rt.ID), "error", uerr)
@@ -75,23 +98,24 @@ func (h *Handler) SweepStaleChatRoomTasks(ctx context.Context, timeout time.Dura
 			continue
 		}
 		changed++
-		internal := service.IsInternalChatRoomKind(updated.Kind)
 		slog.Info("chat room sweeper: failed stale room task",
 			"room_id", uuidToString(rt.RoomID),
 			"room_task_id", uuidToString(updated.ID),
 			"kind", updated.Kind,
 			"age", time.Since(updated.CreatedAt.Time).Round(time.Second),
 		)
-		if !internal {
-			agentName := "该 Agent"
-			if agent, aerr := h.Queries.GetAgent(ctx, updated.OwnerAgentID); aerr == nil && agent.Name != "" {
-				agentName = agent.Name
-			}
-			h.postRoomSystemMessage(ctx, room, fmt.Sprintf(
-				"%s 的任务长时间无响应，已自动结束。请重试发送消息；如持续无响应，请检查该 Agent 所在电脑上的 Multica 是否正常运行。",
-				agentName,
-			))
+		if internal {
+			// Hidden maintenance failures stay silent and never refresh the UI.
+			continue
 		}
+		agentName := "该 Agent"
+		if agent, aerr := h.Queries.GetAgent(ctx, updated.OwnerAgentID); aerr == nil && agent.Name != "" {
+			agentName = agent.Name
+		}
+		h.postRoomSystemMessage(ctx, room, fmt.Sprintf(
+			"%s 的任务长时间无响应，已自动结束。请重试发送消息；如持续无响应，请检查该 Agent 所在电脑上的 Multica 是否正常运行。",
+			agentName,
+		))
 		h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
 			"room_id": uuidToString(room.ID),
 		})

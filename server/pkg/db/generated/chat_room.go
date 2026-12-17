@@ -474,6 +474,96 @@ func (q *Queries) ListVisibleChatRoomTasks(ctx context.Context, roomID pgtype.UU
 	return scanChatRoomTasks(rows)
 }
 
+// ListRecentChatRoomInternalTasks returns recent hidden maintenance tasks for
+// a room, newest first. Used for debounce/backoff/dedupe state on existing rows.
+func (q *Queries) ListRecentChatRoomInternalTasks(ctx context.Context, roomID pgtype.UUID, limit int) ([]ChatRoomTask, error) {
+	rows, err := q.db.Query(ctx, `
+		SELECT `+chatRoomTaskColumns+` FROM chat_room_task
+		WHERE room_id = $1 AND kind IN ('memory_review', 'room_summary')
+		ORDER BY created_at DESC, id DESC LIMIT $2`, roomID, limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanChatRoomTasks(rows)
+}
+
+// CancelActiveChatRoomTask transitions a queued/running room task to cancelled.
+// It never overwrites a terminal state, so a completion racing a preemption wins.
+func (q *Queries) CancelActiveChatRoomTask(ctx context.Context, id pgtype.UUID) (bool, error) {
+	tag, err := q.db.Exec(ctx, `
+		UPDATE chat_room_task
+		SET state = 'cancelled', completed_at = now(), updated_at = now()
+		WHERE id = $1 AND state IN ('queued', 'running')`, id)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// CountActiveInternalChatRoomTasks counts queued/running hidden maintenance tasks.
+func (q *Queries) CountActiveInternalChatRoomTasks(ctx context.Context, roomID pgtype.UUID) (int32, error) {
+	var n int32
+	err := q.db.QueryRow(ctx, `
+		SELECT count(*)::int FROM chat_room_task
+		WHERE room_id = $1 AND kind IN ('memory_review', 'room_summary')
+		  AND state IN ('queued', 'running')`, roomID).Scan(&n)
+	return n, err
+}
+
+// CountActiveVisibleChatRoomTasks counts active human-facing tasks in a room.
+// It checks both the room-task state and the linked agent-task status so a
+// stale room state cannot make the room look idle while a runtime is busy.
+func (q *Queries) CountActiveVisibleChatRoomTasks(ctx context.Context, roomID pgtype.UUID) (int32, error) {
+	var n int32
+	err := q.db.QueryRow(ctx, `
+		SELECT count(*)::int FROM chat_room_task rt
+		LEFT JOIN agent_task_queue t ON t.id = rt.agent_task_id
+		WHERE rt.room_id = $1 AND rt.kind NOT IN ('memory_review', 'room_summary')
+		  AND (
+		    rt.state IN ('queued', 'running')
+		    OR t.status IN ('queued', 'dispatched', 'running', 'waiting_local_directory', 'deferred')
+		  )`, roomID).Scan(&n)
+	return n, err
+}
+
+// ListActiveChatRoomsForMaintenance returns active rooms for the periodic
+// internal-maintenance scheduler, oldest activity first for fairness.
+func (q *Queries) ListActiveChatRoomsForMaintenance(ctx context.Context, limit int) ([]ChatRoom, error) {
+	rows, err := q.db.Query(ctx, `
+		SELECT `+chatRoomColumns+` FROM chat_room
+		WHERE status = 'active'
+		ORDER BY updated_at ASC, id ASC LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ChatRoom
+	for rows.Next() {
+		r, err := scanChatRoom(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// GetChatRoomLastVisibleActivityAt returns the most recent human-visible
+// activity timestamp (room update, room message, or visible task change).
+// Internal maintenance work deliberately does not refresh this timestamp, so
+// it never extends the quiet window it is trying to detect.
+func (q *Queries) GetChatRoomLastVisibleActivityAt(ctx context.Context, roomID pgtype.UUID) (time.Time, error) {
+	var last time.Time
+	err := q.db.QueryRow(ctx, `
+		SELECT GREATEST(
+		  COALESCE((SELECT updated_at FROM chat_room WHERE id = $1), '1970-01-01'::timestamptz),
+		  COALESCE((SELECT max(created_at) FROM chat_room_message WHERE room_id = $1), '1970-01-01'::timestamptz),
+		  COALESCE((SELECT max(updated_at) FROM chat_room_task
+		            WHERE room_id = $1 AND kind NOT IN ('memory_review', 'room_summary')), '1970-01-01'::timestamptz)
+		)`, roomID).Scan(&last)
+	return last, err
+}
+
 func scanChatRoomTasks(rows pgx.Rows) ([]ChatRoomTask, error) {
 	defer rows.Close()
 	var out []ChatRoomTask
@@ -504,14 +594,18 @@ func (q *Queries) UpdateChatRoomTaskState(ctx context.Context, id pgtype.UUID, s
 		WHERE id = $1 RETURNING `+chatRoomTaskColumns, id, state, resultMessageID, agentTaskID))
 }
 
-// ListStaleChatRoomTasks returns active room tasks whose last state
-// transition is older than staleBefore. Internal maintenance tasks are
-// normally finished quickly too, so the same backstop applies to them.
-func (q *Queries) ListStaleChatRoomTasks(ctx context.Context, staleBefore time.Time, limit int) ([]ChatRoomTask, error) {
+// ListStaleChatRoomTasks returns active room tasks older than the timeout for
+// their kind. Hidden maintenance tasks use a much shorter cutoff than visible
+// user tasks so a stuck background task cannot occupy a runtime for long.
+func (q *Queries) ListStaleChatRoomTasks(ctx context.Context, internalBefore, visibleBefore time.Time, limit int) ([]ChatRoomTask, error) {
 	rows, err := q.db.Query(ctx, `
 		SELECT `+chatRoomTaskColumns+` FROM chat_room_task
-		WHERE state IN ('queued', 'running') AND updated_at < $1
-		ORDER BY updated_at ASC LIMIT $2`, staleBefore, limit)
+		WHERE state IN ('queued', 'running')
+		  AND (
+		    (kind IN ('memory_review', 'room_summary') AND updated_at < $1)
+		    OR (kind NOT IN ('memory_review', 'room_summary') AND updated_at < $2)
+		  )
+		ORDER BY updated_at ASC LIMIT $3`, internalBefore, visibleBefore, limit)
 	if err != nil {
 		return nil, err
 	}
