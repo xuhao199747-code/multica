@@ -512,6 +512,7 @@
       "project": "Linked project",
       "delete": "Delete group chat",
       "stop_all": "Stop all tasks"
-    }
+    },
+    "badge": "Group chat"
   }
 }

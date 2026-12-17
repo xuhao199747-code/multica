@@ -512,6 +512,7 @@
       "project": "Projet lié",
       "delete": "Supprimer la discussion de groupe",
       "stop_all": "Arrêter toutes les tâches"
-    }
+    },
+    "badge": "Discussion de groupe"
   }
 }

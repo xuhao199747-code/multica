@@ -512,6 +512,7 @@
       "project": "Proyecto vinculado",
       "delete": "Eliminar chat grupal",
       "stop_all": "Detener todas las tareas"
-    }
+    },
+    "badge": "Chat grupal"
   }
 }

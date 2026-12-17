@@ -294,6 +294,10 @@ describe("ChatRoomView", () => {
       "data-avatar-url",
       "https://example.com/squad-avatar.png",
     );
+    const headerBadge = within(headerAvatar.parentElement!).getByRole("img", {
+      name: "群聊",
+    });
+    expect(headerBadge).toHaveAttribute("data-chat-room-badge");
     expect(screen.queryByText(/项目：企业官网/)).not.toBeInTheDocument();
     expect(screen.getByText("你")).toBeInTheDocument();
     expect(screen.getAllByText("队长甲").length).toBeGreaterThan(0);

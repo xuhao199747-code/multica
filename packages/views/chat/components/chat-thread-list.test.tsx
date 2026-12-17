@@ -589,6 +589,9 @@ describe("ChatThreadList project groups", () => {
     const avatar = screen.getByTestId("avatar-squad-1");
     expect(avatar).toHaveAttribute("data-actor-type", "squad");
     expect(avatar).toHaveAttribute("data-avatar-url", "https://example.com/squad-avatar.png");
+    const badges = screen.getAllByRole("img", { name: "Group chat" });
+    expect(badges).toHaveLength(1);
+    expect(badges[0]).toHaveAttribute("data-chat-room-badge");
 
     // Right-click uses the same row menu as 1:1 chats.
     fireEvent.contextMenu(screen.getByText("项目群聊").closest("button")!, {

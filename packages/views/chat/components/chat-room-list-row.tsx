@@ -23,7 +23,6 @@ import {
 import { cn } from "@multica/ui/lib/utils";
 import type { ChatRoom, Squad } from "@multica/core/types";
 import { useDeleteChatRoom, useUpdateChatRoom } from "@multica/core/chat/rooms";
-import { ActorAvatar } from "../../common/actor-avatar";
 import {
   RowActionsPointMenu,
   type RowActionItem,
@@ -34,6 +33,7 @@ import {
   type RowMenuState,
 } from "../../common/point-menu";
 import { useLocale, useT } from "../../i18n";
+import { ChatRoomAvatar } from "./chat-room-avatar";
 import { SessionRenameInput } from "./session-rename-input";
 
 function formatRoomTime(dateStr: string, locale: string): string {
@@ -136,16 +136,7 @@ export function ChatRoomListRow({
         )}
         {...props}
       >
-        <ActorAvatar
-          actorType="squad"
-          actorId={room.squad_id ?? room.id}
-          name={squad?.name ?? room.title}
-          avatarUrl={squad?.avatar_url ?? null}
-          size="lg"
-          enableHoverCard
-          profileLink={false}
-          className="ring-1 ring-inset ring-border"
-        />
+        <ChatRoomAvatar room={room} squad={squad} size="lg" />
         <span className="min-w-0 flex-1">
           <span className="flex items-center gap-1.5">
             {renaming ? (

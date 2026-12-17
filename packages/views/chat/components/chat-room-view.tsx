@@ -75,6 +75,7 @@ import {
   useUpdateChatRoom,
 } from "@multica/core/chat/rooms";
 import { ActorAvatar } from "../../common/actor-avatar";
+import { ChatRoomAvatar } from "./chat-room-avatar";
 import { BreadcrumbHeader } from "../../layout/breadcrumb-header";
 import { useLocale, useT } from "../../i18n";
 import { roomSelectClassName } from "./chat-room-create-dialog";
@@ -487,14 +488,7 @@ export function ChatRoomView({
         segments={[]}
         leaf={
           <div className="flex min-w-0 items-center gap-1.5">
-            <ActorAvatar
-              actorType="squad"
-              actorId={room.squad_id ?? room.id}
-              name={squad?.name ?? t(($) => $.room.header.squad_fallback)}
-              avatarUrl={squad?.avatar_url ?? null}
-              size="sm"
-              profileLink={false}
-            />
+            <ChatRoomAvatar room={room} squad={squad} size="sm" />
             {headerTitle}
           </div>
         }
