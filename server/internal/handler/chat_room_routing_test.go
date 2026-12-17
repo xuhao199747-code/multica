@@ -76,3 +76,83 @@ func TestRoomMemberKeywordMatch(t *testing.T) {
 func testRoomAgent(name, description, instructions string) db.Agent {
 	return db.Agent{Name: name, Description: description, Instructions: instructions}
 }
+
+func TestIsRoomNaturalAllCall(t *testing.T) {
+	cases := []struct {
+		input string
+		want  bool
+	}{
+		{"都出来嗨", true},
+		{"都出来嗨！", true},
+		{"大家都说说", true},
+		{"全员", true},
+		{"出来报到", true},
+		{"你们都在吗", true},
+		{"全体出来报到", true},
+		{"都别潜水了，都出来说说", true},
+		{"@all 都出来", true},
+		{"帮我看下全员大会的通知", false},
+		{"帮我写代码", false},
+		{"这个方案全员讨论过了吗", false},
+		{"让冬狮郎处理一下", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := isRoomNaturalAllCall(tc.input); got != tc.want {
+			t.Errorf("isRoomNaturalAllCall(%q) = %v, want %v", tc.input, got, tc.want)
+		}
+	}
+}
+
+func testRoomMemberInfo(agentID, name, description, instructions string) roomMemberInfo {
+	return roomMemberInfo{
+		Member: db.ChatRoomMember{AgentID: parseUUID(agentID)},
+		Agent:  testRoomAgent(name, description, instructions),
+	}
+}
+
+func TestMatchRoomMentionsSupportsFullNameAndShortAlias(t *testing.T) {
+	infos := []roomMemberInfo{
+		testRoomMemberInfo("11111111-1111-1111-1111-111111111111", "冬狮郎-研发", "", ""),
+		testRoomMemberInfo("22222222-2222-2222-2222-222222222222", "白哉-设计", "", ""),
+	}
+	for _, content := range []string{"@冬狮郎 你来看下", "@冬狮郎-研发 你来看下"} {
+		targets, all := matchRoomMentions(content, infos)
+		if all || len(targets) != 1 || uuidToString(targets[0].Member.AgentID) != "11111111-1111-1111-1111-111111111111" {
+			t.Fatalf("matchRoomMentions(%q) = %+v all=%v, want only 冬狮郎", content, targets, all)
+		}
+	}
+	if targets, all := matchRoomMentions("冬狮郎你来看下", infos); all || len(targets) != 0 {
+		t.Fatalf("plain name without @ must not match @mention path: %+v", targets)
+	}
+}
+
+func TestMatchRoomPlainNameCalloutsConservative(t *testing.T) {
+	infos := []roomMemberInfo{
+		testRoomMemberInfo("11111111-1111-1111-1111-111111111111", "冬狮郎-研发", "", ""),
+		testRoomMemberInfo("22222222-2222-2222-2222-222222222222", "白哉-设计", "", ""),
+	}
+	names := func(in []roomMemberInfo) string {
+		var out []string
+		for _, info := range in {
+			out = append(out, info.Agent.Name)
+		}
+		return strings.Join(out, ",")
+	}
+	cases := []struct {
+		input string
+		want  string
+	}{
+		{"冬狮郎、白哉出来报到", "冬狮郎-研发,白哉-设计"},
+		{"冬狮郎，你来看下这个问题", "冬狮郎-研发"},
+		{"让冬狮郎处理一下", "冬狮郎-研发"},
+		{"这件事冬狮郎已经做过了", ""},
+		{"团队里白哉做得很好", ""},
+		{"@冬狮郎 你来看下", ""},
+	}
+	for _, tc := range cases {
+		if got := names(matchRoomPlainNameCallouts(tc.input, infos)); got != tc.want {
+			t.Errorf("matchRoomPlainNameCallouts(%q) = %q, want %q", tc.input, got, tc.want)
+		}
+	}
+}

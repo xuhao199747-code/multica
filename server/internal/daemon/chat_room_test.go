@@ -92,6 +92,11 @@ func TestBuildPromptRoutesRoomTaskToRoomPrompt(t *testing.T) {
 	if !strings.Contains(out, "group chat room") {
 		t.Fatalf("expected room prompt, got:\n%s", out)
 	}
+	for _, want := range []string{"@成员名", "不要只写成员名字"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("leader room prompt missing explicit @成员名 rule %q:\n%s", want, out)
+		}
+	}
 	if strings.Contains(out, "Your assigned issue ID") {
 		t.Fatalf("room task must not render issue prompt:\n%s", out)
 	}

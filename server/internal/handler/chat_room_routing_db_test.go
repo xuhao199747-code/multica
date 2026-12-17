@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -643,5 +644,142 @@ func TestChatRoomDB_GreetingAndAtAllNotifyOnlyAfterLastVisibleReply(t *testing.T
 				}
 			}
 		})
+	}
+}
+
+func TestChatRoomDB_NaturalAllCallWithoutAtAllWakesEveryoneAndEachReplies(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	runtimeID := handlerTestRuntimeID(t)
+
+	cases := []struct {
+		name     string
+		message  string
+		metadata string
+		legacy   bool
+	}{
+		{
+			name:     "legacy_013_natural_all",
+			message:  "都出来嗨",
+			metadata: `{"cli_version":"0.13.0","capabilities":["rpc-v1"]}`,
+			legacy:   true,
+		},
+		{
+			name:     "new_runtime_dajia_doushuoshuo",
+			message:  "大家都说说",
+			metadata: `{"capabilities":["chat-room-v1","chat-room-internal-v1"]}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setTestRuntimeMetadata(t, runtimeID, tc.metadata)
+			fx := newChatRoomTestFixture(t, "", 2)
+			_, tasks := sendRoomMessage(t, fx.RoomID, tc.message)
+			if len(tasks) != 3 {
+				t.Fatalf("%q created %d tasks, want all 3 members", tc.message, len(tasks))
+			}
+			owners := map[string]bool{}
+			for _, task := range tasks {
+				owners[task.OwnerAgentID] = true
+				if !strings.Contains(task.ExpectedResult, "1–2 句") || !strings.Contains(task.ExpectedResult, "简短") {
+					t.Fatalf("natural all-call task expected_result = %q, want brief natural reply guidance", task.ExpectedResult)
+				}
+				var meta struct {
+					RouteMode string `json:"route_mode"`
+				}
+				if err := json.Unmarshal([]byte(taskMetadataJSON(t, task.ID)), &meta); err != nil || meta.RouteMode != "natural_all" {
+					t.Fatalf("natural all-call task metadata = %s (err=%v), want natural_all", taskMetadataJSON(t, task.ID), err)
+				}
+			}
+			for _, id := range fx.Members {
+				if !owners[id] {
+					t.Fatalf("natural all-call missed member %s: owners=%+v", id, owners)
+				}
+			}
+			if got := roomTaskCountByKind(t, fx.RoomID, "route"); got != 0 {
+				t.Fatalf("natural all-call created %d hidden route tasks, want 0", got)
+			}
+			// Every member must actually claim and reply with a normal short
+			// message, not just have the leader talk about calling them.
+			for i := 0; i < 3; i++ {
+				claim := claimNextRoomTask(t, runtimeID)
+				if tc.legacy {
+					if claim.ChatRoom != nil {
+						t.Fatalf("legacy runtime received structured room context: %+v", claim.ChatRoom)
+					}
+				} else if claim.ChatRoom == nil {
+					t.Fatal("new runtime claim missing chat_room context")
+				}
+				startRoomAgentTask(t, claim.ID)
+				completeRoomAgentTask(t, claim.ID, fmt.Sprintf("来啦，第%d个报到", i+1), "")
+			}
+			replies := map[string]int{}
+			for _, m := range roomMessages(t, fx.RoomID) {
+				if m.SenderType == "agent" && m.SenderID.Valid {
+					replies[uuidToString(m.SenderID)]++
+				}
+			}
+			for _, id := range fx.Members {
+				if replies[id] == 0 {
+					t.Fatalf("member %s did not post a natural reply for %q; replies=%+v", id, tc.message, replies)
+				}
+			}
+			_ = ctx
+		})
+	}
+}
+
+func TestChatRoomDB_LegacyLeaderPlainNameCalloutDispatchesMembers(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	runtimeID := handlerTestRuntimeID(t)
+	setTestRuntimeMetadata(t, runtimeID, `{"cli_version":"0.13.0","capabilities":["rpc-v1"]}`)
+	fx := newChatRoomTestFixture(t, "", 2)
+	a1, a2 := fx.Members[1], fx.Members[2]
+
+	_, tasks := sendRoomMessage(t, fx.RoomID, "帮我处理一个事情")
+	if len(tasks) != 1 || tasks[0].OwnerAgentID != fx.LeadID {
+		t.Fatalf("legacy setup tasks = %+v, want leader fallback", tasks)
+	}
+	leadClaim := claimNextRoomTask(t, runtimeID)
+	if leadClaim.ChatRoom != nil {
+		t.Fatalf("legacy runtime received structured room context: %+v", leadClaim.ChatRoom)
+	}
+	for _, want := range []string{"点名时必须带 @", "@成员名"} {
+		if !strings.Contains(leadClaim.ChatMessage, want) {
+			t.Fatalf("legacy leader prompt missing %q:\n%s", want, leadClaim.ChatMessage)
+		}
+	}
+	startRoomAgentTask(t, leadClaim.ID)
+	// Leader writes roster names WITHOUT @ in the screenshot style.
+	completeRoomAgentTask(t, leadClaim.ID, fx.Names[a1]+"、"+fx.Names[a2]+" 你们出来报到，看看这个问题", "")
+
+	var assignments int
+	if err := testPool.QueryRow(ctx, `SELECT count(*) FROM chat_room_task WHERE room_id = $1 AND kind = 'assignment'`, fx.RoomID).Scan(&assignments); err != nil {
+		t.Fatalf("count assignments: %v", err)
+	}
+	if assignments != 2 {
+		t.Fatalf("plain-name leader callout created %d assignments, want 2", assignments)
+	}
+	// Each called member is actually woken and posts a normal short reply.
+	for i := 0; i < 2; i++ {
+		claim := claimNextRoomTask(t, runtimeID)
+		if claim.ChatRoom != nil {
+			t.Fatalf("legacy member received structured room context: %+v", claim.ChatRoom)
+		}
+		startRoomAgentTask(t, claim.ID)
+		completeRoomAgentTask(t, claim.ID, fmt.Sprintf("收到，我来看看（%d）", i+1), "")
+	}
+	replies := map[string]int{}
+	for _, m := range roomMessages(t, fx.RoomID) {
+		if m.SenderType == "agent" && m.SenderID.Valid && strings.Contains(m.Content, "我来看看") {
+			replies[uuidToString(m.SenderID)]++
+		}
+	}
+	if replies[a1] == 0 || replies[a2] == 0 {
+		t.Fatalf("called members did not both reply naturally: %+v", replies)
+	}
+	if got := roomTaskCountByKind(t, fx.RoomID, "summary"); got != 0 {
+		t.Fatalf("plain-name leader callout created %d summary tasks, want 0", got)
 	}
 }

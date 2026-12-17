@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/service"
@@ -99,21 +101,28 @@ func matchRoomMentions(content string, infos []roomMemberInfo) (targets []roomMe
 			}
 		}
 	}
-	// Match longest names first and consume each matched token so a shorter
-	// member name cannot be accidentally matched inside a longer one.
-	byName := append([]roomMemberInfo(nil), infos...)
-	sort.SliceStable(byName, func(i, j int) bool {
-		return len([]rune(byName[i].Agent.Name)) > len([]rune(byName[j].Agent.Name))
+	// Match longest names/aliases first and consume each matched token so a
+	// shorter member name cannot be accidentally matched inside a longer one.
+	// Accepts both full roster names and the short prefix before a role suffix
+	// (e.g. "@葛力姆乔" for "葛力姆乔-研发").
+	type nameCandidate struct {
+		info roomMemberInfo
+		name string
+	}
+	var candidates []nameCandidate
+	for _, info := range infos {
+		for _, candidate := range roomMemberNameCandidates(info.Agent) {
+			candidates = append(candidates, nameCandidate{info: info, name: candidate})
+		}
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return len([]rune(candidates[i].name)) > len([]rune(candidates[j].name))
 	})
 	lower := strings.ToLower(content)
-	for _, info := range byName {
-		name := strings.TrimSpace(info.Agent.Name)
-		if name == "" {
-			continue
-		}
-		needle := "@" + strings.ToLower(name)
+	for _, cand := range candidates {
+		needle := "@" + strings.ToLower(cand.name)
 		if strings.Contains(lower, needle) {
-			matched[uuidToString(info.Member.AgentID)] = true
+			matched[uuidToString(cand.info.Member.AgentID)] = true
 			lower = strings.ReplaceAll(lower, needle, " ")
 		}
 	}
@@ -127,6 +136,81 @@ func matchRoomMentions(content string, infos []roomMemberInfo) (targets []roomMe
 		}
 	}
 	return targets, false
+}
+
+// roomMemberNameCandidates returns the full roster name plus a conservative
+// short alias (the prefix before a role suffix like "-研发"). Both are used
+// for @mentions and plain callout detection.
+func roomMemberNameCandidates(agent db.Agent) []string {
+	name := strings.TrimSpace(agent.Name)
+	if name == "" {
+		return nil
+	}
+	out := []string{name}
+	if idx := strings.IndexAny(name, "-—_/ ·"); idx > 0 {
+		prefix := strings.TrimSpace(name[:idx])
+		if len([]rune(prefix)) >= 2 && !strings.EqualFold(prefix, name) {
+			out = append(out, prefix)
+		}
+	}
+	return out
+}
+
+var roomNaturalAllCallExact = map[string]bool{
+	"全员": true, "全体": true, "所有人": true, "大家": true,
+	"everyone": true, "everybody": true, "all": true,
+}
+
+var roomNaturalAllCallPhrases = []string{
+	"都出来嗨", "都出来玩", "都出来说", "都出来聊", "都出来报到", "都出来冒个泡",
+	"大家都说说", "大家都来说", "大家都聊聊", "大家都出来", "大家出来", "大家出来报到",
+	"出来报到", "出来聊聊", "出来说说", "出来冒个泡", "都冒个泡", "都冒泡",
+	"都说说", "都聊聊", "都别潜水", "别潜水了",
+	"你们都在吗", "大家都在吗", "你们都在不在", "都在吗", "都在不在", "都在么", "都在不",
+	"全员集合", "全体集合", "全员报到", "全体报到", "全员出来", "全体出来", "全员都出来", "全体都出来",
+	"所有人出来", "所有人都说说", "所有人报到", "都出来",
+}
+
+func normalizeRoomCueText(content string) string {
+	text := chatRoomMentionLinkRe.ReplaceAllString(content, " ")
+	text = regexp.MustCompile(`\[[^\]]*\]\(mention://[^)]*\)`).ReplaceAllString(text, " ")
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(text)) {
+		switch {
+		case unicode.IsSpace(r), unicode.IsPunct(r), unicode.IsSymbol(r), unicode.IsControl(r):
+			continue
+		case r >= 0x4e00 && r <= 0x9fff, r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// isRoomNaturalAllCall detects a clearly all-members call without @all (for
+// example "都出来嗨", "大家都说说", "全员", "出来报到", "你们都在吗"). It is
+// deliberately phrase-based and conservative so normal task sentences that
+// merely contain words like "全员" are not broadcast to every member.
+func isRoomNaturalAllCall(content string) bool {
+	normalized := normalizeRoomCueText(content)
+	if normalized == "" {
+		return false
+	}
+	if roomNaturalAllCallExact[normalized] {
+		return true
+	}
+	for _, phrase := range roomNaturalAllCallPhrases {
+		if strings.Contains(normalized, phrase) {
+			return true
+		}
+	}
+	if len([]rune(normalized)) <= 20 && (strings.Contains(normalized, "全员") || strings.Contains(normalized, "全体")) {
+		for _, cue := range []string{"出来", "报到", "集合", "说说", "聊聊", "在吗", "冒泡", "都来"} {
+			if strings.Contains(normalized, cue) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func containsRoomAllMention(content string) bool {
@@ -313,6 +397,111 @@ func (h *Handler) roomLeaderSupportsRouting(ctx context.Context, room db.ChatRoo
 	return runtimeSupportsChatRoomInternal(runtime.Metadata)
 }
 
+func isRoomCalloutBoundary(r rune) bool {
+	switch r {
+	case ' ', '\t', '\n', '\r', '，', ',', '。', '.', '!', '！', '?', '？', '、', ';', '；', ':', '：',
+		'"', '“', '”', '「', '」', '（', '(', '）', ')', '[', '【', '】', ']':
+		return true
+	}
+	return false
+}
+
+func isRoomCalloutPrefixCue(r rune) bool {
+	switch r {
+	case '让', '请', '叫', '喊', '找', '给', '由':
+		return true
+	}
+	return false
+}
+
+func isRoomCalloutSuffixCue(r rune) bool {
+	switch r {
+	case '你', '请', '来', '帮', '看', '处', '负', '说', '出', '报', '交', '跟',
+		'做', '搞', '回', '答', '集', '上', '先', '下':
+		return true
+	}
+	return false
+}
+
+// matchRoomPlainNameCallouts conservatively recognizes roster member names
+// written WITHOUT @ in a message (e.g. "冬狮郎、涅茧利、白哉出来报到" or
+// "冬狮郎，你来看下"). A name only counts when it appears as a standalone
+// callout boundary or is preceded by a summoning cue and followed by a
+// boundary/call cue; prose mentions such as "这件事冬狮郎已经做过了" are ignored.
+func matchRoomPlainNameCallouts(content string, infos []roomMemberInfo) []roomMemberInfo {
+	type candidate struct {
+		info roomMemberInfo
+		name string
+	}
+	lower := strings.ToLower(content)
+	type span struct{ start, end int }
+	var used []span
+	matched := map[string]bool{}
+	var candidates []candidate
+	for _, info := range infos {
+		for _, name := range roomMemberNameCandidates(info.Agent) {
+			if len([]rune(name)) < 2 {
+				continue
+			}
+			candidates = append(candidates, candidate{info: info, name: strings.ToLower(name)})
+		}
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return len([]rune(candidates[i].name)) > len([]rune(candidates[j].name))
+	})
+	for _, cand := range candidates {
+		from := 0
+		for {
+			idx := strings.Index(lower[from:], cand.name)
+			if idx < 0 {
+				break
+			}
+			start := from + idx
+			end := start + len(cand.name)
+			from = start + 1
+			// Never treat an explicit @mention token as a plain callout.
+			beforeRune, _ := utf8.DecodeLastRuneInString(lower[:start])
+			if start > 0 && beforeRune == '@' {
+				continue
+			}
+			overlap := false
+			for _, sp := range used {
+				if start < sp.end && end > sp.start {
+					overlap = true
+					break
+				}
+			}
+			if overlap {
+				continue
+			}
+			afterRune, afterSize := rune(0), 0
+			if end < len(lower) {
+				afterRune, afterSize = utf8.DecodeRuneInString(lower[end:])
+			}
+			prefixOK := start == 0 || isRoomCalloutBoundary(beforeRune) || isRoomCalloutPrefixCue(beforeRune)
+			suffixOK := (end == len(lower) || afterSize == 0) || isRoomCalloutBoundary(afterRune) || isRoomCalloutSuffixCue(afterRune)
+			if !prefixOK || !suffixOK {
+				// Consume a longer name span even when it did not qualify so a
+				// short alias inside it cannot trigger falsely.
+				used = append(used, span{start: start, end: end})
+				continue
+			}
+			used = append(used, span{start: start, end: end})
+			matched[uuidToString(cand.info.Member.AgentID)] = true
+		}
+	}
+	if len(matched) == 0 {
+		return nil
+	}
+	out := make([]roomMemberInfo, 0, len(matched))
+	for _, info := range infos {
+		if matched[uuidToString(info.Member.AgentID)] {
+			out = append(out, info)
+		}
+	}
+	return out
+}
+
 // resolveRoomMessageRoute implements the deterministic routing order:
 // @all -> explicit @members -> reply-to member -> continue owner -> single
 // member -> greeting/opening -> role keyword match -> leader routing turn ->
@@ -334,6 +523,9 @@ func (h *Handler) resolveRoomMessageRoute(
 	}
 	if len(mentions) > 0 {
 		return roomMessageRoute{Mode: "mention", Targets: mentions}, nil
+	}
+	if isRoomNaturalAllCall(content) {
+		return roomMessageRoute{Mode: "natural_all", Targets: infos}, nil
 	}
 	if replyTo != nil && replyTo.SenderType == "agent" && replyTo.SenderID.Valid {
 		if info, ok := roomMemberInfoByID(infos, replyTo.SenderID); ok {
@@ -409,6 +601,9 @@ func chatRoomTaskIsAutoRouted(rt db.ChatRoomTask) bool {
 func roomExpectedReply(role string, greeting bool, mode string) string {
 	if greeting {
 		return "大王在和大家打招呼/开场，请像群成员一样用 1–2 句自然打个招呼或简短介绍自己；不要写岗位说明书式长文，也不要汇报任务。"
+	}
+	if mode == "natural_all" {
+		return "大王在对大家说话/叫大家出来，请像群成员一样用 1–2 句自然、简短地回应；不要写长文，也不要汇报任务。"
 	}
 	if mode == "continue" {
 		return "顺着之前的对话和未完成的事自然接着说，不要重新自我介绍，也不要重复已经说过的内容。"
@@ -896,7 +1091,26 @@ func (h *Handler) chatRoomDispatchLeaderMentions(ctx context.Context, room db.Ch
 	}
 	infos := h.availableRoomMemberInfos(ctx, members)
 	mentioned, all := matchRoomMentions(resultMsg.Content, infos)
-	if all || len(mentioned) == 0 {
+	if all {
+		// Agents can never broadcast @all; only humans may wake everyone.
+		return
+	}
+	// Backward-compatible with leaders that write member names without @
+	// (e.g. "冬狮郎、涅茧利出来报到" or "冬狮郎，你来看下"); combine with any
+	// explicit @mentions so both styles in one reply work together.
+	plainMentioned := matchRoomPlainNameCallouts(resultMsg.Content, infos)
+	if len(plainMentioned) > 0 {
+		seen := make(map[string]bool, len(mentioned))
+		for _, info := range mentioned {
+			seen[uuidToString(info.Member.AgentID)] = true
+		}
+		for _, info := range plainMentioned {
+			if !seen[uuidToString(info.Member.AgentID)] {
+				mentioned = append(mentioned, info)
+			}
+		}
+	}
+	if len(mentioned) == 0 {
 		return
 	}
 	root, err := h.Queries.GetChatRoomTask(ctx, leaderTask.RootTaskID)
@@ -965,7 +1179,7 @@ func (h *Handler) chatRoomDispatchLeaderMentions(ctx context.Context, room db.Ch
 			Kind:             "assignment",
 			State:            "queued",
 			Instruction:      resultMsg.Content,
-			ExpectedResult:   "队长在群里 @ 了你，请像群成员一样自然回应并解决问题；直接说结果，不要用任务汇报腔。",
+			ExpectedResult:   "队长在群里点名 @ 了你，请像群成员一样自然回应并解决问题；直接用简短消息说结果，不要用任务汇报腔。",
 			TriggerMessageID: triggerMsgID,
 			ReplyToMessageID: resultMsg.ID,
 			RequestedByType:  "agent",
