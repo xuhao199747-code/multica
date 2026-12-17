@@ -111,6 +111,7 @@ const INERT_UPLOAD_GATE = {
   onUploadingChange: () => {},
   isBlocked: () => false,
 };
+const ROOM_BOTTOM_STICK_THRESHOLD = 80;
 
 function draftUploadBinding(draftKey: string): UploadDraftBinding {
   return {
@@ -234,7 +235,6 @@ export function ChatRoomView({
   const [olderHasMore, setOlderHasMore] = useState<boolean | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const loadingOlderRef = useRef(false);
-  const suppressBottomScrollRef = useRef(false);
   const olderScrollAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
   const messages = useMemo(() => {
     const latest = messagesQuery.data?.messages ?? [];
@@ -282,7 +282,16 @@ export function ChatRoomView({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const stickToBottomRef = useRef(true);
   const forceScrollRef = useRef(false);
+  const lastProgrammaticScrollTopRef = useRef<number | null>(null);
   const lastMarkedSequenceRef = useRef(0);
+
+  const pinToBottom = useCallback((el: HTMLElement | null) => {
+    if (!el || el.clientHeight <= 0 || el.scrollHeight <= 0) return false;
+    const target = Math.max(0, el.scrollHeight - el.clientHeight);
+    if (Math.abs(el.scrollTop - target) > 1) el.scrollTop = target;
+    lastProgrammaticScrollTopRef.current = el.scrollTop;
+    return true;
+  }, []);
 
   useEffect(() => {
     if (!room) return;
@@ -292,9 +301,16 @@ export function ChatRoomView({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- only reset when the room identity/fields change
   }, [room?.id, room?.title, room?.instructions, room?.project_id]);
 
+  useLayoutEffect(() => {
+    stickToBottomRef.current = true;
+    forceScrollRef.current = false;
+    lastProgrammaticScrollTopRef.current = null;
+    loadingOlderRef.current = false;
+    olderScrollAnchorRef.current = null;
+  }, [roomId]);
+
   useEffect(() => {
     lastMarkedSequenceRef.current = 0;
-    stickToBottomRef.current = true;
     setDialog("none");
     setEditingTitle(false);
     setConfirmAction(null);
@@ -303,9 +319,6 @@ export function ChatRoomView({
     previousLatestRef.current = [];
     setOlderHasMore(null);
     setLoadingOlder(false);
-    loadingOlderRef.current = false;
-    olderScrollAnchorRef.current = null;
-    suppressBottomScrollRef.current = false;
   }, [roomId]);
 
   useLayoutEffect(() => {
@@ -314,36 +327,52 @@ export function ChatRoomView({
     if (!anchor || !el) return;
     olderScrollAnchorRef.current = null;
     el.scrollTop = el.scrollHeight - anchor.scrollHeight + anchor.scrollTop;
-  }, [messages.length]);
+    lastProgrammaticScrollTopRef.current = el.scrollTop;
+  }, [olderMessages]);
 
-  useEffect(() => {
-    const el = listRef.current;
-    if (!el) return;
-    if (suppressBottomScrollRef.current) {
-      suppressBottomScrollRef.current = false;
-      return;
-    }
-    if (forceScrollRef.current || stickToBottomRef.current) {
-      el.scrollTop = el.scrollHeight;
-    }
-    forceScrollRef.current = false;
-  }, [messages.length]);
+  // Entering, refreshing or switching rooms must land at the live end even
+  // when messages resolve before the room body (and the scroller) mounts.
+  // Pin during layout, re-aim for two frames, and retry while the scroller is
+  // absent or has zero height; ResizeObserver takes over after that.
+  useLayoutEffect(() => {
+    if (!stickToBottomRef.current && !forceScrollRef.current) return;
+    let cancelled = false;
+    let frame = 0;
+    let attempts = 0;
+    const tick = () => {
+      if (cancelled) return;
+      if (!stickToBottomRef.current && !forceScrollRef.current) return;
+      const pinned = pinToBottom(listRef.current);
+      attempts += 1;
+      if (pinned && forceScrollRef.current) forceScrollRef.current = false;
+      if (attempts < 3 || (!pinned && attempts < 12)) {
+        frame = requestAnimationFrame(tick);
+      }
+    };
+    tick();
+    return () => {
+      cancelled = true;
+      if (frame) cancelAnimationFrame(frame);
+    };
+  }, [roomId, room?.id, messages, pinToBottom]);
 
-  // Live task timelines grow without changing messages.length; follow their
-  // content growth only while the reader is still at the live end.
-  useEffect(() => {
+  // Images, Markdown blocks, live task rows and a resizing composer change
+  // either the content height or the scroller's own height without changing
+  // messages.length. Follow those changes only while the reader has not
+  // scrolled away from the live end.
+  useLayoutEffect(() => {
     const el = listRef.current;
     const content = contentRef.current;
     if (!el || !content || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(() => {
-      if (forceScrollRef.current || stickToBottomRef.current) {
-        forceScrollRef.current = false;
-        el.scrollTop = el.scrollHeight;
-      }
+      if (!stickToBottomRef.current && !forceScrollRef.current) return;
+      const pinned = pinToBottom(el);
+      if (pinned && forceScrollRef.current) forceScrollRef.current = false;
     });
+    observer.observe(el);
     observer.observe(content);
     return () => observer.disconnect();
-  }, [roomId]);
+  }, [roomId, room?.id, pinToBottom]);
 
   useEffect(() => {
     if (!room) return;
@@ -426,6 +455,11 @@ export function ChatRoomView({
     if (el) {
       olderScrollAnchorRef.current = { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop };
     }
+    const stickBeforeLoadingOlder = stickToBottomRef.current;
+    // Loading older history is an explicit upward navigation; keep the anchor
+    // restored in layout below instead of following new content downward.
+    stickToBottomRef.current = false;
+    forceScrollRef.current = false;
     const oldestSequence = oldest.sequence;
     try {
       const res = await api.listChatRoomMessages(roomId, {
@@ -433,17 +467,18 @@ export function ChatRoomView({
         limit: 50,
       });
       if (res.messages.length > 0) {
-        suppressBottomScrollRef.current = true;
         setOlderMessages((prev) => {
           const byId = new Map(prev.map((m) => [m.id, m]));
           for (const m of res.messages) byId.set(m.id, m);
           return [...byId.values()].sort((a, b) => a.sequence - b.sequence);
         });
+      } else {
+        stickToBottomRef.current = stickBeforeLoadingOlder;
       }
       setOlderHasMore(res.has_more);
     } catch {
       olderScrollAnchorRef.current = null;
-      suppressBottomScrollRef.current = false;
+      stickToBottomRef.current = stickBeforeLoadingOlder;
       toastError(undefined, t(($) => $.room.messages.load_older_failed));
     } finally {
       loadingOlderRef.current = false;
@@ -481,6 +516,7 @@ export function ChatRoomView({
       });
       setReplyTo(null);
     } catch (err) {
+      forceScrollRef.current = false;
       toastError(err, t(($) => $.room.messages.send_failed));
       setInputDraft(draftKey, content);
       if (previousUploads.length > 0) {
@@ -804,7 +840,9 @@ export function ChatRoomView({
 
       <div
         ref={listRef}
+        data-testid="room-message-list"
         onScroll={handleMessageListScroll}
+        style={{ overflowAnchor: "none" }}
         className={cn("min-h-0 flex-1 overflow-y-auto", CHAT_GUTTER)}
       >
         <div ref={contentRef} className={cn(CHAT_COLUMN, "space-y-4 py-4")}>
@@ -1481,7 +1519,17 @@ export function ChatRoomView({
   function handleMessageListScroll() {
     const el = listRef.current;
     if (!el) return;
-    stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 80;
+    // Our own bottom pins can be followed by async content growth before the
+    // scroll event is delivered; that event still reports the old target.
+    // Do not mistake it for the reader scrolling away from the live end.
+    const programmatic = lastProgrammaticScrollTopRef.current;
+    if (programmatic !== null && Math.abs(el.scrollTop - programmatic) <= 1) {
+      return;
+    }
+    lastProgrammaticScrollTopRef.current = null;
+    stickToBottomRef.current =
+      el.scrollHeight - el.scrollTop - el.clientHeight <= ROOM_BOTTOM_STICK_THRESHOLD;
+    if (!stickToBottomRef.current) forceScrollRef.current = false;
     if (el.scrollTop <= 60 && hasOlderMessages && !loadingOlderRef.current) {
       void handleLoadOlder();
     }

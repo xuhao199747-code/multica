@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "@multica/core/i18n/react";
 import { setApiInstance, type ApiClient } from "@multica/core/api";
 import { createChatStore, registerChatStore, useChatStore } from "@multica/core/chat";
@@ -220,6 +220,94 @@ function clickMenuItem(name: string) {
   fireEvent.click(screen.getByRole("menuitem", { name }));
 }
 
+function makeMessages(count: number, roomId = "room-1"): ChatRoomMessage[] {
+  return Array.from({ length: count }, (_, index) => ({
+    id: `m${index + 1}`,
+    room_id: roomId,
+    sequence: index + 1,
+    sender_type: index % 2 === 0 ? "agent" : "member",
+    sender_id: index % 2 === 0 ? "agent-lead" : "user-1",
+    content: `消息 ${index + 1}`,
+    message_kind: "message",
+    created_at: NOW,
+  }));
+}
+
+interface ScrollMetrics {
+  scrollHeight: number;
+  clientHeight: number;
+  scrollTop: number;
+}
+
+function installScrollMetrics(el: HTMLElement, metrics: ScrollMetrics) {
+  Object.defineProperty(el, "scrollHeight", {
+    configurable: true,
+    get: () => metrics.scrollHeight,
+  });
+  Object.defineProperty(el, "clientHeight", {
+    configurable: true,
+    get: () => metrics.clientHeight,
+  });
+  Object.defineProperty(el, "scrollTop", {
+    configurable: true,
+    get: () => metrics.scrollTop,
+    set: (value: number) => {
+      metrics.scrollTop = Math.max(
+        0,
+        Math.min(value, Math.max(0, metrics.scrollHeight - metrics.clientHeight)),
+      );
+    },
+  });
+}
+
+function stubFrames() {
+  const frames = new Map<number, FrameRequestCallback>();
+  let nextId = 1;
+  vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+    const id = nextId++;
+    frames.set(id, cb);
+    return id;
+  });
+  vi.stubGlobal("cancelAnimationFrame", (id: number) => {
+    frames.delete(id);
+  });
+  return {
+    flush() {
+      let guard = 0;
+      while (frames.size > 0 && guard < 100) {
+        const [id, cb] = frames.entries().next().value!;
+        frames.delete(id);
+        cb(0);
+        guard += 1;
+      }
+    },
+  };
+}
+
+function stubResizeObserver() {
+  const callbacks = new Set<ResizeObserverCallback>();
+  class TestResizeObserver {
+    private callback: ResizeObserverCallback;
+    constructor(callback: ResizeObserverCallback) {
+      this.callback = callback;
+      callbacks.add(callback);
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {
+      callbacks.delete(this.callback);
+    }
+  }
+  vi.stubGlobal("ResizeObserver", TestResizeObserver);
+  return {
+    fire() {
+      for (const callback of Array.from(callbacks)) {
+        callback([], {} as ResizeObserver);
+      }
+    },
+  };
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   draftMemory.clear();
@@ -249,6 +337,10 @@ beforeEach(() => {
     listChatRoomMessages: listOlderMessagesMock,
   } as unknown as ApiClient);
   for (const fn of Object.values(mocks)) fn.mockResolvedValue(undefined);
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
 });
 
 describe("ChatRoomView", () => {
@@ -1030,5 +1122,200 @@ describe("ChatRoomView", () => {
       }),
     );
     expect(await screen.findByText("更早的消息")).toBeInTheDocument();
+  });
+
+  it("pins to the bottom when messages resolve before the room body mounts", async () => {
+    const frames = stubFrames();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    state.room = null;
+    state.messages = makeMessages(80);
+    renderRoom({}, client);
+
+    await waitFor(() => expect(client.getQueryData(["test-messages"])).toBeDefined());
+    expect(screen.queryByTestId("room-message-list")).toBeNull();
+
+    state.room = makeRoom();
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["test-room"] });
+    });
+    const list = await screen.findByTestId("room-message-list");
+    installScrollMetrics(list, { scrollHeight: 5000, clientHeight: 500, scrollTop: 0 });
+    await act(async () => {
+      frames.flush();
+    });
+
+    expect(list.scrollTop).toBe(4500);
+  });
+
+  it("follows async content growth only while the reader stays at the live end", async () => {
+    const frames = stubFrames();
+    const resize = stubResizeObserver();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    state.room = makeRoom();
+    state.messages = makeMessages(100);
+    renderRoom({}, client);
+
+    const list = await screen.findByTestId("room-message-list");
+    const metrics = { scrollHeight: 5000, clientHeight: 500, scrollTop: 0 };
+    installScrollMetrics(list, metrics);
+    await act(async () => {
+      frames.flush();
+    });
+    expect(list.scrollTop).toBe(4500);
+
+    // Content grows before the initial programmatic scroll event is delivered;
+    // that stale scroll event must not release the follow before the observer
+    // re-pins.
+    metrics.scrollHeight = 5200;
+    fireEvent.scroll(list);
+    expect(list.scrollTop).toBe(4500);
+    await act(async () => {
+      resize.fire();
+      frames.flush();
+    });
+    expect(list.scrollTop).toBe(4700);
+
+    // An image/Markdown block arrives after the initial pin.
+    metrics.scrollHeight = 6200;
+    await act(async () => {
+      resize.fire();
+      frames.flush();
+    });
+    expect(list.scrollTop).toBe(5700);
+
+    // Reader scrolls up: later growth and new messages must not pull them back.
+    list.scrollTop = 1200;
+    fireEvent.scroll(list);
+    metrics.scrollHeight = 7000;
+    await act(async () => {
+      resize.fire();
+      frames.flush();
+    });
+    expect(list.scrollTop).toBe(1200);
+
+    state.messages = [...state.messages, { ...makeMessages(101)[100]! }];
+    await act(async () => {
+      client.setQueryData(["test-messages"], {
+        messages: state.messages,
+        next_sequence: 102,
+        has_more: false,
+      });
+      frames.flush();
+    });
+    expect(list.scrollTop).toBe(1200);
+
+    // Returning to the bottom re-engages following for later growth.
+    list.scrollTop = 6500;
+    fireEvent.scroll(list);
+    metrics.scrollHeight = 7600;
+    await act(async () => {
+      resize.fire();
+      frames.flush();
+    });
+    expect(list.scrollTop).toBe(7100);
+  });
+
+  it("keeps the reading position when loading older history", async () => {
+    const frames = stubFrames();
+    const resize = stubResizeObserver();
+    state.room = makeRoom();
+    state.hasMore = true;
+    state.messages = [
+      { id: "m6", room_id: "room-1", sequence: 6, sender_type: "agent", sender_id: "agent-lead", content: "较新消息", message_kind: "message", created_at: NOW },
+      { id: "m7", room_id: "room-1", sequence: 7, sender_type: "member", sender_id: "user-1", content: "最新消息", message_kind: "message", created_at: NOW },
+    ];
+    const metrics = { scrollHeight: 3000, clientHeight: 500, scrollTop: 0 };
+    listOlderMessagesMock.mockImplementationOnce(async () => {
+      metrics.scrollHeight = 3600;
+      return {
+        messages: [
+          { id: "m5", room_id: "room-1", sequence: 5, sender_type: "agent", sender_id: "agent-lead", content: "更早的消息", message_kind: "message", created_at: NOW },
+        ],
+        next_sequence: 10,
+        has_more: true,
+      };
+    });
+    renderRoom();
+
+    const list = await screen.findByTestId("room-message-list");
+    installScrollMetrics(list, metrics);
+    await act(async () => {
+      frames.flush();
+    });
+    expect(list.scrollTop).toBe(2500);
+
+    list.scrollTop = 0;
+    fireEvent.scroll(list);
+    expect(await screen.findByText("更早的消息")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(listOlderMessagesMock).toHaveBeenCalledWith("room-1", {
+        before_sequence: 6,
+        limit: 50,
+      }),
+    );
+    expect(list.scrollTop).toBe(600);
+
+    metrics.scrollHeight = 4200;
+    await act(async () => {
+      resize.fire();
+      frames.flush();
+    });
+    expect(list.scrollTop).toBe(600);
+  });
+
+  it("pins again when switching rooms with the same message count", async () => {
+    const frames = stubFrames();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    state.room = makeRoom({ id: "room-1" });
+    state.messages = makeMessages(30);
+    const view = renderRoom({ roomId: "room-1" }, client);
+
+    const list = await screen.findByTestId("room-message-list");
+    installScrollMetrics(list, { scrollHeight: 3500, clientHeight: 500, scrollTop: 0 });
+    await act(async () => {
+      frames.flush();
+    });
+    expect(list.scrollTop).toBe(3000);
+
+    list.scrollTop = 400;
+    fireEvent.scroll(list);
+    state.room = makeRoom({ id: "room-2" });
+    await act(async () => {
+      client.setQueryData(["test-room"], state.room);
+    });
+    view.rerender(
+      <QueryClientProvider client={client}>
+        <I18nProvider locale="zh-Hans" resources={TEST_RESOURCES}>
+          <ChatRoomView
+            wsId="ws-1"
+            roomId="room-2"
+            agents={agents}
+            projects={projects}
+            squads={[squad as unknown as import("@multica/core/types").Squad]}
+          />
+        </I18nProvider>
+      </QueryClientProvider>,
+    );
+    await act(async () => {
+      frames.flush();
+    });
+
+    expect(list.scrollTop).toBe(3000);
+  });
+
+  it("handles an empty message list without errors", async () => {
+    const frames = stubFrames();
+    state.room = makeRoom();
+    state.messages = [];
+    renderRoom();
+
+    const list = await screen.findByTestId("room-message-list");
+    installScrollMetrics(list, { scrollHeight: 432, clientHeight: 432, scrollTop: 0 });
+    await act(async () => {
+      frames.flush();
+    });
+
+    expect(screen.getByText("还没有消息，在群里打个招呼吧。")).toBeInTheDocument();
+    expect(list.scrollTop).toBe(0);
   });
 });
