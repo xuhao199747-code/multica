@@ -59,15 +59,40 @@ type ChatRoomMemberView struct {
 }
 
 type ChatRoomMessageView struct {
-	ID               string `json:"id"`
-	Sequence         int64  `json:"sequence"`
-	SenderType       string `json:"sender_type"`
-	SenderID         string `json:"sender_id,omitempty"`
-	SenderName       string `json:"sender_name,omitempty"`
-	Content          string `json:"content"`
-	ReplyToMessageID string `json:"reply_to_message_id,omitempty"`
-	MessageKind      string `json:"message_kind,omitempty"`
-	CreatedAt        string `json:"created_at"`
+	ID               string               `json:"id"`
+	Sequence         int64                `json:"sequence"`
+	SenderType       string               `json:"sender_type"`
+	SenderID         string               `json:"sender_id,omitempty"`
+	SenderName       string               `json:"sender_name,omitempty"`
+	Content          string               `json:"content"`
+	ReplyToMessageID string               `json:"reply_to_message_id,omitempty"`
+	MessageKind      string               `json:"message_kind,omitempty"`
+	Attachments      []ChatAttachmentMeta `json:"attachments,omitempty"`
+	CreatedAt        string               `json:"created_at"`
+}
+
+// chatRoomAttachmentMetaMap loads attachment metadata for room messages in one
+// query so the daemon claim and room history can expose the same download
+// handles 1:1 chat tasks carry.
+func (h *Handler) chatRoomAttachmentMetaMap(ctx context.Context, workspaceID string, messageIDs []pgtype.UUID) map[string][]ChatAttachmentMeta {
+	if len(messageIDs) == 0 {
+		return nil
+	}
+	rows, err := h.Queries.ListAttachmentsByChatRoomMessageIDs(ctx, parseUUID(workspaceID), messageIDs)
+	if err != nil {
+		slog.Error("chat room: load message attachments failed", "error", err)
+		return nil
+	}
+	out := make(map[string][]ChatAttachmentMeta, len(messageIDs))
+	for _, row := range rows {
+		mid := uuidToString(row.MessageID)
+		out[mid] = append(out[mid], ChatAttachmentMeta{
+			ID:          uuidToString(row.ID),
+			Filename:    row.Filename,
+			ContentType: row.ContentType,
+		})
+	}
+	return out
 }
 
 func chatRoomMessageView(ctx context.Context, h *Handler, m db.ChatRoomMessage) ChatRoomMessageView {
@@ -879,6 +904,34 @@ func (h *Handler) populateChatRoomClaim(ctx context.Context, task *db.AgentTaskQ
 		}
 		ctxRoom.Messages = append(ctxRoom.Messages, v)
 	}
+	// Attach Download ids/filenames to trigger, quoted reply, and history rows
+	// in one batch so the agent can fetch room attachments like 1:1 chat files.
+	var attachmentMessageIDs []pgtype.UUID
+	if ctxRoom.TriggerMessage != nil {
+		if id, err := util.ParseUUID(ctxRoom.TriggerMessage.ID); err == nil {
+			attachmentMessageIDs = append(attachmentMessageIDs, id)
+		}
+	}
+	if ctxRoom.ReplyToMessage != nil {
+		if id, err := util.ParseUUID(ctxRoom.ReplyToMessage.ID); err == nil {
+			attachmentMessageIDs = append(attachmentMessageIDs, id)
+		}
+	}
+	for i := range ctxRoom.Messages {
+		if id, err := util.ParseUUID(ctxRoom.Messages[i].ID); err == nil {
+			attachmentMessageIDs = append(attachmentMessageIDs, id)
+		}
+	}
+	attsByMessage := h.chatRoomAttachmentMetaMap(ctx, uuidToString(room.WorkspaceID), attachmentMessageIDs)
+	if ctxRoom.TriggerMessage != nil {
+		ctxRoom.TriggerMessage.Attachments = attsByMessage[ctxRoom.TriggerMessage.ID]
+	}
+	if ctxRoom.ReplyToMessage != nil {
+		ctxRoom.ReplyToMessage.Attachments = attsByMessage[ctxRoom.ReplyToMessage.ID]
+	}
+	for i := range ctxRoom.Messages {
+		ctxRoom.Messages[i].Attachments = attsByMessage[ctxRoom.Messages[i].ID]
+	}
 	_ = h.Queries.UpdateChatRoomMemberCursor(ctx, room.ID, task.AgentID, through)
 	// Parallel active agents (other than this one).
 	if tasks, terr := h.Queries.ListChatRoomTasks(ctx, room.ID, 50); terr == nil {
@@ -1647,6 +1700,11 @@ func (h *Handler) AgentRoomHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := make([]ChatRoomMessageView, 0, len(msgs))
+	ids := make([]pgtype.UUID, 0, len(msgs))
+	for _, m := range msgs {
+		ids = append(ids, m.ID)
+	}
+	attsByMessage := h.chatRoomAttachmentMetaMap(r.Context(), uuidToString(scope.Room.WorkspaceID), ids)
 	for _, m := range msgs {
 		v := chatRoomMessageView(r.Context(), h, m)
 		if m.SenderType == "agent" && m.SenderID.Valid {
@@ -1654,6 +1712,7 @@ func (h *Handler) AgentRoomHistory(w http.ResponseWriter, r *http.Request) {
 				v.SenderName = agent.Name
 			}
 		}
+		v.Attachments = attsByMessage[v.ID]
 		out = append(out, v)
 	}
 	memories, _ := h.Queries.ListChatRoomMemories(r.Context(), scope.Room.ID)

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +21,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/testutil"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
+	"github.com/multica-ai/multica/server/pkg/dbid"
 	"github.com/multica-ai/multica/server/pkg/llm"
 	"github.com/multica-ai/multica/server/pkg/protocol"
 )
@@ -2033,5 +2035,555 @@ func TestChatRoomDB_HumanAtAllBypassesAutoDispatchGuardrails(t *testing.T) {
 		if task.State == "paused" {
 			t.Fatalf("human @all produced a paused task: %+v", task)
 		}
+	}
+}
+
+// ---- DAWE-79: unread cursor / room list operations ----
+
+func insertRoomTestMessage(t *testing.T, roomID, senderType, senderID, content string) int64 {
+	t.Helper()
+	roomUUID := parseUUID(roomID)
+	seq, err := testHandler.Queries.NextChatRoomSequence(context.Background(), roomUUID)
+	if err != nil {
+		t.Fatalf("NextChatRoomSequence: %v", err)
+	}
+	sender := pgtype.UUID{}
+	if senderID != "" {
+		sender = parseUUID(senderID)
+	}
+	if _, err := testHandler.Queries.CreateChatRoomMessage(context.Background(), db.CreateChatRoomMessageParams{
+		ID: dbid.NewV7(), RoomID: roomUUID, Sequence: seq, SenderType: senderType,
+		SenderID: sender, Content: content, MessageKind: "message",
+	}); err != nil {
+		t.Fatalf("CreateChatRoomMessage: %v", err)
+	}
+	return seq
+}
+
+func listChatRoomsViaHandler(t *testing.T) []ChatRoomResponse {
+	t.Helper()
+	w := callChatRoomHandler(t, testHandler.ListChatRooms, http.MethodGet, "/api/chat/rooms", nil, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("ListChatRooms: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var out []ChatRoomResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode rooms: %v", err)
+	}
+	return out
+}
+
+func findListedRoom(t *testing.T, rooms []ChatRoomResponse, roomID string) ChatRoomResponse {
+	t.Helper()
+	for _, room := range rooms {
+		if room.ID == roomID {
+			return room
+		}
+	}
+	t.Fatalf("room %s not present in list", roomID)
+	return ChatRoomResponse{}
+}
+
+func TestChatRoomDB_DirtyReadCursorDoesNotHideNewUnread(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 0)
+	roomUUID := parseUUID(fx.RoomID)
+	if _, err := testPool.Exec(context.Background(),
+		`UPDATE chat_room SET next_sequence = 28, last_read_sequence = 100 WHERE id = $1`, roomUUID); err != nil {
+		t.Fatalf("seed dirty cursor: %v", err)
+	}
+	// A new agent message allocates sequence 29, past the dirty 100 cursor.
+	seq := insertRoomTestMessage(t, fx.RoomID, "agent", fx.LeadID, "新回复")
+	if seq != 29 {
+		t.Fatalf("new message sequence = %d, want 29", seq)
+	}
+	listed := findListedRoom(t, listChatRoomsViaHandler(t), fx.RoomID)
+	if listed.LastReadSequence != 28 {
+		t.Fatalf("listed last_read_sequence = %d, want clamped 28", listed.LastReadSequence)
+	}
+	if listed.UnreadCount != 1 {
+		t.Fatalf("listed unread_count = %d, want 1 despite dirty stored cursor", listed.UnreadCount)
+	}
+	// Human messages never count as unread for the author.
+	insertRoomTestMessage(t, fx.RoomID, "member", testUserID, "我发的")
+	listed = findListedRoom(t, listChatRoomsViaHandler(t), fx.RoomID)
+	if listed.UnreadCount != 1 {
+		t.Fatalf("unread_count after own message = %d, want 1", listed.UnreadCount)
+	}
+}
+
+func TestChatRoomDB_MarkReadClampsClearAndRecounts(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 0)
+	insertRoomTestMessage(t, fx.RoomID, "agent", fx.LeadID, "第一条回复")
+	listed := findListedRoom(t, listChatRoomsViaHandler(t), fx.RoomID)
+	if listed.UnreadCount != 1 {
+		t.Fatalf("unread_count before read = %d, want 1", listed.UnreadCount)
+	}
+
+	// Opening the room marks read with an oversized sequence; the server
+	// clamps it to next_sequence instead of storing a future cursor.
+	w := callChatRoomHandler(t, testHandler.MarkChatRoomRead, http.MethodPost,
+		"/api/chat/rooms/"+fx.RoomID+"/read", map[string]any{"sequence": 999},
+		map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusOK {
+		t.Fatalf("MarkChatRoomRead: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var readResp struct {
+		LastReadSequence int64 `json:"last_read_sequence"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &readResp); err != nil {
+		t.Fatalf("decode read response: %v", err)
+	}
+	if readResp.LastReadSequence != listed.NextSequence {
+		t.Fatalf("last_read_sequence = %d, want clamped %d", readResp.LastReadSequence, listed.NextSequence)
+	}
+	var stored int64
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT last_read_sequence FROM chat_room WHERE id = $1`, parseUUID(fx.RoomID)).Scan(&stored); err != nil {
+		t.Fatalf("load stored cursor: %v", err)
+	}
+	if stored != listed.NextSequence {
+		t.Fatalf("stored cursor = %d, want %d", stored, listed.NextSequence)
+	}
+	listed = findListedRoom(t, listChatRoomsViaHandler(t), fx.RoomID)
+	if listed.UnreadCount != 0 {
+		t.Fatalf("unread_count after read = %d, want 0", listed.UnreadCount)
+	}
+
+	// A later agent message allocates the next sequence and counts again.
+	insertRoomTestMessage(t, fx.RoomID, "agent", fx.LeadID, "第二条回复")
+	listed = findListedRoom(t, listChatRoomsViaHandler(t), fx.RoomID)
+	if listed.UnreadCount != 1 {
+		t.Fatalf("unread_count after new message = %d, want 1", listed.UnreadCount)
+	}
+	// Default mark-read (no sequence) clears to the latest sequence.
+	w = callChatRoomHandler(t, testHandler.MarkChatRoomRead, http.MethodPost,
+		"/api/chat/rooms/"+fx.RoomID+"/read", map[string]any{},
+		map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusOK {
+		t.Fatalf("MarkChatRoomRead default: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	listed = findListedRoom(t, listChatRoomsViaHandler(t), fx.RoomID)
+	if listed.UnreadCount != 0 {
+		t.Fatalf("unread_count after default read = %d, want 0", listed.UnreadCount)
+	}
+}
+
+func TestChatRoomDB_CleanedMessagesResetCursorAndRecount(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 0)
+	roomUUID := parseUUID(fx.RoomID)
+	insertRoomTestMessage(t, fx.RoomID, "agent", fx.LeadID, "旧回复")
+	// Simulate maintenance cleanup leaving a stale high-water cursor behind.
+	if _, err := testPool.Exec(context.Background(), `DELETE FROM chat_room_message WHERE room_id = $1`, roomUUID); err != nil {
+		t.Fatalf("delete messages: %v", err)
+	}
+	if _, err := testPool.Exec(context.Background(),
+		`UPDATE chat_room SET last_read_sequence = 50 WHERE id = $1`, roomUUID); err != nil {
+		t.Fatalf("seed stale cursor: %v", err)
+	}
+	w := callChatRoomHandler(t, testHandler.MarkChatRoomRead, http.MethodPost,
+		"/api/chat/rooms/"+fx.RoomID+"/read", map[string]any{"sequence": 50},
+		map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusOK {
+		t.Fatalf("MarkChatRoomRead after cleanup: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var stored int64
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT last_read_sequence FROM chat_room WHERE id = $1`, roomUUID).Scan(&stored); err != nil {
+		t.Fatalf("load cursor: %v", err)
+	}
+	var next int64
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT next_sequence FROM chat_room WHERE id = $1`, roomUUID).Scan(&next); err != nil {
+		t.Fatalf("load next: %v", err)
+	}
+	if stored != next || stored > next {
+		t.Fatalf("cursor after cleanup = %d, next_sequence = %d; cursor must be clamped", stored, next)
+	}
+	insertRoomTestMessage(t, fx.RoomID, "agent", fx.LeadID, "清理后的新回复")
+	listed := findListedRoom(t, listChatRoomsViaHandler(t), fx.RoomID)
+	if listed.UnreadCount != 1 {
+		t.Fatalf("unread_count after cleanup + new message = %d, want 1", listed.UnreadCount)
+	}
+}
+
+func TestChatRoomDB_PinArchiveLikeSessions(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 0)
+	other := createRoomViaHandler(t, fx.SquadID, "")
+	if other.ID == fx.RoomID {
+		t.Fatal("expected distinct rooms")
+	}
+	// Pin the older room; it must sort ahead of the newer one and report pinned.
+	w := callChatRoomHandler(t, testHandler.SetChatRoomPinned, http.MethodPatch,
+		"/api/chat/rooms/"+fx.RoomID+"/pin", map[string]any{"pinned": true},
+		map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusOK {
+		t.Fatalf("SetChatRoomPinned: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var pinnedRoom ChatRoomResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &pinnedRoom); err != nil {
+		t.Fatalf("decode pinned room: %v", err)
+	}
+	if !pinnedRoom.Pinned {
+		t.Fatal("SetChatRoomPinned response pinned = false, want true")
+	}
+	rooms := listChatRoomsViaHandler(t)
+	if len(rooms) == 0 || rooms[0].ID != fx.RoomID {
+		t.Fatalf("pinned room not first in list: first=%v", rooms[0].ID)
+	}
+
+	// An active room with unread counts; archiving hides it from unread but
+	// keeps it listed with status=archived and read-only.
+	insertRoomTestMessage(t, fx.RoomID, "agent", fx.LeadID, "未读回复")
+	if got := findListedRoom(t, listChatRoomsViaHandler(t), fx.RoomID); got.UnreadCount != 1 {
+		t.Fatalf("unread before archive = %d, want 1", got.UnreadCount)
+	}
+	w = callChatRoomHandler(t, testHandler.SetChatRoomArchived, http.MethodPatch,
+		"/api/chat/rooms/"+fx.RoomID+"/archive", map[string]any{"archived": true},
+		map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusOK {
+		t.Fatalf("SetChatRoomArchived: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var archived ChatRoomResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &archived); err != nil {
+		t.Fatalf("decode archived room: %v", err)
+	}
+	if archived.Status != "archived" || archived.UnreadCount != 0 {
+		t.Fatalf("archived room status=%q unread=%d, want archived/0", archived.Status, archived.UnreadCount)
+	}
+	listed := findListedRoom(t, listChatRoomsViaHandler(t), fx.RoomID)
+	if listed.Status != "archived" || listed.UnreadCount != 0 {
+		t.Fatalf("listed archived room status=%q unread=%d, want archived/0", listed.Status, listed.UnreadCount)
+	}
+	w = callChatRoomHandler(t, testHandler.SendChatRoomMessage, http.MethodPost,
+		"/api/chat/rooms/"+fx.RoomID+"/messages", map[string]any{"content": "hello"},
+		map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("send to archived room: expected 400, got %d: %s", w.Code, w.Body.String())
+	}
+	// Unarchive returns it to active; unpin clears the pinned flag.
+	w = callChatRoomHandler(t, testHandler.SetChatRoomArchived, http.MethodPatch,
+		"/api/chat/rooms/"+fx.RoomID+"/archive", map[string]any{"archived": false},
+		map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusOK {
+		t.Fatalf("unarchive: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	w = callChatRoomHandler(t, testHandler.SetChatRoomPinned, http.MethodPatch,
+		"/api/chat/rooms/"+fx.RoomID+"/pin", map[string]any{"pinned": false},
+		map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusOK {
+		t.Fatalf("unpin: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var unpinned ChatRoomResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &unpinned); err != nil {
+		t.Fatalf("decode unpinned room: %v", err)
+	}
+	if unpinned.Pinned || unpinned.Status != "active" {
+		t.Fatalf("after unarchive/unpin pinned=%v status=%q, want false/active", unpinned.Pinned, unpinned.Status)
+	}
+}
+
+func TestChatRoomDB_Migration844RepairsExistingDirtyCursors(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 0)
+	roomUUID := parseUUID(fx.RoomID)
+	if _, err := testPool.Exec(context.Background(),
+		`UPDATE chat_room SET next_sequence = 28, last_read_sequence = 100 WHERE id = $1`, roomUUID); err != nil {
+		t.Fatalf("seed dirty cursor: %v", err)
+	}
+	raw, err := os.ReadFile("../../migrations/844_chat_room_read_cursor_clamp.up.sql")
+	if err != nil {
+		t.Fatalf("read migration 844: %v", err)
+	}
+	if _, err := testPool.Exec(context.Background(), string(raw)); err != nil {
+		t.Fatalf("run migration 844: %v", err)
+	}
+	var next, lastRead int64
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT next_sequence, last_read_sequence FROM chat_room WHERE id = $1`, roomUUID,
+	).Scan(&next, &lastRead); err != nil {
+		t.Fatalf("load repaired cursor: %v", err)
+	}
+	if next != 28 || lastRead != 28 {
+		t.Fatalf("after migration 844 next=%d last_read=%d, want 28/28", next, lastRead)
+	}
+	// The next agent reply allocates sequence 29 and is unread again.
+	insertRoomTestMessage(t, fx.RoomID, "agent", fx.LeadID, "修复后的新回复")
+	listed := findListedRoom(t, listChatRoomsViaHandler(t), fx.RoomID)
+	if listed.UnreadCount != 1 || listed.LastReadSequence != 28 {
+		t.Fatalf("after repair + new message unread=%d last_read=%d, want 1/28", listed.UnreadCount, listed.LastReadSequence)
+	}
+}
+
+func insertRoomTestAttachment(t *testing.T, uploaderID, filename string) string {
+	t.Helper()
+	id := uuid.NewString()
+	att, err := testHandler.Queries.CreateAttachment(context.Background(), db.CreateAttachmentParams{
+		ID:           parseUUID(id),
+		WorkspaceID:  parseUUID(testWorkspaceID),
+		UploaderType: "member",
+		UploaderID:   parseUUID(uploaderID),
+		Filename:     filename,
+		Url:          "https://cdn.example.com/" + filename,
+		ContentType:  "image/png",
+		SizeBytes:    1024,
+	})
+	if err != nil {
+		t.Fatalf("create attachment: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx := context.Background()
+		testPool.Exec(ctx, `DELETE FROM chat_room_message_attachment WHERE attachment_id = $1`, att.ID)
+		testPool.Exec(ctx, `DELETE FROM attachment WHERE id = $1`, att.ID)
+	})
+	return id
+}
+
+func decodeRoomMessageList(t *testing.T, w *httptest.ResponseRecorder) ([]ChatRoomMessageResponse, bool) {
+	t.Helper()
+	if w.Code != http.StatusOK {
+		t.Fatalf("ListChatRoomMessages: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var out struct {
+		Messages []ChatRoomMessageResponse `json:"messages"`
+		HasMore  bool                      `json:"has_more"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode messages: %v", err)
+	}
+	return out.Messages, out.HasMore
+}
+
+func TestChatRoomDB_MessageAttachmentsAndClaim(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 0)
+	runtimeID := handlerTestRuntimeID(t)
+	attID := insertRoomTestAttachment(t, testUserID, "screenshot.png")
+
+	w := callChatRoomHandler(t, testHandler.SendChatRoomMessage, http.MethodPost,
+		"/api/chat/rooms/"+fx.RoomID+"/messages",
+		map[string]any{"content": "看这张截图", "attachment_ids": []string{attID}},
+		map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("send with attachment: expected 201, got %d: %s", w.Code, w.Body.String())
+	}
+	var sent struct {
+		Message ChatRoomMessageResponse `json:"message"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &sent); err != nil {
+		t.Fatalf("decode send: %v", err)
+	}
+	if len(sent.Message.Attachments) != 1 || sent.Message.Attachments[0].ID != attID {
+		t.Fatalf("send response attachments = %+v, want %s", sent.Message.Attachments, attID)
+	}
+	var joinCount int
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT count(*) FROM chat_room_message_attachment WHERE message_id = $1 AND attachment_id = $2`,
+		sent.Message.ID, attID).Scan(&joinCount); err != nil || joinCount != 1 {
+		t.Fatalf("join rows = %d (err %v), want 1", joinCount, err)
+	}
+
+	// Listing returns attachments bound to each message.
+	listed, hasMore := decodeRoomMessageList(t, callChatRoomHandler(t, testHandler.ListChatRoomMessages,
+		http.MethodGet, "/api/chat/rooms/"+fx.RoomID+"/messages",
+		nil, map[string]string{"roomId": fx.RoomID}))
+	if hasMore || len(listed) != 1 || len(listed[0].Attachments) != 1 || listed[0].Attachments[0].ID != attID {
+		t.Fatalf("listed messages = %+v has_more=%v", listed, hasMore)
+	}
+
+	// The next agent task claim carries the attachment id/filename, and the
+	// daemon prompt renders the download handle.
+	claim := claimNextRoomTask(t, runtimeID)
+	if claim.ChatRoom == nil || claim.ChatRoom.TriggerMessage == nil {
+		t.Fatalf("claim missing trigger message: %+v", claim.ChatRoom)
+	}
+	if len(claim.ChatRoom.TriggerMessage.Attachments) != 1 ||
+		claim.ChatRoom.TriggerMessage.Attachments[0].ID != attID ||
+		claim.ChatRoom.TriggerMessage.Attachments[0].Filename != "screenshot.png" {
+		t.Fatalf("claim trigger attachments = %+v", claim.ChatRoom.TriggerMessage.Attachments)
+	}
+	claimJSON, _ := json.Marshal(claim)
+	var daemonTask daemon.Task
+	if err := json.Unmarshal(claimJSON, &daemonTask); err != nil {
+		t.Fatalf("decode claim into daemon task: %v", err)
+	}
+	prompt := daemon.BuildPrompt(daemonTask, "claude")
+	for _, want := range []string{attID, "screenshot.png", "multica attachment download"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("daemon prompt missing %q:\n%s", want, prompt)
+		}
+	}
+
+	// A bound attachment cannot be attached a second time.
+	w = callChatRoomHandler(t, testHandler.SendChatRoomMessage, http.MethodPost,
+		"/api/chat/rooms/"+fx.RoomID+"/messages",
+		map[string]any{"content": "再次发送", "attachment_ids": []string{attID}},
+		map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("reuse bound attachment: expected 400, got %d: %s", w.Code, w.Body.String())
+	}
+	// Someone else's upload is rejected even when unbound.
+	foreignID := insertRoomTestAttachment(t, uuid.NewString(), "foreign.png")
+	w = callChatRoomHandler(t, testHandler.SendChatRoomMessage, http.MethodPost,
+		"/api/chat/rooms/"+fx.RoomID+"/messages",
+		map[string]any{"content": "借用附件", "attachment_ids": []string{foreignID}},
+		map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("foreign attachment: expected 400, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Attachment-only messages are accepted.
+	onlyAttID := insertRoomTestAttachment(t, testUserID, "only.png")
+	w = callChatRoomHandler(t, testHandler.SendChatRoomMessage, http.MethodPost,
+		"/api/chat/rooms/"+fx.RoomID+"/messages",
+		map[string]any{"content": "", "attachment_ids": []string{onlyAttID}},
+		map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("attachment-only send: expected 201, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Deleting the room removes its attachments and join rows (no orphans).
+	w = callChatRoomHandler(t, testHandler.DeleteChatRoom, http.MethodDelete,
+		"/api/chat/rooms/"+fx.RoomID, nil, map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("DeleteChatRoom: expected 204, got %d: %s", w.Code, w.Body.String())
+	}
+	var remainingAtt, remainingJoin int
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT count(*) FROM attachment WHERE id = ANY($1::uuid[])`,
+		[]string{attID, onlyAttID}).Scan(&remainingAtt); err != nil || remainingAtt != 0 {
+		t.Fatalf("remaining room attachments = %d (err %v), want 0", remainingAtt, err)
+	}
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT count(*) FROM chat_room_message_attachment WHERE room_id = $1`,
+		fx.RoomID).Scan(&remainingJoin); err != nil || remainingJoin != 0 {
+		t.Fatalf("remaining room attachment links = %d (err %v), want 0", remainingJoin, err)
+	}
+}
+
+func TestChatRoomDB_MessagePaginationHasMore(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 0)
+	for i := 1; i <= 7; i++ {
+		seedRoomMessage(t, fx.RoomID, fmt.Sprintf("消息 %d", i))
+	}
+	path := "/api/chat/rooms/" + fx.RoomID + "/messages?limit=3"
+	page, hasMore := decodeRoomMessageList(t, callChatRoomHandler(t, testHandler.ListChatRoomMessages,
+		http.MethodGet, path, nil, map[string]string{"roomId": fx.RoomID}))
+	if !hasMore || len(page) != 3 {
+		t.Fatalf("latest page len=%d has_more=%v, want 3/true", len(page), hasMore)
+	}
+	if page[0].Sequence != 5 || page[2].Sequence != 7 {
+		t.Fatalf("latest page sequences = %d..%d, want 5..7", page[0].Sequence, page[2].Sequence)
+	}
+	// Before the oldest visible sequence returns the previous page and still
+	// reports older rows.
+	path = fmt.Sprintf("/api/chat/rooms/%s/messages?limit=3&before_sequence=%d", fx.RoomID, page[0].Sequence)
+	page, hasMore = decodeRoomMessageList(t, callChatRoomHandler(t, testHandler.ListChatRoomMessages,
+		http.MethodGet, path, nil, map[string]string{"roomId": fx.RoomID}))
+	if !hasMore || len(page) != 3 || page[0].Sequence != 2 || page[2].Sequence != 4 {
+		t.Fatalf("second page = %+v has_more=%v, want seq 2..4 true", page, hasMore)
+	}
+	path = fmt.Sprintf("/api/chat/rooms/%s/messages?limit=3&before_sequence=%d", fx.RoomID, page[0].Sequence)
+	page, hasMore = decodeRoomMessageList(t, callChatRoomHandler(t, testHandler.ListChatRoomMessages,
+		http.MethodGet, path, nil, map[string]string{"roomId": fx.RoomID}))
+	if hasMore || len(page) != 1 || page[0].Sequence != 1 {
+		t.Fatalf("oldest page = %+v has_more=%v, want seq 1 false", page, hasMore)
+	}
+}
+
+func TestChatRoomDB_MessageAttachmentLinkFailureRollsBack(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 0)
+	attA := insertRoomTestAttachment(t, testUserID, "first.png")
+	attB := insertRoomTestAttachment(t, testUserID, "second.png")
+	suffix := strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
+	fn := "fx_room_link_conflict_" + suffix
+	trigger := "trg_room_link_conflict_" + suffix
+
+	// Simulate a concurrent sender claiming attB just after the handler's
+	// eligibility check: the AFTER INSERT trigger on our room's new message
+	// inserts a join row for attB, so the subsequent link statement can bind
+	// only attA and reports a partial count. The handler must roll back the
+	// whole transaction, leaving neither the message nor any join rows.
+	if _, err := testPool.Exec(context.Background(), fmt.Sprintf(`
+		CREATE OR REPLACE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			IF NEW.room_id = '%s'::uuid AND NEW.sender_type = 'member' THEN
+				INSERT INTO chat_room_message_attachment (message_id, attachment_id, room_id)
+				VALUES (NEW.id, '%s'::uuid, NEW.room_id)
+				ON CONFLICT DO NOTHING;
+			END IF;
+			RETURN NEW;
+		END $$;
+		CREATE TRIGGER %s AFTER INSERT ON chat_room_message
+		FOR EACH ROW EXECUTE FUNCTION %s();
+	`, fn, fx.RoomID, attB, trigger, fn)); err != nil {
+		t.Fatalf("install link-conflict trigger: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx := context.Background()
+		testPool.Exec(ctx, `DROP TRIGGER IF EXISTS `+trigger+` ON chat_room_message`)
+		testPool.Exec(ctx, `DROP FUNCTION IF EXISTS `+fn+`()`)
+		// Remove the fixture message if the handler unexpectedly left it.
+		testPool.Exec(ctx, `DELETE FROM chat_room_message_attachment WHERE room_id = $1`, fx.RoomID)
+		testPool.Exec(ctx, `DELETE FROM chat_room_message WHERE room_id = $1 AND content = '并发绑定失败测试'`, fx.RoomID)
+	})
+
+	w := callChatRoomHandler(t, testHandler.SendChatRoomMessage, http.MethodPost,
+		"/api/chat/rooms/"+fx.RoomID+"/messages",
+		map[string]any{"content": "并发绑定失败测试", "attachment_ids": []string{attA, attB}},
+		map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("send with link conflict: expected 400, got %d: %s", w.Code, w.Body.String())
+	}
+	var msgCount, linkCount int
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT count(*) FROM chat_room_message WHERE room_id = $1 AND content = '并发绑定失败测试'`,
+		fx.RoomID).Scan(&msgCount); err != nil || msgCount != 0 {
+		t.Fatalf("rolled-back message rows = %d (err %v), want 0", msgCount, err)
+	}
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT count(*) FROM chat_room_message_attachment WHERE room_id = $1`,
+		fx.RoomID).Scan(&linkCount); err != nil || linkCount != 0 {
+		t.Fatalf("rolled-back attachment links = %d (err %v), want 0", linkCount, err)
+	}
+	// Both uploads are still unbound and eligible for a later send.
+	eligible, err := testHandler.Queries.ListEligibleChatRoomAttachments(
+		context.Background(), parseUUID(testWorkspaceID), "member", parseUUID(testUserID),
+		[]pgtype.UUID{parseUUID(attA), parseUUID(attB)},
+	)
+	if err != nil || len(eligible) != 2 {
+		t.Fatalf("eligible attachments after rollback = %d (err %v), want 2", len(eligible), err)
+	}
+}
+
+func TestChatRoomDB_MessageCopyReplyQuoteFields(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 1)
+	// Seed a leader reply and quote it from a later human message.
+	insertRoomTestMessage(t, fx.RoomID, "agent", fx.LeadID, "这是原消息")
+	msgs, _ := decodeRoomMessageList(t, callChatRoomHandler(t, testHandler.ListChatRoomMessages,
+		http.MethodGet, "/api/chat/rooms/"+fx.RoomID+"/messages",
+		nil, map[string]string{"roomId": fx.RoomID}))
+	quoted := msgs[len(msgs)-1]
+	w := callChatRoomHandler(t, testHandler.SendChatRoomMessage, http.MethodPost,
+		"/api/chat/rooms/"+fx.RoomID+"/messages",
+		map[string]any{"content": "收到，回复你", "reply_to_message_id": quoted.ID},
+		map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("reply send: expected 201, got %d: %s", w.Code, w.Body.String())
+	}
+	var sent struct {
+		Message ChatRoomMessageResponse `json:"message"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &sent); err != nil {
+		t.Fatalf("decode reply: %v", err)
+	}
+	if sent.Message.ReplyToMessageID != quoted.ID {
+		t.Fatalf("reply_to_message_id = %q, want %q", sent.Message.ReplyToMessageID, quoted.ID)
 	}
 }

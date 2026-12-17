@@ -3002,6 +3002,8 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 				r.Route("/{roomId}", func(r chi.Router) {
 					r.Get("/", h.GetChatRoom)
 					r.Patch("/", h.UpdateChatRoom)
+					r.Patch("/pin", h.SetChatRoomPinned)
+					r.Patch("/archive", h.SetChatRoomArchived)
 					r.Delete("/", h.DeleteChatRoom)
 					r.Post("/messages", h.SendChatRoomMessage)
 					r.Get("/messages", h.ListChatRoomMessages)

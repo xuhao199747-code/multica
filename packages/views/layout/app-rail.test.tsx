@@ -21,11 +21,13 @@ const state = vi.hoisted(() => ({
   appForeground: true,
   inboxUnread: 0,
   chatSessions: [] as { id: string; unread_count?: number }[],
+  chatRooms: [] as { id: string; status?: string; unread_count?: number }[],
   chat: { activeSessionId: null as string | null, isOpen: false },
   stuck: [] as unknown[],
   desktop: false,
   markAllInboxRead: vi.fn(),
   markAllChatsRead: vi.fn(),
+  markAllChatRoomsRead: vi.fn(),
 }));
 
 vi.mock("@multica/core/permissions", async (importOriginal) => ({
@@ -81,6 +83,14 @@ vi.mock("@multica/core/chat/queries", () => ({
     queryFn: async () => state.chatSessions,
   }),
 }));
+vi.mock("@multica/core/chat/rooms", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@multica/core/chat/rooms")>()),
+  chatRoomsOptions: (wsId: string) => ({
+    queryKey: ["chat-room", wsId, "rooms"],
+    queryFn: async () => state.chatRooms,
+  }),
+  useMarkAllChatRoomsRead: () => ({ mutate: state.markAllChatRoomsRead }),
+}));
 // Callable-store shape (selectorFn + getState) per the repo testing rules.
 vi.mock("@multica/core/chat", () => ({
   useChatStore: Object.assign(
@@ -116,6 +126,7 @@ function renderRail(children?: ReactNode, rail: ReactNode = <AppRail />) {
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   });
   client.setQueryData(["chat", "ws-1", "sessions"], state.chatSessions);
+  client.setQueryData(["chat-room", "ws-1", "rooms"], state.chatRooms);
   if (state.inboxItems) client.setQueryData(["inbox", "ws-1", "list"], state.inboxItems);
   const tree = () => (
     <QueryClientProvider client={client}>
@@ -147,11 +158,13 @@ beforeEach(() => {
   state.appForeground = true;
   state.inboxUnread = 0;
   state.chatSessions = [];
+  state.chatRooms = [];
   state.chat = { activeSessionId: null, isOpen: false };
   state.stuck = [];
   state.desktop = false;
   state.markAllInboxRead.mockReset();
   state.markAllChatsRead.mockReset();
+  state.markAllChatRoomsRead.mockReset();
   useRailOrderStore.setState({ order: null });
   useSidebarTreeStore.setState({ inboxSettings: DEFAULT_SIDEBAR_INBOX_SETTINGS });
   useAppearanceStore.setState({ ...DEFAULT_APPEARANCE });
@@ -402,6 +415,16 @@ describe("AppRail chat badge", () => {
     renderRail();
     expect(chatBadge()).toHaveAttribute("aria-label", "5");
   });
+
+  it("includes group room unread in the total Chat badge", () => {
+    state.chatSessions = [{ id: "a", unread_count: 2 }];
+    state.chatRooms = [
+      { id: "r1", status: "active", unread_count: 4 },
+      { id: "r2", status: "archived", unread_count: 9 },
+    ];
+    renderRail();
+    expect(chatBadge()).toHaveAttribute("aria-label", "6");
+  });
 });
 
 describe("AppRail space menu", () => {
@@ -425,6 +448,19 @@ describe("AppRail space menu", () => {
     fireEvent.click(markAllRead(await openMenu("/acme/chat"))!);
     expect(state.markAllChatsRead).toHaveBeenCalledWith(["a", "c"], expect.anything());
     expect(state.markAllInboxRead).not.toHaveBeenCalled();
+  });
+
+  it("marks every unread chat and group room read from Chat", async () => {
+    state.chatSessions = [{ id: "a", unread_count: 3 }];
+    state.chatRooms = [
+      { id: "r1", status: "active", unread_count: 5 },
+      { id: "r2", status: "archived", unread_count: 7 },
+      { id: "r3", status: "active", unread_count: 0 },
+    ];
+    renderRail();
+    fireEvent.click(markAllRead(await openMenu("/acme/chat"))!);
+    expect(state.markAllChatsRead).toHaveBeenCalledWith(["a"], expect.anything());
+    expect(state.markAllChatRoomsRead).toHaveBeenCalledWith(["r1"], expect.anything());
   });
 
   it("offers no Mark all as read on Chat when every chat is read", async () => {

@@ -53,10 +53,10 @@ import {
   useUpdateChatSession,
 } from "@multica/core/chat/mutations";
 import { useChatStore } from "@multica/core/chat";
+import { sortChatRooms } from "@multica/core/chat/rooms";
 import { useChatOrderStore } from "@multica/core/chat/order-store";
 import type { Agent, ChatRoom, ChatSession, PendingChatTasksResponse, Project, Squad } from "@multica/core/types";
 import { ActorAvatar } from "../../common/actor-avatar";
-import { DeferredTooltip } from "../../common/deferred-tooltip";
 import {
   RowActionsMenu,
   RowActionsPointMenu,
@@ -79,6 +79,7 @@ import {
 import { SessionRenameInput } from "./session-rename-input";
 import { AgentPicker } from "./new-chat-button";
 import { ChatRoomListRow } from "./chat-room-list-row";
+import { ChatRowAction, ChatRowConfirm } from "./chat-row-controls";
 
 const apiLogger = createLogger("chat.api");
 
@@ -169,6 +170,7 @@ export function ChatThreadList({
   activeRoomId = null,
   onSelectRoom,
   onRoomDeleted,
+  onRoomArchived,
 }: {
   sessions: ChatSession[];
   agents: Agent[];
@@ -191,6 +193,7 @@ export function ChatThreadList({
   activeRoomId?: string | null;
   onSelectRoom?: (roomId: string) => void;
   onRoomDeleted?: (roomId: string) => void;
+  onRoomArchived?: (roomId: string) => void;
 }) {
   const { t } = useT("chat");
   const { t: tLayout } = useT("layout");
@@ -224,17 +227,29 @@ export function ChatThreadList({
     () => sortChatSessions(sessions.filter((s) => s.status === "archived")),
     [sessions],
   );
+  // Group rooms now share the same active/archived split as 1:1 sessions, so
+  // keep archived rooms out of every active-list surface and render them in
+  // the shared Archived view instead.
+  const activeRooms = useMemo(
+    () => rooms.filter((room) => room.status !== "archived"),
+    [rooms],
+  );
+  const archivedRooms = useMemo(
+    () => sortChatRooms(rooms.filter((room) => room.status === "archived")),
+    [rooms],
+  );
+  const archivedCount = archivedSessions.length + archivedRooms.length;
 
   // Which view is showing. Falls back to history when the archived list drains
-  // (last chat unarchived / deleted) so we never strand the user on an empty
-  // archive.
+  // (last chat/room unarchived / deleted) so we never strand the user on an
+  // empty archive.
   const [view, setView] = useState<"history" | "archived">("history");
   const expandedTreeKeys = useSidebarTreeStore((s) => s.expanded);
   const setExpandedTreeKey = useSidebarTreeStore((s) => s.setExpanded);
   const [historyCollapsed, setHistoryCollapsed] = useState(false);
   useEffect(() => {
-    if (view === "archived" && archivedSessions.length === 0) setView("history");
-  }, [view, archivedSessions.length]);
+    if (view === "archived" && archivedCount === 0) setView("history");
+  }, [view, archivedCount]);
 
   const [confirmingDeleteId, setConfirmingDeleteId] = useState<string | null>(null);
   const [confirmingStopId, setConfirmingStopId] = useState<string | null>(null);
@@ -688,7 +703,7 @@ export function ChatThreadList({
           {/* Line 2: preview + unread badge, or an inline confirm prompt */}
           <div className="mt-0.5 flex items-center gap-2">
             {isConfirmingDelete ? (
-                <ConfirmRow
+                <ChatRowConfirm
                   label={t(($) => $.session_history.delete_dialog.title)}
                   cancelText={t(($) => $.session_history.delete_dialog.cancel)}
                   confirmText={
@@ -701,7 +716,7 @@ export function ChatThreadList({
                   onConfirm={() => handleConfirmDelete(session)}
                 />
               ) : isConfirmingStop && pendingTask ? (
-                <ConfirmRow
+                <ChatRowConfirm
                   label={t(($) => $.session_history.stop_dialog.title)}
                   cancelText={t(($) => $.session_history.stop_dialog.cancel)}
                   confirmText={
@@ -760,7 +775,7 @@ export function ChatThreadList({
         {!isConfirmingAction && !isRenaming && (
           <div className="absolute inset-y-0 right-1 hidden items-center gap-0.5 rounded-md bg-gradient-to-l from-accent from-40% to-transparent pl-10 pr-1 [@media(hover:hover)]:group-hover/row:flex [@media(hover:hover)]:group-focus-within/row:flex">
             {rowActions.map((action) => (
-              <RowAction
+              <ChatRowAction
                 key={action.key}
                 icon={action.icon}
                 label={action.label}
@@ -791,9 +806,43 @@ export function ChatThreadList({
     />
   );
 
-  // Archived view: a back header, then the archived rows. Delete lives only
-  // here (via each row's hover actions).
+  const squadById = new Map((squads ?? []).map((squad) => [squad.id, squad]));
+  const renderRoomRow = (room: ChatRoom, projectId?: string) => (
+    <ChatRoomListRow
+      key={room.id}
+      room={room}
+      active={activeRoomId === room.id}
+      archivedView={view === "archived"}
+      squad={room.squad_id ? squadById.get(room.squad_id) : undefined}
+      onSelect={onSelectRoom ?? (() => {})}
+      onDeleted={onRoomDeleted}
+      onArchived={onRoomArchived}
+      data-chat-project-room={projectId ? room.id : undefined}
+      data-chat-room={projectId ? undefined : room.id}
+    />
+  );
+
+  // Archived view: a back header, then the archived rows (1:1 sessions and
+  // group rooms together, pinned first then activity). Delete lives only here
+  // (via each row's hover/menu actions with inline confirmation).
   if (view === "archived") {
+    const archivedEntries = [
+      ...archivedSessions.map((session) => ({
+        key: `session:${session.id}`,
+        pinned: !!session.pinned,
+        timestamp:
+          Date.parse(session.last_message?.created_at ?? session.updated_at) || 0,
+        node: renderRow(session),
+      })),
+      ...archivedRooms.map((room) => ({
+        key: `room:${room.id}`,
+        pinned: !!room.pinned,
+        timestamp: Date.parse(room.last_message?.created_at ?? room.updated_at) || 0,
+        node: renderRoomRow(room),
+      })),
+    ].sort(
+      (a, b) => Number(b.pinned) - Number(a.pinned) || b.timestamp - a.timestamp,
+    );
     return (
       <div className="flex h-full min-h-0 flex-col">
         <button
@@ -804,15 +853,14 @@ export function ChatThreadList({
           <ChevronLeft className="size-4 shrink-0" />
           <span className="truncate">{t(($) => $.list.archived_title)}</span>
           <span className="ml-auto shrink-0 tabular-nums text-muted-foreground">
-            {archivedSessions.length}
+            {archivedCount}
           </span>
         </button>
         <div className="min-h-0 flex-1">
-          <SessionHistoryList
+          <HistoryItemsList
             key="archived"
-            sessions={archivedSessions}
-            renderRow={renderRow}
-            animateExit
+            items={archivedEntries}
+            scrollable={archivedEntries.length > SESSION_LIST_VIRTUALIZE_AFTER}
           />
         </div>
         {rowContextMenu}
@@ -821,7 +869,7 @@ export function ChatThreadList({
   }
 
   // History (default) view: active rows + a footer entry into the archive.
-  const archivedEntry = archivedSessions.length > 0 && (
+  const archivedEntry = archivedCount > 0 && (
     <button
       type="button"
       onClick={() => setView("archived")}
@@ -831,7 +879,7 @@ export function ChatThreadList({
         <Archive className="size-4" />
       </span>
       <span className="min-w-0 flex-1 truncate font-medium">{t(($) => $.list.archived_title)}</span>
-      <span className="shrink-0 tabular-nums text-muted-foreground">{archivedSessions.length}</span>
+      <span className="shrink-0 tabular-nums text-muted-foreground">{archivedCount}</span>
       <ChevronRight className="size-4 shrink-0 text-faint-foreground" />
     </button>
   );
@@ -853,10 +901,9 @@ export function ChatThreadList({
     (session) =>
       !session.project_id || !activeProjectIds.has(session.project_id),
   );
-  const ungroupedRooms = rooms.filter(
+  const ungroupedRooms = activeRooms.filter(
     (room) => !room.project_id || !activeProjectIds.has(room.project_id),
   );
-  const squadById = new Map((squads ?? []).map((squad) => [squad.id, squad]));
   const folderSections = folders.folders
     .map((folder) => ({
       folder,
@@ -869,6 +916,14 @@ export function ChatThreadList({
         session.id === activeSessionId ? sum : sum + (session.unread_count ?? 0),
       0,
     );
+  // Group rooms use the same per-message count as 1:1 sessions; exclude the
+  // room being read and archived rooms (read-only, never contribute unread).
+  const roomUnread = (room: ChatRoom) =>
+    room.id === activeRoomId || room.status === "archived"
+      ? 0
+      : (room.unread_count ?? 0);
+  const countUnreadRooms = (list: ChatRoom[]) =>
+    list.reduce((sum, room) => sum + roomUnread(room), 0);
   const renderUnreadCount = (count: number) => {
     if (count <= 0) return null;
     const label = t(($) => $.list.unread_label, { value: count });
@@ -1052,20 +1107,9 @@ export function ChatThreadList({
       })),
       ...listRooms.map((room) => ({
         key: `room:${room.id}`,
-        pinned: false,
+        pinned: !!room.pinned,
         timestamp: Date.parse(room.last_message?.created_at ?? room.updated_at) || 0,
-        node: (
-          <ChatRoomListRow
-            key={room.id}
-            room={room}
-            active={activeRoomId === room.id}
-            squad={room.squad_id ? squadById.get(room.squad_id) : undefined}
-            onSelect={onSelectRoom ?? (() => {})}
-            onDeleted={onRoomDeleted}
-            data-chat-project-room={projectId ? room.id : undefined}
-            data-chat-room={projectId ? undefined : room.id}
-          />
-        ),
+        node: renderRoomRow(room, projectId),
       })),
     ];
     entries.sort(
@@ -1088,7 +1132,7 @@ export function ChatThreadList({
     const projectSessions = historySessions.filter(
       (session) => session.project_id === project.id,
     );
-    const projectRooms = rooms.filter((room) => room.project_id === project.id);
+    const projectRooms = activeRooms.filter((room) => room.project_id === project.id);
     const projectItemCount = projectSessions.length + projectRooms.length;
     const storedExpanded = expandedTreeKeys.includes(
       chatExpansionKey("project", project.id, true),
@@ -1104,8 +1148,7 @@ export function ChatThreadList({
         ? projectItemCount > 0
         : !storedExpanded;
     const projectUnread = collapsed
-      ? countUnread(projectSessions) +
-        projectRooms.reduce((sum, room) => sum + (room.unread_count ?? 0), 0)
+      ? countUnread(projectSessions) + countUnreadRooms(projectRooms)
       : 0;
     const pinned = pinnedProjectSet.has(project.id);
 
@@ -1300,7 +1343,7 @@ export function ChatThreadList({
 
   if (
     historySessions.length === 0 &&
-    rooms.length === 0 &&
+    activeRooms.length === 0 &&
     activeProjects.length === 0 &&
     folders.folders.length === 0
   ) {
@@ -1345,6 +1388,13 @@ export function ChatThreadList({
                       (session) =>
                         !!session.project_id &&
                         folderProjectIds.has(session.project_id),
+                    ),
+                  ) +
+                  countUnreadRooms(
+                    activeRooms.filter(
+                      (room) =>
+                        !!room.project_id &&
+                        folderProjectIds.has(room.project_id),
                     ),
                   )
                 : 0;
@@ -1541,99 +1591,3 @@ export function ChatThreadList({
   );
 }
 
-function RowAction({
-  icon,
-  label,
-  onClick,
-  danger,
-}: {
-  icon: React.ReactNode;
-  label: string;
-  onClick: () => void;
-  danger?: boolean;
-}) {
-  return (
-    <DeferredTooltip
-      content={label}
-      trigger={
-        <button
-          type="button"
-          aria-label={label}
-          onPointerDown={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-          }}
-          onClick={(e) => {
-            e.stopPropagation();
-            e.preventDefault();
-            onClick();
-          }}
-          className={cn(
-            "inline-flex size-7 items-center justify-center rounded-xs text-muted-foreground transition-colors focus-visible:outline-none",
-            danger
-              ? "hover:bg-destructive/10 hover:text-destructive focus-visible:bg-destructive/10 focus-visible:text-destructive"
-              : "hover:bg-accent hover:text-foreground focus-visible:bg-accent focus-visible:text-foreground",
-          )}
-        >
-          {icon}
-        </button>
-      }
-    />
-  );
-}
-
-function ConfirmRow({
-  label,
-  cancelText,
-  confirmText,
-  pending,
-  onCancel,
-  onConfirm,
-}: {
-  label: string;
-  cancelText: string;
-  confirmText: string;
-  pending: boolean;
-  onCancel: () => void;
-  onConfirm: () => void;
-}) {
-  return (
-    <div className="flex min-w-0 flex-1 items-center gap-2">
-      <span className="min-w-0 flex-1 truncate text-caption font-medium text-destructive">{label}</span>
-      <div className="flex shrink-0 items-center gap-1">
-        <button
-          type="button"
-          onPointerDown={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-          }}
-          onClick={(e) => {
-            e.stopPropagation();
-            e.preventDefault();
-            onCancel();
-          }}
-          disabled={pending}
-          className="inline-flex h-6 items-center rounded-xs px-2 text-micro font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
-        >
-          {cancelText}
-        </button>
-        <button
-          type="button"
-          onPointerDown={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-          }}
-          onClick={(e) => {
-            e.stopPropagation();
-            e.preventDefault();
-            onConfirm();
-          }}
-          disabled={pending}
-          className="inline-flex h-6 items-center rounded-xs px-2 text-micro font-medium text-destructive transition-colors hover:bg-destructive/10 disabled:opacity-50"
-        >
-          {confirmText}
-        </button>
-      </div>
-    </div>
-  );
-}

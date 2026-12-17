@@ -1,4 +1,5 @@
 import type { ChatSession } from "../types/chat";
+import type { ChatRoom } from "../types/chat-room";
 
 /**
  * The chat unread badge number: total unread assistant *messages* across
@@ -20,11 +21,22 @@ import type { ChatSession } from "../types/chat";
 export function countUnreadChatMessages(
   sessions: readonly ChatSession[] | undefined,
   excludeSessionId?: string | null,
+  rooms?: readonly ChatRoom[] | undefined,
+  excludeRoomId?: string | null,
 ): number {
-  if (!sessions) return 0;
-  return sessions.reduce(
-    (sum, s) =>
-      s.id === excludeSessionId ? sum : sum + (s.unread_count ?? 0),
-    0,
-  );
+  let total = 0;
+  for (const s of sessions ?? []) {
+    if (s.id === excludeSessionId) continue;
+    total += s.unread_count ?? 0;
+  }
+  // Group chat rooms share the same IM unread-count semantics as 1:1
+  // sessions, so every aggregate badge sums both lists through this function.
+  for (const room of rooms ?? []) {
+    if (room.id === excludeRoomId) continue;
+    // Archived rooms are read-only and hidden from the active list, so a
+    // stale cached count there must never inflate the aggregate badge.
+    if (room.status === "archived") continue;
+    total += room.unread_count ?? 0;
+  }
+  return total;
 }

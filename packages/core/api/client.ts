@@ -4877,34 +4877,57 @@ export class ApiClient {
     });
   }
 
+  async setChatRoomPinned(id: string, pinned: boolean): Promise<ChatRoom> {
+    return this.fetch(`/api/chat/rooms/${id}/pin`, {
+      method: "PATCH",
+      body: JSON.stringify({ pinned }),
+    });
+  }
+
+  async setChatRoomArchived(id: string, archived: boolean): Promise<ChatRoom> {
+    return this.fetch(`/api/chat/rooms/${id}/archive`, {
+      method: "PATCH",
+      body: JSON.stringify({ archived }),
+    });
+  }
+
   async deleteChatRoom(id: string): Promise<void> {
     await this.fetch(`/api/chat/rooms/${id}`, { method: "DELETE" });
   }
 
   async listChatRoomMessages(
     id: string,
-    params: { after_sequence?: number; limit?: number } = {},
-  ): Promise<{ messages: ChatRoomMessage[]; next_sequence: number }> {
+    params: { after_sequence?: number; before_sequence?: number; limit?: number } = {},
+  ): Promise<{ messages: ChatRoomMessage[]; next_sequence: number; has_more: boolean }> {
     const q = new URLSearchParams();
     if (params.after_sequence) q.set("after_sequence", String(params.after_sequence));
+    if (params.before_sequence) q.set("before_sequence", String(params.before_sequence));
     if (params.limit) q.set("limit", String(params.limit));
     const suffix = q.toString() ? `?${q.toString()}` : "";
-    const raw = await this.fetch<{ messages?: ChatRoomMessage[]; next_sequence?: number }>(
-      `/api/chat/rooms/${id}/messages${suffix}`,
-    );
-    return { messages: raw?.messages ?? [], next_sequence: raw?.next_sequence ?? 0 };
+    const raw = await this.fetch<{
+      messages?: ChatRoomMessage[];
+      next_sequence?: number;
+      has_more?: boolean;
+    }>(`/api/chat/rooms/${id}/messages${suffix}`);
+    return {
+      messages: raw?.messages ?? [],
+      next_sequence: raw?.next_sequence ?? 0,
+      has_more: raw?.has_more === true,
+    };
   }
 
   async sendChatRoomMessage(
     id: string,
     content: string,
     replyToMessageId?: string,
+    attachmentIds?: string[],
   ): Promise<{ message: ChatRoomMessage; tasks: ChatRoomTask[] }> {
     return this.fetch(`/api/chat/rooms/${id}/messages`, {
       method: "POST",
       body: JSON.stringify({
         content,
         ...(replyToMessageId ? { reply_to_message_id: replyToMessageId } : {}),
+        ...(attachmentIds && attachmentIds.length > 0 ? { attachment_ids: attachmentIds } : {}),
       }),
     });
   }

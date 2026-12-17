@@ -1,6 +1,15 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type ReactNode,
+} from "react";
 import { isImeComposing } from "@multica/core/utils";
 import { useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -9,6 +18,7 @@ import {
   Brain,
   Check,
   Clock,
+  CornerUpLeft,
   FolderKanban,
   MoreHorizontal,
   Pencil,
@@ -18,12 +28,25 @@ import {
   Trash2,
   TriangleAlert,
   Users,
+  X,
 } from "@multica/ui/icons";
 import { Button } from "@multica/ui/components/ui/button";
 import { IconButton } from "@multica/ui/components/common/icon-button";
 import { TooltipHint } from "@multica/ui/components/common/tooltip-hint";
+import { CopyCheckIcon } from "@multica/ui/components/common/copy-check-icon";
 import { Input } from "@multica/ui/components/ui/input";
 import { Spinner } from "@multica/ui/components/ui/spinner";
+import { copyText } from "@multica/ui/lib/clipboard";
+import { AttachmentList } from "../../issues/components/comment-card";
+import { FileDropOverlay, useFileDropZone, type ContentEditorRef } from "../../editor";
+import {
+  useCoordinatedUploads,
+  type UploadDraftBinding,
+} from "../../editor/use-coordinated-uploads";
+import { StorageLimitNotice } from "../../billing/storage-limit-notice";
+import { api } from "@multica/core/api";
+import { useChatStore } from "@multica/core/chat";
+import type { DraftUpload } from "@multica/core/drafts";
 import { Textarea } from "@multica/ui/components/ui/textarea";
 import {
   Dialog,
@@ -79,6 +102,29 @@ import { useLocale, useT } from "../../i18n";
 import { roomSelectClassName } from "./chat-room-create-dialog";
 import { SessionRenameInput } from "./session-rename-input";
 import { CHAT_COLUMN, CHAT_GUTTER } from "./chat-column";
+import { ChatAttachmentTray } from "./chat-attachment-tray";
+import { ChatAddMenu } from "./chat-add-menu";
+
+const EMPTY_DRAFT_UPLOADS: DraftUpload[] = [];
+const EMPTY_UPLOAD_CTX = {};
+const INERT_UPLOAD_GATE = {
+  uploading: false,
+  onUploadingChange: () => {},
+  isBlocked: () => false,
+};
+
+function draftUploadBinding(draftKey: string): UploadDraftBinding {
+  return {
+    registryKey: `chat-room:${draftKey}`,
+    getUploads: () => useChatStore.getState().inputDraftAttachments[draftKey] ?? EMPTY_DRAFT_UPLOADS,
+    addUpload: (u) => useChatStore.getState().addInputDraftUpload(draftKey, u),
+    settleUpload: (id, att) => useChatStore.getState().settleInputDraftUpload(draftKey, id, att),
+    failUpload: (id, err) => useChatStore.getState().failInputDraftUpload(draftKey, id, err),
+    removeUpload: (id) => useChatStore.getState().removeInputDraftUpload(draftKey, id),
+    getBody: () => useChatStore.getState().inputDrafts[draftKey] ?? "",
+    appendToBody: (md) => useChatStore.getState().appendToInputDraft(draftKey, md),
+  };
+}
 
 function timeLabel(iso: string, locale: string): string {
   const d = new Date(iso);
@@ -136,10 +182,6 @@ export function ChatRoomView({
   const messagesQuery = useQuery(chatRoomMessagesOptions(wsId, roomId));
   const memoriesQuery = useQuery(chatRoomMemoriesOptions(wsId, roomId));
   const room = roomQuery.data ?? null;
-  const messages = useMemo(
-    () => messagesQuery.data?.messages ?? [],
-    [messagesQuery.data?.messages],
-  );
   const memories = memoriesQuery.data?.memories ?? [];
   const memoryLimit = memoriesQuery.data?.limit ?? 32;
   const memoryMaxChars = memoriesQuery.data?.max_chars ?? 500;
@@ -153,9 +195,81 @@ export function ChatRoomView({
   const taskControls = useChatRoomTaskControls(roomId);
   const { mutate: markRead } = useMarkChatRoomRead(roomId);
 
-  const [draft, setDraft] = useState("");
+  const draftKey = `room:${roomId}`;
+  const draft = useChatStore((s) => s.inputDrafts[draftKey] ?? "");
+  const setInputDraft = useChatStore((s) => s.setInputDraft);
+  const clearInputDraft = useChatStore((s) => s.clearInputDraft);
+  const storedDraftUploads = useChatStore(
+    (s) => s.inputDraftAttachments[draftKey] ?? EMPTY_DRAFT_UPLOADS,
+  );
+  const uploadBinding = useMemo(() => draftUploadBinding(draftKey), [draftKey]);
+  const uploadEditorRef = useRef<ContentEditorRef | null>(null);
+  const {
+    uploads: draftUploads,
+    attachments: draftAttachments,
+    handleUpload,
+    removeUpload: removeDraftUpload,
+    retryUpload,
+    canRetryUpload,
+    gate: uploadGate,
+    storageRefusal,
+    dismissStorageRefusal,
+  } = useCoordinatedUploads(
+    uploadBinding,
+    storedDraftUploads,
+    EMPTY_UPLOAD_CTX,
+    INERT_UPLOAD_GATE,
+    uploadEditorRef,
+    { attachmentTray: true },
+  );
+  const uploading = uploadGate.uploading;
+  const { isDragOver, dropZoneProps } = useFileDropZone({
+    onDrop: (files) => {
+      for (const file of files) void handleUpload(file);
+    },
+  });
+
   const [mentionOpen, setMentionOpen] = useState(false);
   const [mentionIndex, setMentionIndex] = useState(0);
+  const [replyTo, setReplyTo] = useState<ChatRoomMessage | null>(null);
+  const [olderMessages, setOlderMessages] = useState<ChatRoomMessage[]>([]);
+  const previousLatestRef = useRef<ChatRoomMessage[]>([]);
+  const [olderHasMore, setOlderHasMore] = useState<boolean | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const loadingOlderRef = useRef(false);
+  const suppressBottomScrollRef = useRef(false);
+  const olderScrollAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
+  const messages = useMemo(() => {
+    const latest = messagesQuery.data?.messages ?? [];
+    if (olderMessages.length === 0) return latest;
+    const byId = new Map<string, ChatRoomMessage>();
+    for (const m of olderMessages) byId.set(m.id, m);
+    for (const m of latest) byId.set(m.id, m);
+    return [...byId.values()].sort((a, b) => a.sequence - b.sequence);
+  }, [messagesQuery.data?.messages, olderMessages]);
+  const hasOlderMessages = olderHasMore ?? messagesQuery.data?.has_more ?? false;
+  // When new messages arrive, the fixed latest-window query drops its oldest
+  // row. Keep that row (and any previously loaded history) in memory so a long
+  // room never develops a gap at the window boundary.
+  useEffect(() => {
+    const latest = messagesQuery.data?.messages ?? [];
+    if (latest.length === 0) return;
+    const previous = previousLatestRef.current;
+    previousLatestRef.current = latest;
+    if (previous.length === 0) return;
+    const latestIds = new Set(latest.map((m) => m.id));
+    const dropped = previous.filter((m) => !latestIds.has(m.id));
+    if (dropped.length === 0) return;
+    setOlderMessages((prev) => {
+      const byId = new Map(prev.map((m) => [m.id, m]));
+      for (const m of dropped) byId.set(m.id, m);
+      return [...byId.values()].sort((a, b) => a.sequence - b.sequence);
+    });
+  }, [messagesQuery.data?.messages]);
+  const messageById = useMemo(
+    () => new Map(messages.map((message) => [message.id, message])),
+    [messages],
+  );
   const [dialog, setDialog] = useState<RoomDialog>("none");
   const [editingTitle, setEditingTitle] = useState(false);
   const [confirmAction, setConfirmAction] = useState<ConfirmAction | null>(null);
@@ -169,6 +283,7 @@ export function ChatRoomView({
   const listRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const stickToBottomRef = useRef(true);
   const forceScrollRef = useRef(false);
   const lastMarkedSequenceRef = useRef(0);
@@ -187,11 +302,31 @@ export function ChatRoomView({
     setDialog("none");
     setEditingTitle(false);
     setConfirmAction(null);
+    setReplyTo(null);
+    setOlderMessages([]);
+    previousLatestRef.current = [];
+    setOlderHasMore(null);
+    setLoadingOlder(false);
+    loadingOlderRef.current = false;
+    olderScrollAnchorRef.current = null;
+    suppressBottomScrollRef.current = false;
   }, [roomId]);
+
+  useLayoutEffect(() => {
+    const anchor = olderScrollAnchorRef.current;
+    const el = listRef.current;
+    if (!anchor || !el) return;
+    olderScrollAnchorRef.current = null;
+    el.scrollTop = el.scrollHeight - anchor.scrollHeight + anchor.scrollTop;
+  }, [messages.length]);
 
   useEffect(() => {
     const el = listRef.current;
     if (!el) return;
+    if (suppressBottomScrollRef.current) {
+      suppressBottomScrollRef.current = false;
+      return;
+    }
     if (forceScrollRef.current || stickToBottomRef.current) {
       el.scrollTop = el.scrollHeight;
     }
@@ -297,27 +432,97 @@ export function ChatRoomView({
   );
 
   const insertMention = (name: string) => {
-    setDraft((d) => {
-      const base = d.endsWith("@") ? d.slice(0, -1) : d;
-      const needsSpace = base.length > 0 && !/\s$/.test(base);
-      return `${base}${needsSpace ? " " : ""}@${name} `;
-    });
+    const base = draft.endsWith("@") ? draft.slice(0, -1) : draft;
+    const needsSpace = base.length > 0 && !/\s$/.test(base);
+    setInputDraft(draftKey, `${base}${needsSpace ? " " : ""}@${name} `);
     setMentionOpen(false);
     setMentionIndex(0);
   };
 
+  const messageSenderName = (m: ChatRoomMessage) => {
+    if (m.sender_type === "member") {
+      return currentUserName?.trim() || t(($) => $.room.messages.you);
+    }
+    if (m.sender_type === "system") return t(($) => $.room.messages.system);
+    return memberName(m.sender_id);
+  };
+
+  const handleReply = (message: ChatRoomMessage) => {
+    setReplyTo(message);
+    textareaRef.current?.focus();
+  };
+
+  const handleLoadOlder = useCallback(async () => {
+    const oldest = messages[0];
+    if (loadingOlderRef.current || !hasOlderMessages || !oldest) return;
+    loadingOlderRef.current = true;
+    setLoadingOlder(true);
+    const el = listRef.current;
+    if (el) {
+      olderScrollAnchorRef.current = { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop };
+    }
+    const oldestSequence = oldest.sequence;
+    try {
+      const res = await api.listChatRoomMessages(roomId, {
+        before_sequence: oldestSequence,
+        limit: 50,
+      });
+      if (res.messages.length > 0) {
+        suppressBottomScrollRef.current = true;
+        setOlderMessages((prev) => {
+          const byId = new Map(prev.map((m) => [m.id, m]));
+          for (const m of res.messages) byId.set(m.id, m);
+          return [...byId.values()].sort((a, b) => a.sequence - b.sequence);
+        });
+      }
+      setOlderHasMore(res.has_more);
+    } catch {
+      olderScrollAnchorRef.current = null;
+      suppressBottomScrollRef.current = false;
+      toastError(undefined, t(($) => $.room.messages.load_older_failed));
+    } finally {
+      loadingOlderRef.current = false;
+      setLoadingOlder(false);
+    }
+  }, [hasOlderMessages, messages, roomId, t]);
+
+  const attachPastedFiles = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    const files: File[] = Array.from(event.clipboardData?.files ?? []);
+    if (files.length === 0) {
+      for (const item of Array.from(event.clipboardData?.items ?? [])) {
+        if (item.kind !== "file") continue;
+        const file = item.getAsFile();
+        if (file) files.push(file);
+      }
+    }
+    if (files.length === 0) return;
+    event.preventDefault();
+    for (const file of files) void handleUpload(file);
+  };
+
   const handleSend = async () => {
     const content = draft.trim();
-    if (!content) return;
+    const attachmentIds = draftAttachments.map((attachment) => attachment.id);
+    if ((!content && attachmentIds.length === 0) || uploading) return;
+    const repliedTo = replyTo;
+    const previousUploads = draftUploads;
     forceScrollRef.current = true;
-    setDraft("");
+    clearInputDraft(draftKey);
     setMentionOpen(false);
     setMentionIndex(0);
     try {
-      await sendMessage.mutateAsync(content);
+      await sendMessage.mutateAsync({
+        content,
+        replyToMessageId: repliedTo?.id,
+        attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined,
+      });
+      setReplyTo(null);
     } catch (err) {
       toastError(err, t(($) => $.room.messages.send_failed));
-      setDraft(content);
+      setInputDraft(draftKey, content);
+      if (previousUploads.length > 0) {
+        useChatStore.getState().setInputDraftAttachments(draftKey, previousUploads);
+      }
     }
   };
 
@@ -627,6 +832,20 @@ export function ChatRoomView({
         className={cn("min-h-0 flex-1 overflow-y-auto", CHAT_GUTTER)}
       >
         <div ref={contentRef} className={cn(CHAT_COLUMN, "space-y-4 py-4")}>
+          {hasOlderMessages && (
+            <div className="flex justify-center">
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={loadingOlder}
+                onClick={() => void handleLoadOlder()}
+              >
+                {loadingOlder
+                  ? t(($) => $.room.messages.load_older_loading)
+                  : t(($) => $.room.messages.load_older)}
+              </Button>
+            </div>
+          )}
           {messages.length === 0 && liveTasks.length === 0 && (
             <p className="mx-auto max-w-md py-10 text-center text-body text-muted-foreground">
               {t(($) => $.room.messages.empty)}
@@ -640,6 +859,11 @@ export function ChatRoomView({
               memberName={memberName}
               currentUserName={currentUserName}
               locale={locale}
+              senderNameFor={messageSenderName}
+              replyToMessage={
+                m.reply_to_message_id ? messageById.get(m.reply_to_message_id) : undefined
+              }
+              onReply={handleReply}
               approval={
                 m.metadata?.approval_id
                   ? approvalById.get(String(m.metadata.approval_id))
@@ -720,15 +944,56 @@ export function ChatRoomView({
                 ))}
               </div>
             )}
-            <div className="rounded-lg border border-surface-border bg-surface transition-[border-color,box-shadow] focus-within:border-brand focus-within:ring-2 focus-within:ring-ring/20">
+            <div
+              {...dropZoneProps}
+              className="relative rounded-lg border border-surface-border bg-surface transition-[border-color,box-shadow] focus-within:border-brand focus-within:ring-2 focus-within:ring-ring/20"
+            >
+              {isDragOver && <FileDropOverlay />}
+              {replyTo && (
+                <div
+                  data-testid="room-reply-preview"
+                  className="flex items-start gap-2 border-b border-surface-border px-3 py-2"
+                >
+                  <CornerUpLeft className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-micro font-medium text-foreground/80">
+                      {t(($) => $.room.composer.reply_to, {
+                        name: messageSenderName(replyTo),
+                      })}
+                    </div>
+                    <div className="truncate text-caption text-muted-foreground">
+                      {replyTo.content.trim() ||
+                        replyTo.attachments?.map((a) => a.filename).join("、") ||
+                        t(($) => $.room.messages.quoted_unavailable)}
+                    </div>
+                  </div>
+                  <IconButton
+                    label={t(($) => $.room.composer.reply_cancel)}
+                    size="icon-xs"
+                    onClick={() => setReplyTo(null)}
+                  >
+                    <X />
+                  </IconButton>
+                </div>
+              )}
+              {draftUploads.length > 0 && (
+                <ChatAttachmentTray
+                  uploads={draftUploads}
+                  canRetry={canRetryUpload}
+                  onRemove={(upload) => removeDraftUpload(upload.clientUploadId)}
+                  onRetry={(upload) => retryUpload(upload.clientUploadId)}
+                />
+              )}
               <textarea
+                ref={textareaRef}
                 aria-label={t(($) => $.room.composer.input_aria)}
                 className="min-h-16 w-full resize-none bg-transparent px-3 py-2 text-body outline-none placeholder:text-muted-foreground"
                 placeholder={t(($) => $.room.composer.placeholder)}
                 value={draft}
+                onPaste={attachPastedFiles}
                 onChange={(e) => {
                   const next = e.target.value;
-                  setDraft(next);
+                  setInputDraft(draftKey, next);
                   if (next.endsWith("@")) {
                     setMentionOpen(true);
                     setMentionIndex(0);
@@ -760,22 +1025,38 @@ export function ChatRoomView({
                   }
                 }}
               />
+              {storageRefusal && (
+                <StorageLimitNotice
+                  refusal={storageRefusal}
+                  onDismiss={dismissStorageRefusal}
+                  className="mx-2 mb-1"
+                />
+              )}
               <div className="flex items-center justify-between gap-2 px-2 pb-2">
+                <div className="flex items-center gap-1">
+                  <ChatAddMenu
+                    onSelectFile={(file) => void handleUpload(file)}
+                  />
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    aria-expanded={mentionOpen}
+                    onClick={() => {
+                      setMentionOpen((v) => !v);
+                      setMentionIndex(0);
+                    }}
+                  >
+                    <AtSign className="size-3.5" />
+                    {t(($) => $.room.composer.mention_button)}
+                  </Button>
+                </div>
                 <Button
-                  variant="ghost"
                   size="sm"
-                  aria-expanded={mentionOpen}
-                  onClick={() => {
-                    setMentionOpen((v) => !v);
-                    setMentionIndex(0);
-                  }}
-                >
-                  <AtSign className="size-3.5" />
-                  {t(($) => $.room.composer.mention_button)}
-                </Button>
-                <Button
-                  size="sm"
-                  disabled={!draft.trim() || sendMessage.isPending}
+                  disabled={
+                    (!draft.trim() && draftAttachments.length === 0) ||
+                    sendMessage.isPending ||
+                    uploading
+                  }
                   onClick={() => void handleSend()}
                 >
                   {t(($) => $.room.composer.send)}
@@ -1298,7 +1579,104 @@ export function ChatRoomView({
     const el = listRef.current;
     if (!el) return;
     stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 80;
+    if (el.scrollTop <= 60 && hasOlderMessages && !loadingOlderRef.current) {
+      void handleLoadOlder();
+    }
   }
+}
+
+function RoomMessageQuote({
+  message,
+  quoted,
+  senderNameFor,
+}: {
+  message: ChatRoomMessage;
+  quoted?: ChatRoomMessage;
+  senderNameFor: (message: ChatRoomMessage) => string;
+}) {
+  const { t } = useT("chat");
+  const content =
+    quoted?.content.trim() ||
+    quoted?.attachments?.map((attachment) => attachment.filename).join("、") ||
+    t(($) => $.room.messages.quoted_unavailable);
+  const canJump = !!quoted && typeof document !== "undefined";
+  return (
+    <div
+      data-testid="room-quoted-message"
+      onClick={
+        canJump
+          ? () =>
+              document
+                .getElementById(`room-message-${message.reply_to_message_id}`)
+                ?.scrollIntoView({ behavior: "smooth", block: "center" })
+          : undefined
+      }
+      className="mb-1.5 max-w-full rounded-md border-l-2 border-brand/50 bg-background/50 px-2 py-1 text-caption text-muted-foreground"
+    >
+      <div className="truncate text-micro font-medium text-foreground/70">
+        {quoted
+          ? senderNameFor(quoted)
+          : t(($) => $.room.messages.quoted_unavailable)}
+      </div>
+      <div className="line-clamp-2 break-words">{content}</div>
+    </div>
+  );
+}
+
+function RoomMessageActions({
+  message,
+  onReply,
+}: {
+  message: ChatRoomMessage;
+  onReply: (message: ChatRoomMessage) => void;
+}) {
+  const { t } = useT("chat");
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+    };
+  }, []);
+  const copyContent = message.content.trim();
+  const handleCopy = async () => {
+    if (await copyText(copyContent)) {
+      setCopied(true);
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => setCopied(false), 2000);
+      toast.success(t(($) => $.message_list.copied_toast));
+    } else {
+      toast.error(t(($) => $.message_list.copy_failed_toast));
+    }
+  };
+  return (
+    <div className="flex items-center gap-0.5 opacity-100 transition-opacity md:opacity-0 md:group-hover/room-msg:opacity-100 md:group-focus-within/room-msg:opacity-100">
+      {copyContent.length > 0 && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          className="text-muted-foreground hover:text-foreground"
+          aria-label={t(($) => $.message_list.copy_action)}
+          title={t(($) => $.message_list.copy_action)}
+          onClick={() => void handleCopy()}
+        >
+          <CopyCheckIcon copied={copied} />
+        </Button>
+      )}
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon-xs"
+        className="text-muted-foreground hover:text-foreground"
+        aria-label={t(($) => $.room.messages.reply_action)}
+        title={t(($) => $.room.messages.reply_action)}
+        onClick={() => onReply(message)}
+      >
+        <CornerUpLeft />
+      </Button>
+    </div>
+  );
 }
 
 function RoomMessageRow({
@@ -1307,6 +1685,9 @@ function RoomMessageRow({
   memberName,
   currentUserName,
   locale,
+  senderNameFor,
+  replyToMessage,
+  onReply,
   approval,
   approving,
   rejecting,
@@ -1318,6 +1699,9 @@ function RoomMessageRow({
   memberName: (id?: string) => string;
   currentUserName?: string;
   locale: string;
+  senderNameFor: (message: ChatRoomMessage) => string;
+  replyToMessage?: ChatRoomMessage;
+  onReply: (message: ChatRoomMessage) => void;
   approval?: ChatRoomApproval;
   approving?: boolean;
   rejecting?: boolean;
@@ -1376,26 +1760,54 @@ function RoomMessageRow({
     ? currentUserName?.trim() || t(($) => $.room.messages.you)
     : memberName(message.sender_id);
   const isLeader = !isMember && message.sender_id === room.lead_agent_id;
+  const hasContent = message.content.trim().length > 0;
+  const hasAttachments = !!message.attachments?.length;
   if (isMember) {
     return (
-      <div className="flex flex-col items-end gap-1">
+      <div
+        id={`room-message-${message.id}`}
+        data-testid={`room-message-${message.id}`}
+        className="group/room-msg flex flex-col items-end gap-1"
+      >
         <div className="flex items-center gap-1.5 text-micro text-muted-foreground">
           <span className="font-medium text-foreground/80">{sender}</span>
           <span>{timeLabel(message.created_at, locale)}</span>
         </div>
         <div className="min-w-0 max-w-[80%] rounded-2xl bg-muted px-3.5 py-2 text-body">
-          <RichContent
-            content={message.content}
-            density="compact"
-            phase="settled"
-            className="leading-relaxed"
-          />
+          {message.reply_to_message_id && (
+            <RoomMessageQuote
+              message={message}
+              quoted={replyToMessage}
+              senderNameFor={senderNameFor}
+            />
+          )}
+          {hasContent && (
+            <RichContent
+              content={message.content}
+              attachments={message.attachments}
+              density="compact"
+              phase="settled"
+              className="leading-relaxed"
+            />
+          )}
+          {hasAttachments && (
+            <AttachmentList
+              attachments={message.attachments}
+              content={message.content}
+              className="mt-1.5"
+            />
+          )}
         </div>
+        <RoomMessageActions message={message} onReply={onReply} />
       </div>
     );
   }
   return (
-    <div className="flex max-w-[88%] items-start gap-2">
+    <div
+      id={`room-message-${message.id}`}
+      data-testid={`room-message-${message.id}`}
+      className="group/room-msg flex max-w-[88%] items-start gap-2"
+    >
       <ActorAvatar
         actorType="agent"
         actorId={message.sender_id ?? ""}
@@ -1414,13 +1826,31 @@ function RoomMessageRow({
           <span>{timeLabel(message.created_at, locale)}</span>
         </div>
         <div className="min-w-0 max-w-[80%] rounded-2xl border border-surface-border bg-surface-raised px-3.5 py-2 text-body">
-          <RichContent
-            content={message.content}
-            density="compact"
-            phase="settled"
-            className="leading-relaxed"
-          />
+          {message.reply_to_message_id && (
+            <RoomMessageQuote
+              message={message}
+              quoted={replyToMessage}
+              senderNameFor={senderNameFor}
+            />
+          )}
+          {hasContent && (
+            <RichContent
+              content={message.content}
+              attachments={message.attachments}
+              density="compact"
+              phase="settled"
+              className="leading-relaxed"
+            />
+          )}
+          {hasAttachments && (
+            <AttachmentList
+              attachments={message.attachments}
+              content={message.content}
+              className="mt-1.5"
+            />
+          )}
         </div>
+        <RoomMessageActions message={message} onReply={onReply} />
       </div>
     </div>
   );

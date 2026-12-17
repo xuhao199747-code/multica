@@ -16,10 +16,13 @@ afterEach(() => {
 
 it("adds Chat messages to Inbox unread while backgrounded and clears read/logout counts", async () => {
   let chatUnread = 0;
+  let roomUnread = 2;
   const listChatSessions = vi.fn(async () => [{ id: "chat-a", unread_count: chatUnread }] as ChatSession[]);
+  const listChatRooms = vi.fn(async () => [{ id: "room-a", status: "active", unread_count: roomUnread }]);
   setApiInstance({
     getInboxUnreadSummary: async () => [{ workspace_id: "ws-a", count: 2 }],
     listChatSessions,
+    listChatRooms,
   } as unknown as ApiClient);
   const setUnreadBadge = vi.fn();
   Object.defineProperty(window, "desktopAPI", { configurable: true, value: { setUnreadBadge } });
@@ -29,12 +32,16 @@ it("adds Chat messages to Inbox unread while backgrounded and clears read/logout
   const view = renderHook(({ wsId }: { wsId: string | null }) => useDesktopUnreadBadge(wsId), {
     wrapper, initialProps: { wsId: "ws-a" as string | null },
   });
-  await waitFor(() => expect(setUnreadBadge).toHaveBeenLastCalledWith(2));
+  await waitFor(() => expect(setUnreadBadge).toHaveBeenLastCalledWith(4));
   chatUnread = 3;
+  roomUnread = 4;
   await act(async () => { await qc.invalidateQueries({ queryKey: chatKeys.sessions("ws-a") }); });
-  await waitFor(() => expect(setUnreadBadge).toHaveBeenLastCalledWith(5));
+  await act(async () => { await qc.invalidateQueries({ queryKey: ["chat-room", "ws-a", "rooms"] }); });
+  await waitFor(() => expect(setUnreadBadge).toHaveBeenLastCalledWith(9));
   chatUnread = 0;
+  roomUnread = 0;
   await act(async () => { await qc.invalidateQueries({ queryKey: chatKeys.sessions("ws-a") }); });
+  await act(async () => { await qc.invalidateQueries({ queryKey: ["chat-room", "ws-a", "rooms"] }); });
   await waitFor(() => expect(setUnreadBadge).toHaveBeenLastCalledWith(2));
   view.rerender({ wsId: null });
   await waitFor(() => expect(setUnreadBadge).toHaveBeenLastCalledWith(0));

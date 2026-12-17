@@ -460,7 +460,13 @@
       "leader": "隊長",
       "kind_assignment": "派活",
       "kind_reply": "回覆",
-      "send_failed": "發送失敗"
+      "send_failed": "發送失敗",
+      "reply_action": "回覆",
+      "quoted_unavailable": "引用訊息",
+      "system": "系統",
+      "load_older": "載入更早訊息",
+      "load_older_loading": "載入中…",
+      "load_older_failed": "載入更早訊息失敗"
     },
     "composer": {
       "mention_aria": "@成員選擇器",
@@ -469,7 +475,9 @@
       "input_aria": "群聊訊息輸入框",
       "placeholder": "在群裡說點什麼…（不 @ 預設隊長先接，@成員 只叫它，@all 喚醒全體）",
       "mention_button": "成員",
-      "send": "發送"
+      "send": "發送",
+      "reply_to": "回覆 {{name}}",
+      "reply_cancel": "取消引用"
     },
     "header": {
       "rename": "重新命名群聊"

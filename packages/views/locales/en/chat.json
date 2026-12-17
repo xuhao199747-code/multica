@@ -468,7 +468,13 @@
       "leader": "Leader",
       "kind_assignment": "Assignment",
       "kind_reply": "Reply",
-      "send_failed": "Failed to send"
+      "send_failed": "Failed to send",
+      "reply_action": "Reply",
+      "quoted_unavailable": "Quoted message",
+      "system": "System",
+      "load_older": "Load older messages",
+      "load_older_loading": "Loading…",
+      "load_older_failed": "Failed to load older messages"
     },
     "composer": {
       "mention_aria": "@mention picker",
@@ -477,7 +483,9 @@
       "input_aria": "Group chat message",
       "placeholder": "Message the group… (no @ mentions the leader first; @member calls one agent; @all wakes everyone)",
       "mention_button": "Mention",
-      "send": "Send"
+      "send": "Send",
+      "reply_to": "Replying to {{name}}",
+      "reply_cancel": "Cancel reply"
     },
     "header": {
       "rename": "Rename group chat"
