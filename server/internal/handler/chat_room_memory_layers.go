@@ -268,7 +268,7 @@ func selectChatRoomMemoriesForPrompt(memories []db.ChatRoomMemory, contextText s
 		if count >= chatRoomSearchableMemoryMaxItems {
 			break
 		}
-		if count > 0 && usedBytes+cand.bytes > chatRoomSearchableMemoryMaxBytes {
+		if usedBytes+cand.bytes > chatRoomSearchableMemoryMaxBytes {
 			continue
 		}
 		selected[uuidToString(cand.memory.ID)] = true

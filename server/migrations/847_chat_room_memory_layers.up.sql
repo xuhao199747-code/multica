@@ -18,17 +18,20 @@ UPDATE chat_room SET memory_reviewed_through = next_sequence;
 -- automatic memories fill the remaining serialized byte budget newest-first,
 -- and anything beyond 8000 bytes becomes searchable.
 WITH manual_budget AS (
-    SELECT COALESCE(SUM(octet_length('- ' || text || E'\n')), 0)::BIGINT AS used
+    SELECT room_id, COALESCE(SUM(octet_length('- ' || text || E'\n')), 0)::BIGINT AS used
     FROM chat_room_memory
     WHERE origin = 'manual' OR protected
+    GROUP BY room_id
 ), ranked AS (
     SELECT m.id,
-           (SELECT used FROM manual_budget) +
+           COALESCE(mb.used, 0) +
            SUM(octet_length('- ' || m.text || E'\n')) OVER (
+               PARTITION BY m.room_id
                ORDER BY m.updated_at DESC, m.created_at DESC, m.id DESC
                ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
            ) AS used
     FROM chat_room_memory m
+    LEFT JOIN manual_budget mb ON mb.room_id = m.room_id
     WHERE m.origin = 'automatic' AND NOT m.protected
 )
 UPDATE chat_room_memory m

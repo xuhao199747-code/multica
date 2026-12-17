@@ -28,10 +28,6 @@ func TestComputeChatRoomMemoryLayerTargetsBudgetAndManualProtection(t *testing.T
 			CreatedAt: pgtype.Timestamptz{Time: updated, Valid: true},
 		}
 	}
-	/*
-		manual := mk("00000000-0000-0000-0000-000000000001", "大王偏好简洁回答", "manual", true, now)
-		autoNew := mk("00000000-0000-0000-0000-000000000002", strings.Repeat("新", 1000), "automatic", false, now.Add(3*time.Second))
-	*/
 	manual := mk("00000000-0000-0000-0000-000000000001", "大王偏好简洁回答", "manual", true, now)
 	manualUnprotected := mk("00000000-0000-0000-0000-000000000004", "人工未保护事实", "manual", false, now)
 	bigA := strings.Repeat("新", 1000)
@@ -398,20 +394,74 @@ func TestChatRoomBackendMaintenance_PersistsReviewedCursorAcrossRestart(t *testi
 	}
 }
 
-func TestChatRoomMaintenanceManagerPrunesIdleDeletedRooms(t *testing.T) {
-	mgr := &chatRoomMaintenanceManager{rooms: map[string]*chatRoomMaintenanceState{}}
-	mgr.mu.Lock()
-	mgr.rooms["active-room"] = &chatRoomMaintenanceState{running: true}
-	mgr.rooms["deleted-room"] = &chatRoomMaintenanceState{memoryReviewedThrough: 5}
-	mgr.mu.Unlock()
-	mgr.pruneRooms(map[string]bool{"active-room": true})
-	mgr.mu.Lock()
-	defer mgr.mu.Unlock()
-	if _, ok := mgr.rooms["deleted-room"]; ok {
-		t.Fatal("pruneRooms kept deleted/archived room state")
+func TestChatRoomMaintenanceManagerPrunesInactiveRoomsOnly(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	activeFx := newChatRoomTestFixture(t, "", 0)
+	archivedFx := newChatRoomTestFixture(t, "", 0)
+	if _, err := testPool.Exec(ctx, `UPDATE chat_room SET status = 'archived' WHERE id = $1`, parseUUID(archivedFx.RoomID)); err != nil {
+		t.Fatalf("archive room: %v", err)
 	}
-	if _, ok := mgr.rooms["active-room"]; !ok {
-		t.Fatal("pruneRooms removed active/running room state")
+	mgr := testHandler.chatRoomMaintenance()
+	mgr.mu.Lock()
+	mgr.rooms[activeFx.RoomID] = &chatRoomMaintenanceState{memoryReviewedThrough: 7}
+	mgr.rooms[archivedFx.RoomID] = &chatRoomMaintenanceState{memoryReviewedThrough: 5}
+	mgr.mu.Unlock()
+	// Simulate that the active room is outside the current scheduler batch: it
+	// must still be confirmed active in DB and kept.
+	testHandler.pruneChatRoomMaintenanceStates(ctx, map[string]bool{})
+	mgr.mu.Lock()
+	_, keptArchived := mgr.rooms[archivedFx.RoomID]
+	_, keptActive := mgr.rooms[activeFx.RoomID]
+	if keptActive {
+		delete(mgr.rooms, activeFx.RoomID)
+	}
+	mgr.mu.Unlock()
+	if keptArchived {
+		t.Fatal("prune kept archived/deleted room state")
+	}
+	if !keptActive {
+		t.Fatal("prune dropped active room state that was simply outside the scheduler batch")
+	}
+}
+
+func TestSelectChatRoomMemoriesForPromptEnforcesSearchableLimits(t *testing.T) {
+	now := time.Now()
+	mem := func(id, text, layer string, updated time.Time) db.ChatRoomMemory {
+		return db.ChatRoomMemory{
+			ID: parseUUID(id), Text: text, Origin: "automatic", Layer: layer,
+			UpdatedAt: pgtype.Timestamptz{Time: updated, Valid: true},
+			CreatedAt: pgtype.Timestamptz{Time: updated, Valid: true},
+		}
+	}
+	essential := mem("00000000-0000-0000-0000-000000000010", "常驻规则：回答简洁", chatRoomMemoryLayerEssential, now)
+	hugeRelevant := mem("00000000-0000-0000-0000-000000000011", strings.Repeat("海", 800), chatRoomMemoryLayerSearchable, now.Add(4*time.Second))
+	rel1 := mem("00000000-0000-0000-0000-000000000012", "海报配色采用蓝白主色", chatRoomMemoryLayerSearchable, now.Add(3*time.Second))
+	rel2 := mem("00000000-0000-0000-0000-000000000013", "海报标题使用粗体排版", chatRoomMemoryLayerSearchable, now.Add(2*time.Second))
+	rel3 := mem("00000000-0000-0000-0000-000000000014", "海报交付前需检查配色对比度", chatRoomMemoryLayerSearchable, now.Add(time.Second))
+	unrelated := mem("00000000-0000-0000-0000-000000000015", "财务报表每月五号汇总", chatRoomMemoryLayerSearchable, now)
+	selected := selectChatRoomMemoriesForPrompt([]db.ChatRoomMemory{essential, hugeRelevant, rel1, rel2, rel3, unrelated}, "帮我改一下海报的配色和标题排版")
+	byID := map[string]bool{}
+	for _, m := range selected {
+		byID[uuidToString(m.ID)] = true
+	}
+	if !byID[uuidToString(essential.ID)] {
+		t.Fatal("essential memory must always be injected")
+	}
+	if byID[uuidToString(hugeRelevant.ID)] {
+		t.Fatal("oversized searchable memory exceeding byte cap must be skipped")
+	}
+	if byID[uuidToString(unrelated.ID)] {
+		t.Fatal("unrelated searchable memory must not be injected")
+	}
+	searchableCount := 0
+	for _, id := range []string{uuidToString(rel1.ID), uuidToString(rel2.ID), uuidToString(rel3.ID)} {
+		if byID[id] {
+			searchableCount++
+		}
+	}
+	if searchableCount == 0 || searchableCount > chatRoomSearchableMemoryMaxItems {
+		t.Fatalf("selected relevant searchable count = %d, want 1..%d", searchableCount, chatRoomSearchableMemoryMaxItems)
 	}
 }
 

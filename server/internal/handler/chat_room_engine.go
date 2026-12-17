@@ -871,8 +871,8 @@ func (h *Handler) populateChatRoomClaim(ctx context.Context, task *db.AgentTaskQ
 	// essential memories plus topic-relevant searchable memories are injected
 	// into this member's context; the full list stays available to management
 	// and background review.
-	memories, err := h.Queries.ListChatRoomMemories(ctx, room.ID)
-	if err == nil {
+	memories, memoriesErr := h.Queries.ListChatRoomMemories(ctx, room.ID)
+	if memoriesErr == nil {
 		ctxRoom.MemoryCount = len(memories)
 	}
 	var summaryThrough int64
@@ -908,7 +908,7 @@ func (h *Handler) populateChatRoomClaim(ctx context.Context, task *db.AgentTaskQ
 		}
 		ctxRoom.Messages = append(ctxRoom.Messages, v)
 	}
-	if err == nil {
+	if memoriesErr == nil {
 		contextParts := []string{roomTask.Instruction}
 		if ctxRoom.TriggerMessage != nil {
 			contextParts = append(contextParts, ctxRoom.TriggerMessage.Content)

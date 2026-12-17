@@ -109,17 +109,41 @@ func (m *chatRoomMaintenanceManager) effectiveReviewedThrough(roomID string, per
 	return through
 }
 
-// pruneRooms drops idle per-room state for deleted/archived rooms so the
-// in-memory map cannot grow without bound. Running jobs keep their state until
-// the job finishes and the next scan prunes it.
-func (m *chatRoomMaintenanceManager) pruneRooms(active map[string]bool) {
+// candidatePruneRooms returns non-running room state keys absent from this
+// scheduler batch. Callers confirm room status in DB before deleting so active
+// rooms outside a bounded batch are never dropped.
+func (m *chatRoomMaintenanceManager) candidatePruneRooms(active map[string]bool) []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	var out []string
 	for roomID, st := range m.rooms {
 		if active[roomID] || st.running {
 			continue
 		}
+		out = append(out, roomID)
+	}
+	return out
+}
+
+func (m *chatRoomMaintenanceManager) dropRoom(roomID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if st := m.rooms[roomID]; st != nil && !st.running {
 		delete(m.rooms, roomID)
+	}
+}
+
+// pruneChatRoomMaintenanceStates removes per-room state only after confirming
+// the room is deleted or archived. This avoids both unbounded map growth and
+// dropping in-memory failure state for active rooms outside the current batch.
+func (h *Handler) pruneChatRoomMaintenanceStates(ctx context.Context, active map[string]bool) {
+	mgr := h.chatRoomMaintenance()
+	for _, roomKey := range mgr.candidatePruneRooms(active) {
+		room, err := h.Queries.GetChatRoom(ctx, parseUUID(roomKey))
+		if err == nil && room.Status == "active" {
+			continue
+		}
+		mgr.dropRoom(roomKey)
 	}
 }
 
@@ -157,7 +181,7 @@ func (h *Handler) ScheduleChatRoomInternalMaintenance(ctx context.Context, now t
 	for _, room := range rooms {
 		active[uuidToString(room.ID)] = true
 	}
-	h.chatRoomMaintenance().pruneRooms(active)
+	h.pruneChatRoomMaintenanceStates(ctx, active)
 	started := 0
 	for _, room := range rooms {
 		if ctx.Err() != nil {
