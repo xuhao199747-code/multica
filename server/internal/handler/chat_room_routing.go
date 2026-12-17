@@ -411,6 +411,9 @@ func (h *Handler) dispatchRoomMessageTargets(
 	created := make([]db.ChatRoomTask, 0, len(targets))
 	for _, target := range targets {
 		instruction := roomInstructionForRoute(triggerMsg.Content, mode)
+		if strings.TrimSpace(instruction) == "" {
+			instruction = "大王发来了附件，请查看并回应。"
+		}
 		expected := roomExpectedReply(target.Member.Role, greeting, mode)
 		roomTask, terr := h.createAndEnqueueRoomRootTask(
 			ctx, room, target.Member.AgentID, target.Member.Role,

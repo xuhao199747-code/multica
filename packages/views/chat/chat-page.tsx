@@ -119,13 +119,14 @@ export function ChatPage() {
   });
   const urlSession = searchParams.get("session") || null;
   const urlAgent = searchParams.get("agent") || null;
+  const urlRoom = searchParams.get("room") || null;
 
   // "Composing a brand-new chat" — the user hit ⊕ but hasn't sent yet, so no
   // session exists. At compact widths this decides list-vs-conversation; on desktop the
   // conversation pane is always mounted so it only needs to reset itself once a
   // real session takes over.
   const [composingNew, setComposingNew] = useState(false);
-  const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
+  const [activeRoomId, setActiveRoomId] = useState<string | null>(() => urlRoom);
   const [roomDialogOpen, setRoomDialogOpen] = useState(false);
   const [roomDialogProjectId, setRoomDialogProjectId] = useState<string | null>(null);
   const { data: chatRooms = [] } = useQuery({
@@ -156,17 +157,34 @@ export function ChatPage() {
   // pass and is idempotent under StrictMode's double-invoke.
 
   // URL → store: deep link, refresh, notification click, back/forward.
+  // A room URL owns the conversation pane, so clear any persisted 1:1
+  // selection instead of letting the session sync fight the room.
   useEffect(() => {
     if (!isCurrentChatRoute || getCurrentSlug() !== workspaceSlug) return;
+    if (urlRoom) {
+      if (useChatStore.getState().activeSessionId) c.setActiveSession(null);
+      return;
+    }
     if (urlSession !== useChatStore.getState().activeSessionId) {
       c.setActiveSession(urlSession);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- reconcile URL/route changes, not store updates
-  }, [isCurrentChatRoute, workspaceSlug, urlSession]);
+  }, [isCurrentChatRoute, workspaceSlug, urlSession, urlRoom]);
 
-  // store → URL: thread selection, "new chat", and sessions created by sending.
+  // URL → room: deep link, refresh, shared link and browser back/forward.
+  // Keyed on the URL value only, so a selection that has already started
+  // navigating (push/pop) is not reverted before the new URL lands.
   useEffect(() => {
     if (!isCurrentChatRoute || getCurrentSlug() !== workspaceSlug) return;
+    setActiveRoomId((current) => (current === urlRoom ? current : urlRoom));
+  }, [isCurrentChatRoute, workspaceSlug, urlRoom]);
+
+  // store → URL: thread selection, "new chat", and sessions created by sending.
+  // Skip while a room is open: session selection explicitly navigates away
+  // from ?room= in handleSelect, and a cleared session must not strip it.
+  useEffect(() => {
+    if (!isCurrentChatRoute || getCurrentSlug() !== workspaceSlug) return;
+    if (urlRoom || activeRoomId) return;
     const live = useChatStore.getState().activeSessionId;
     const current = searchParams.get("session") || null;
     if (live !== current) {
@@ -174,7 +192,7 @@ export function ChatPage() {
       replace(live ? `${base}?session=${live}` : base);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- reconcile store/route changes, not URL updates
-  }, [isCurrentChatRoute, workspaceSlug, c.activeSessionId]);
+  }, [isCurrentChatRoute, workspaceSlug, c.activeSessionId, urlRoom, activeRoomId]);
 
   const listCollapsed = useListColumnCollapsed();
 
@@ -224,6 +242,9 @@ export function ChatPage() {
     }
     c.handleSelectSession(session);
     setComposingNew(false);
+    if (urlRoom) {
+      replace(`${wsPaths.chat()}?session=${session.id}`);
+    }
   };
 
   // Single archive path for both entry points (thread-list row + conversation
@@ -258,6 +279,7 @@ export function ChatPage() {
     // A manual ⊕ pick outranks a pending deep link; when called FROM the
     // intent effect the ref is already set to this param, so this is a no-op.
     supersedeAgentIntent();
+    if (urlRoom || activeRoomId) replace(wsPaths.chat());
     setActiveRoomId(null);
     setSessionTransition(null);
     if (agent) c.handleStartNewChat(agent, projectId);
@@ -335,6 +357,7 @@ export function ChatPage() {
     setActiveRoomId(roomId);
     setComposingNew(false);
     c.setActiveSession(null);
+    push(`${wsPaths.chat()}?room=${roomId}`);
   };
   const openRoomDialog = (projectId: string | null) => {
     setRoomDialogProjectId(projectId);
@@ -368,11 +391,13 @@ export function ChatPage() {
     if (activeRoomId !== roomId) return;
     setActiveRoomId(null);
     if (isCompact) backToList();
+    else replace(wsPaths.chat());
   };
   const handleRoomArchived = (roomId: string) => {
     if (activeRoomId !== roomId) return;
     setActiveRoomId(null);
     if (isCompact) backToList();
+    else replace(wsPaths.chat());
   };
   const listBody = (
     <div className="flex min-h-0 flex-1 flex-col px-2 py-1">
@@ -421,7 +446,9 @@ export function ChatPage() {
     setSessionTransition(null);
     c.setActiveSession(null);
     setComposingNew(false);
+    const wasRoom = !!activeRoomId || !!urlRoom;
     setActiveRoomId(null);
+    if (wasRoom) replace(wsPaths.chat());
   };
 
   // The conversation pane: message list / skeleton / empty above a persistent
@@ -634,6 +661,7 @@ export function ChatPage() {
       onDeleted={() => {
         setActiveRoomId(null);
         if (isCompact) backToList();
+        else replace(wsPaths.chat());
       }}
     />
   ) : null;

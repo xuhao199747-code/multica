@@ -979,3 +979,153 @@ func (q *Queries) ClaimChatRoomTaskTerminal(ctx context.Context, id pgtype.UUID)
 func IsChatRoomNotFound(err error) bool {
 	return errors.Is(err, pgx.ErrNoRows)
 }
+
+// ---- Room message attachments (DAWE-80) ----
+
+const chatRoomAttachmentColumns = `
+	id, workspace_id, issue_id, comment_id, uploader_type, uploader_id,
+	filename, url, content_type, size_bytes, created_at, chat_session_id,
+	chat_message_id, task_id, source_context_id, width, height`
+
+func scanChatRoomAttachment(row pgx.Row) (Attachment, error) {
+	var a Attachment
+	err := row.Scan(
+		&a.ID, &a.WorkspaceID, &a.IssueID, &a.CommentID, &a.UploaderType, &a.UploaderID,
+		&a.Filename, &a.Url, &a.ContentType, &a.SizeBytes, &a.CreatedAt, &a.ChatSessionID,
+		&a.ChatMessageID, &a.TaskID, &a.SourceContextID, &a.Width, &a.Height,
+	)
+	return a, err
+}
+
+// ListEligibleChatRoomAttachments returns the caller's still-unbound uploads
+// that can be attached to a new room message. Refusing anything already owned
+// (issue/comment/chat message/task/another room message) prevents adopting
+// files across owners or reusing a bound attachment.
+func (q *Queries) ListEligibleChatRoomAttachments(ctx context.Context, workspaceID pgtype.UUID, uploaderType string, uploaderID pgtype.UUID, attachmentIDs []pgtype.UUID) ([]Attachment, error) {
+	rows, err := q.db.Query(ctx, `
+		SELECT `+chatRoomAttachmentColumns+` FROM attachment a
+		WHERE a.workspace_id = $1
+		  AND a.id = ANY($4::uuid[])
+		  AND a.uploader_type = $2
+		  AND a.uploader_id = $3
+		  AND a.issue_id IS NULL
+		  AND a.comment_id IS NULL
+		  AND a.chat_session_id IS NULL
+		  AND a.chat_message_id IS NULL
+		  AND a.task_id IS NULL
+		  AND a.source_context_id IS NULL
+		  AND NOT EXISTS (
+			SELECT 1 FROM chat_room_message_attachment existing
+			WHERE existing.attachment_id = a.id
+		  )
+		ORDER BY a.created_at ASC`, workspaceID, uploaderType, uploaderID, attachmentIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Attachment
+	for rows.Next() {
+		a, err := scanChatRoomAttachment(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// LinkChatRoomMessageAttachments binds the given attachments to a room message.
+// Returns how many rows were newly bound so callers can detect a concurrent
+// claim of the same upload.
+func (q *Queries) LinkChatRoomMessageAttachments(ctx context.Context, messageID, roomID pgtype.UUID, attachmentIDs []pgtype.UUID) (int64, error) {
+	tag, err := q.db.Exec(ctx, `
+		INSERT INTO chat_room_message_attachment (message_id, attachment_id, room_id)
+		SELECT $1, a.id, $2 FROM attachment a
+		WHERE a.id = ANY($3::uuid[])
+		  AND NOT EXISTS (
+			SELECT 1 FROM chat_room_message_attachment existing
+			WHERE existing.attachment_id = a.id
+		  )
+		ON CONFLICT DO NOTHING`, messageID, roomID, attachmentIDs)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
+// ChatRoomMessageAttachment pairs an attachment with the room message it is
+// bound to.
+type ChatRoomMessageAttachment struct {
+	MessageID pgtype.UUID
+	Attachment
+}
+
+// ListAttachmentsByChatRoomMessageIDs returns attachments bound to the given
+// room messages in creation order.
+func (q *Queries) ListAttachmentsByChatRoomMessageIDs(ctx context.Context, workspaceID pgtype.UUID, messageIDs []pgtype.UUID) ([]ChatRoomMessageAttachment, error) {
+	rows, err := q.db.Query(ctx, `
+		SELECT m.message_id, a.id, a.workspace_id, a.issue_id, a.comment_id, a.uploader_type,
+		       a.uploader_id, a.filename, a.url, a.content_type, a.size_bytes,
+		       a.created_at, a.chat_session_id, a.chat_message_id, a.task_id,
+		       a.source_context_id, a.width, a.height
+		FROM attachment a
+		JOIN chat_room_message_attachment m ON m.attachment_id = a.id
+		WHERE m.message_id = ANY($2::uuid[]) AND a.workspace_id = $1
+		ORDER BY a.created_at ASC`, workspaceID, messageIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ChatRoomMessageAttachment
+	for rows.Next() {
+		var row ChatRoomMessageAttachment
+		a := &row.Attachment
+		if err := rows.Scan(
+			&row.MessageID,
+			&a.ID, &a.WorkspaceID, &a.IssueID, &a.CommentID, &a.UploaderType,
+			&a.UploaderID, &a.Filename, &a.Url, &a.ContentType, &a.SizeBytes,
+			&a.CreatedAt, &a.ChatSessionID, &a.ChatMessageID, &a.TaskID,
+			&a.SourceContextID, &a.Width, &a.Height,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+// DeleteChatRoomMessage removes a room message (used to roll back a send when
+// its attachment link loses a race).
+func (q *Queries) DeleteChatRoomMessage(ctx context.Context, id pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, `DELETE FROM chat_room_message WHERE id = $1`, id)
+	return err
+}
+
+// DeleteChatRoomAttachments deletes attachments bound to any message in the
+// room (and their join rows) and returns their storage URLs for cleanup.
+func (q *Queries) DeleteChatRoomAttachments(ctx context.Context, roomID pgtype.UUID) ([]string, error) {
+	rows, err := q.db.Query(ctx, `
+		WITH doomed AS (
+			SELECT attachment_id FROM chat_room_message_attachment WHERE room_id = $1
+		), deleted AS (
+			DELETE FROM attachment WHERE id IN (SELECT attachment_id FROM doomed)
+			RETURNING url
+		), gone AS (
+			DELETE FROM chat_room_message_attachment WHERE room_id = $1
+			RETURNING attachment_id
+		)
+		SELECT url FROM deleted`, roomID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var urls []string
+	for rows.Next() {
+		var u string
+		if err := rows.Scan(&u); err != nil {
+			return nil, err
+		}
+		urls = append(urls, u)
+	}
+	return urls, rows.Err()
+}

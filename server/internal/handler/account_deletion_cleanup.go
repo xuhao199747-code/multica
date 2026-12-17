@@ -389,6 +389,10 @@ func (h *Handler) accountDeletionPersonalData(ctx context.Context, deletionID, u
 	}
 
 	for _, stmt := range []string{
+		`DELETE FROM attachment WHERE id IN (
+			SELECT m.attachment_id FROM chat_room_message_attachment m
+			JOIN chat_room r ON r.id = m.room_id WHERE r.creator_id = $1)`,
+		`DELETE FROM chat_room_message_attachment WHERE room_id IN (SELECT id FROM chat_room WHERE creator_id = $1)`,
 		`DELETE FROM chat_room_approval WHERE room_id IN (SELECT id FROM chat_room WHERE creator_id = $1)`,
 		`DELETE FROM chat_room_summary WHERE room_id IN (SELECT id FROM chat_room WHERE creator_id = $1)`,
 		`DELETE FROM chat_room_memory WHERE room_id IN (SELECT id FROM chat_room WHERE creator_id = $1)`,

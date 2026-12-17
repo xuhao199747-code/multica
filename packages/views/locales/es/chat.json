@@ -468,7 +468,13 @@
       "leader": "Líder",
       "kind_assignment": "Asignación",
       "kind_reply": "Respuesta",
-      "send_failed": "No se pudo enviar"
+      "send_failed": "No se pudo enviar",
+      "reply_action": "Responder",
+      "quoted_unavailable": "Mensaje citado",
+      "system": "Sistema",
+      "load_older": "Cargar mensajes anteriores",
+      "load_older_loading": "Cargando…",
+      "load_older_failed": "No se pudieron cargar los mensajes anteriores"
     },
     "composer": {
       "mention_aria": "Selector de @mención",
@@ -477,7 +483,9 @@
       "input_aria": "Mensaje del chat grupal",
       "placeholder": "Escribe al grupo… (sin @ responde el líder; @miembro llama a un agente; @all despierta a todos)",
       "mention_button": "Mencionar",
-      "send": "Enviar"
+      "send": "Enviar",
+      "reply_to": "Respondiendo a {{name}}",
+      "reply_cancel": "Cancelar respuesta"
     },
     "header": {
       "rename": "Cambiar nombre del chat grupal"

@@ -53,10 +53,10 @@ export function chatRoomDetailOptions(wsId: string, roomId: string | null) {
 }
 
 export function chatRoomMessagesOptions(wsId: string, roomId: string | null) {
-  return queryOptions<{ messages: ChatRoomMessage[]; next_sequence: number }>({
+  return queryOptions<{ messages: ChatRoomMessage[]; next_sequence: number; has_more: boolean }>({
     queryKey: chatRoomKeys.messages(wsId, roomId ?? ""),
     queryFn: async () => {
-      if (!roomId) return { messages: [], next_sequence: 0 };
+      if (!roomId) return { messages: [], next_sequence: 0, has_more: false };
       return api.listChatRoomMessages(roomId, { limit: 150 });
     },
     enabled: !!wsId && !!roomId,
@@ -105,10 +105,17 @@ export function useCreateChatRoom() {
 export function useSendChatRoomMessage(roomId: string) {
   const invalidate = useInvalidateRoom(roomId);
   return useMutation({
-    mutationFn: (input: string | { content: string; replyToMessageId?: string }) =>
+    mutationFn: (
+      input: string | { content: string; replyToMessageId?: string; attachmentIds?: string[] },
+    ) =>
       typeof input === "string"
         ? api.sendChatRoomMessage(roomId, input)
-        : api.sendChatRoomMessage(roomId, input.content, input.replyToMessageId),
+        : api.sendChatRoomMessage(
+            roomId,
+            input.content,
+            input.replyToMessageId,
+            input.attachmentIds,
+          ),
     onSettled: invalidate,
   });
 }

@@ -79,6 +79,8 @@ export interface ChatRoom {
   updated_at: string;
 }
 
+import type { Attachment } from "./attachment";
+
 export interface ChatRoomMessage {
   id: string;
   room_id: string;
@@ -90,6 +92,7 @@ export interface ChatRoomMessage {
   task_id?: string;
   message_kind: string;
   metadata?: Record<string, unknown>;
+  attachments?: Attachment[];
   created_at: string;
 }
 

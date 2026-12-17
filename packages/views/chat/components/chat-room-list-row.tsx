@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import {
   Archive,
   ArchiveRestore,
+  Link2,
   Pencil,
   Pin,
   PinOff,
@@ -12,6 +13,9 @@ import {
   Trash2,
 } from "@multica/ui/icons";
 import { cn } from "@multica/ui/lib/utils";
+import { copyText } from "@multica/ui/lib/clipboard";
+import { paths, useWorkspaceSlug } from "@multica/core/paths";
+import { resolveClickIntent, useOptionalNavigation } from "../../navigation";
 import { createLogger } from "@multica/core/logger";
 import type { ChatRoom, Squad } from "@multica/core/types";
 import {
@@ -96,7 +100,13 @@ export function ChatRoomListRow({
   archivedView?: boolean;
 } & Omit<React.HTMLAttributes<HTMLDivElement>, "onSelect">) {
   const { t } = useT("chat");
+  const { t: tLayout } = useT("layout");
   const locale = useLocale();
+  const slug = useWorkspaceSlug();
+  const navigation = useOptionalNavigation();
+  const openInNewTab = navigation?.openInNewTab;
+  const getShareableUrl = navigation?.getShareableUrl;
+  const roomHref = slug ? `${paths.workspace(slug).chat()}?room=${room.id}` : null;
   const updateRoom = useUpdateChatRoom(room.id);
   const deleteRoom = useDeleteChatRoom();
   const setPinned = useSetChatRoomPinned();
@@ -207,8 +217,8 @@ export function ChatRoomListRow({
             },
       ];
 
-  // Menu-only entries: touch/right-click menus have room for rename, the
-  // hover strip keeps its two quick actions (mirrors 1:1 rows).
+  // Menu-only entries: touch/right-click menus have room for rename and
+  // copy-link, the hover strip keeps its two quick actions (mirrors 1:1 rows).
   const menuActions: RowActionItem[] = archivedView
     ? []
     : [
@@ -218,6 +228,20 @@ export function ChatRoomListRow({
           label: t(($) => $.header.rename),
           onSelect: () => setRenaming(true),
         },
+        ...(roomHref && getShareableUrl
+          ? [
+              {
+                key: "copy-link",
+                icon: <Link2 className="size-3.5" />,
+                label: tLayout(($) => $.rail.copy_link),
+                onSelect: () => {
+                  void copyText(getShareableUrl(roomHref)).then((ok) => {
+                    if (ok) toast.success(tLayout(($) => $.rail.link_copied));
+                  });
+                },
+              },
+            ]
+          : []),
       ];
 
   return (
@@ -225,9 +249,20 @@ export function ChatRoomListRow({
       <div
         tabIndex={0}
         aria-current={active ? "true" : undefined}
-        onClick={() => {
+        onClick={(e) => {
           if (isConfirmingAction || renaming) return;
+          if (roomHref && getShareableUrl && !openInNewTab && resolveClickIntent(e) !== "push") {
+            window.open(getShareableUrl(roomHref), "_blank", "noopener,noreferrer");
+            return;
+          }
           onSelect(room.id);
+        }}
+        onAuxClick={(e) => {
+          if (isConfirmingAction || renaming || e.defaultPrevented || e.button !== 1) return;
+          if (openInNewTab) return;
+          if (!roomHref || !getShareableUrl) return;
+          e.preventDefault();
+          window.open(getShareableUrl(roomHref), "_blank", "noopener,noreferrer");
         }}
         onKeyDown={(e) => {
           if (isConfirmingAction || renaming) return;

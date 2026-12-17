@@ -75,17 +75,18 @@ type ChatRoomResponse struct {
 }
 
 type ChatRoomMessageResponse struct {
-	ID               string          `json:"id"`
-	RoomID           string          `json:"room_id"`
-	Sequence         int64           `json:"sequence"`
-	SenderType       string          `json:"sender_type"`
-	SenderID         string          `json:"sender_id,omitempty"`
-	Content          string          `json:"content"`
-	ReplyToMessageID string          `json:"reply_to_message_id,omitempty"`
-	TaskID           string          `json:"task_id,omitempty"`
-	MessageKind      string          `json:"message_kind"`
-	Metadata         json.RawMessage `json:"metadata,omitempty"`
-	CreatedAt        string          `json:"created_at"`
+	ID               string               `json:"id"`
+	RoomID           string               `json:"room_id"`
+	Sequence         int64                `json:"sequence"`
+	SenderType       string               `json:"sender_type"`
+	SenderID         string               `json:"sender_id,omitempty"`
+	Content          string               `json:"content"`
+	ReplyToMessageID string               `json:"reply_to_message_id,omitempty"`
+	TaskID           string               `json:"task_id,omitempty"`
+	MessageKind      string               `json:"message_kind"`
+	Metadata         json.RawMessage      `json:"metadata,omitempty"`
+	Attachments      []AttachmentResponse `json:"attachments,omitempty"`
+	CreatedAt        string               `json:"created_at"`
 }
 
 type ChatRoomMemoryResponse struct {
@@ -145,6 +146,10 @@ type ChatRoomApprovalResponse struct {
 // ---- Converters ----
 
 func chatRoomMessageToResponse(m db.ChatRoomMessage) ChatRoomMessageResponse {
+	return chatRoomMessageToResponseWithAttachments(m, nil)
+}
+
+func chatRoomMessageToResponseWithAttachments(m db.ChatRoomMessage, attachments []AttachmentResponse) ChatRoomMessageResponse {
 	resp := ChatRoomMessageResponse{
 		ID:               uuidToString(m.ID),
 		RoomID:           uuidToString(m.RoomID),
@@ -155,12 +160,32 @@ func chatRoomMessageToResponse(m db.ChatRoomMessage) ChatRoomMessageResponse {
 		ReplyToMessageID: uuidToString(m.ReplyToMessageID),
 		TaskID:           uuidToString(m.TaskID),
 		MessageKind:      m.MessageKind,
+		Attachments:      attachments,
 		CreatedAt:        timestampToString(m.CreatedAt),
 	}
 	if len(m.Metadata) > 0 && string(m.Metadata) != "{}" {
 		resp.Metadata = json.RawMessage(m.Metadata)
 	}
 	return resp
+}
+
+// groupChatRoomAttachments loads attachments bound to room messages and groups
+// them by message id, mirroring groupChatMessageAttachments for 1:1 chat.
+func (h *Handler) groupChatRoomAttachments(ctx context.Context, workspaceID string, messageIDs []pgtype.UUID) map[string][]AttachmentResponse {
+	if len(messageIDs) == 0 {
+		return nil
+	}
+	rows, err := h.Queries.ListAttachmentsByChatRoomMessageIDs(ctx, parseUUID(workspaceID), messageIDs)
+	if err != nil {
+		slog.Error("failed to load attachments for room messages", "error", err)
+		return nil
+	}
+	grouped := make(map[string][]AttachmentResponse, len(messageIDs))
+	for _, row := range rows {
+		mid := uuidToString(row.MessageID)
+		grouped[mid] = append(grouped[mid], h.attachmentToResponse(row.Attachment, attachmentURLModeSigned))
+	}
+	return grouped
 }
 
 func chatRoomMemoryToResponse(m db.ChatRoomMemory) ChatRoomMemoryResponse {
@@ -705,6 +730,12 @@ func (h *Handler) DeleteChatRoom(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// Remove attachments bound to this room's messages (and their join rows),
+	// collecting storage URLs for cleanup after the rows are gone.
+	attachmentURLs, aerr := h.Queries.DeleteChatRoomAttachments(r.Context(), room.ID)
+	if aerr != nil {
+		slog.Warn("chat room delete: attachment cleanup failed", "room_id", uuidToString(room.ID), "error", aerr)
+	}
 	if err := h.Queries.DeleteChatRoomRows(r.Context(), room.ID,
 		"chat_room_member", "chat_room_message", "chat_room_task", "chat_room_memory",
 		"chat_room_summary", "chat_room_approval"); err != nil {
@@ -714,6 +745,9 @@ func (h *Handler) DeleteChatRoom(w http.ResponseWriter, r *http.Request) {
 	if err := h.Queries.DeleteChatRoom(r.Context(), room.ID, room.WorkspaceID); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to delete chat room")
 		return
+	}
+	if len(attachmentURLs) > 0 {
+		h.deleteS3Objects(r.Context(), attachmentURLs)
 	}
 	h.publishChatRoom(protocol.EventChatRoomListChanged, workspaceID, userID, uuidToString(room.ID), map[string]any{"room_id": uuidToString(room.ID)})
 	w.WriteHeader(http.StatusNoContent)
@@ -883,27 +917,57 @@ func (h *Handler) ListChatRoomMessages(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	before := int64(0)
+	if raw := r.URL.Query().Get("before_sequence"); raw != "" {
+		if _, err := fmtSscanInt64(raw, &before); err != nil || before < 0 {
+			writeError(w, http.StatusBadRequest, "invalid before_sequence")
+			return
+		}
+	}
 	var msgs []db.ChatRoomMessage
 	var err error
-	if after > 0 {
-		msgs, err = h.Queries.ListChatRoomMessagesAfter(r.Context(), room.ID, after, limit)
-	} else {
-		msgs, err = h.Queries.ListChatRoomMessagesRecent(r.Context(), room.ID, limit)
+	hasMore := false
+	// Fetch one extra row so has_more is exact at every boundary.
+	switch {
+	case before > 0:
+		msgs, err = h.Queries.ListChatRoomMessagesBefore(r.Context(), room.ID, before, limit+1)
+		if len(msgs) > limit {
+			hasMore = true
+			msgs = msgs[len(msgs)-limit:]
+		}
+	case after > 0:
+		msgs, err = h.Queries.ListChatRoomMessagesAfter(r.Context(), room.ID, after, limit+1)
+		if len(msgs) > limit {
+			hasMore = true
+			msgs = msgs[:limit]
+		}
+	default:
+		msgs, err = h.Queries.ListChatRoomMessagesRecent(r.Context(), room.ID, limit+1)
+		if len(msgs) > limit {
+			hasMore = true
+			msgs = msgs[len(msgs)-limit:]
+		}
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to list chat room messages")
 		return
 	}
+	messageIDs := make([]pgtype.UUID, len(msgs))
+	for i, m := range msgs {
+		messageIDs[i] = m.ID
+	}
+	groupedAtt := h.groupChatRoomAttachments(r.Context(), workspaceID, messageIDs)
 	out := make([]ChatRoomMessageResponse, 0, len(msgs))
 	for _, m := range msgs {
-		out = append(out, chatRoomMessageToResponse(m))
+		out = append(out, chatRoomMessageToResponseWithAttachments(m, groupedAtt[uuidToString(m.ID)]))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"messages": out, "next_sequence": room.NextSequence})
+	writeJSON(w, http.StatusOK, map[string]any{"messages": out, "next_sequence": room.NextSequence, "has_more": hasMore})
 }
 
 type sendChatRoomMessageRequest struct {
-	Content          string `json:"content"`
-	ReplyToMessageID string `json:"reply_to_message_id"`
+	Content          string   `json:"content"`
+	ReplyToMessageID string   `json:"reply_to_message_id"`
+	AttachmentIDs    []string `json:"attachment_ids"`
 }
 
 func (h *Handler) SendChatRoomMessage(w http.ResponseWriter, r *http.Request) {
@@ -922,9 +986,43 @@ func (h *Handler) SendChatRoomMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	content := strings.TrimSpace(req.Content)
-	if content == "" {
+	attachmentIDs, ok := parseUUIDSliceOrBadRequest(w, req.AttachmentIDs, "attachment_ids")
+	if !ok {
+		return
+	}
+	// Deduplicate while preserving order: the same attachment id cannot be
+	// bound twice to one message.
+	seen := make(map[string]bool, len(attachmentIDs))
+	uniqueAttachmentIDs := make([]pgtype.UUID, 0, len(attachmentIDs))
+	for _, id := range attachmentIDs {
+		key := uuidToString(id)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		uniqueAttachmentIDs = append(uniqueAttachmentIDs, id)
+	}
+	attachmentIDs = uniqueAttachmentIDs
+	if content == "" && len(attachmentIDs) == 0 {
 		writeError(w, http.StatusBadRequest, "content is required")
 		return
+	}
+	// Refuse ids that are not the caller's own still-unbound uploads before
+	// creating the message, so a bad id cannot leave a half-bound message.
+	var eligibleAttachments []db.Attachment
+	if len(attachmentIDs) > 0 {
+		var aerr error
+		eligibleAttachments, aerr = h.Queries.ListEligibleChatRoomAttachments(
+			r.Context(), parseUUID(workspaceID), "member", parseUUID(userID), attachmentIDs,
+		)
+		if aerr != nil {
+			writeError(w, http.StatusInternalServerError, "failed to validate attachment_ids")
+			return
+		}
+		if len(eligibleAttachments) != len(attachmentIDs) {
+			writeError(w, http.StatusBadRequest, "invalid attachment_ids")
+			return
+		}
 	}
 	var replyTo *db.ChatRoomMessage
 	var replyToID pgtype.UUID
@@ -961,6 +1059,21 @@ func (h *Handler) SendChatRoomMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to send chat room message")
 		return
 	}
+	var attachmentResponses []AttachmentResponse
+	if len(attachmentIDs) > 0 {
+		linked, lerr := h.Queries.LinkChatRoomMessageAttachments(r.Context(), msg.ID, room.ID, attachmentIDs)
+		if lerr != nil || int(linked) != len(attachmentIDs) {
+			// Another request claimed one of these uploads between validation
+			// and link; drop the message so nothing points at unbound files.
+			_ = h.Queries.DeleteChatRoomMessage(r.Context(), msg.ID)
+			writeError(w, http.StatusBadRequest, "invalid attachment_ids")
+			return
+		}
+		attachmentResponses = make([]AttachmentResponse, 0, len(eligibleAttachments))
+		for _, a := range eligibleAttachments {
+			attachmentResponses = append(attachmentResponses, h.attachmentToResponse(a, attachmentURLModeSigned))
+		}
+	}
 	_, _ = h.Queries.MarkChatRoomRead(r.Context(), room.ID, seq)
 
 	// A human message always wins: cancel queued/running hidden maintenance
@@ -973,14 +1086,19 @@ func (h *Handler) SendChatRoomMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load room members")
 		return
 	}
-	route, err := h.resolveRoomMessageRoute(r.Context(), room, members, content, replyTo)
+	routeContent := content
+	if routeContent == "" {
+		routeContent = "请查看附件"
+	}
+	route, err := h.resolveRoomMessageRoute(r.Context(), room, members, routeContent, replyTo)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to route room message")
 		return
 	}
 	message := msg
+	messageResp := chatRoomMessageToResponseWithAttachments(msg, attachmentResponses)
 	h.publishChatRoom(protocol.EventChatRoomMessage, workspaceID, userID, uuidToString(room.ID), map[string]any{
-		"room_id": uuidToString(room.ID), "message": chatRoomMessageToResponse(msg),
+		"room_id": uuidToString(room.ID), "message": messageResp,
 	})
 
 	var created []db.ChatRoomTask
@@ -1000,7 +1118,7 @@ func (h *Handler) SendChatRoomMessage(w http.ResponseWriter, r *http.Request) {
 			}
 			if len(route.Targets) == 0 {
 				writeJSON(w, http.StatusCreated, map[string]any{
-					"message": chatRoomMessageToResponse(message),
+					"message": messageResp,
 					"tasks":   chatRoomTasksToResponse(created),
 				})
 				return
@@ -1008,7 +1126,7 @@ func (h *Handler) SendChatRoomMessage(w http.ResponseWriter, r *http.Request) {
 		} else {
 			slog.Debug("chat room: hidden route task queued", "room_id", uuidToString(room.ID), "room_task_id", uuidToString(routeTask.ID))
 			writeJSON(w, http.StatusCreated, map[string]any{
-				"message": chatRoomMessageToResponse(message),
+				"message": messageResp,
 				"tasks":   chatRoomTasksToResponse(created),
 			})
 			return
@@ -1020,7 +1138,7 @@ func (h *Handler) SendChatRoomMessage(w http.ResponseWriter, r *http.Request) {
 		h.postRoomRouteHint(r.Context(), room, route.Targets, route.Mode)
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"message": chatRoomMessageToResponse(message),
+		"message": messageResp,
 		"tasks":   chatRoomTasksToResponse(created),
 	})
 }

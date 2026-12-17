@@ -468,7 +468,13 @@
       "leader": "Chef",
       "kind_assignment": "Affectation",
       "kind_reply": "Réponse",
-      "send_failed": "Échec de l'envoi"
+      "send_failed": "Échec de l'envoi",
+      "reply_action": "Répondre",
+      "quoted_unavailable": "Message cité",
+      "system": "Système",
+      "load_older": "Charger les messages plus anciens",
+      "load_older_loading": "Chargement…",
+      "load_older_failed": "Échec du chargement des messages plus anciens"
     },
     "composer": {
       "mention_aria": "Sélecteur de @mention",
@@ -477,7 +483,9 @@
       "input_aria": "Message de la discussion de groupe",
       "placeholder": "Écrivez au groupe… (sans @, le chef répond en premier ; @membre appelle un agent ; @all réveille tout le monde)",
       "mention_button": "Mentionner",
-      "send": "Envoyer"
+      "send": "Envoyer",
+      "reply_to": "Répondre à {{name}}",
+      "reply_cancel": "Annuler la réponse"
     },
     "header": {
       "rename": "Renommer la discussion de groupe"
