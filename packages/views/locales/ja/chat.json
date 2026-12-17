@@ -328,7 +328,11 @@
       "pending_approvals_other": "承認待ち {{count}} 件",
       "unread_other": "未読メッセージ {{count}} 件",
       "no_messages": "メッセージはまだありません",
-      "you_prefix": "あなた："
+      "you_prefix": "あなた：",
+      "actions_aria": "グループチャット操作",
+      "rename": "名前を変更",
+      "rename_success": "グループチャット名を変更しました",
+      "rename_failed": "グループチャット名の変更に失敗しました"
     },
     "create": {
       "title": "新しいグループチャット",
@@ -465,7 +469,11 @@
       "reassign_aria": "再割り当て",
       "reassign_placeholder": "再割り当て…",
       "reassign_success": "{{name}} に再割り当てしました",
-      "reassign_failed": "再割り当てに失敗しました"
+      "reassign_failed": "再割り当てに失敗しました",
+      "heading": "実行中のタスク",
+      "more_aria": "タスク操作",
+      "reassign_to": "{{name}} に再割り当て",
+      "stop": "タスクを停止"
     },
     "messages": {
       "empty": "メッセージはまだありません。通常の発言はまずリーダーに届きます。@ で特定のメンバーを呼び、@all で全員を呼べます。",
@@ -483,6 +491,18 @@
       "placeholder": "グループにメッセージ…（@なしはリーダーへ、@メンバーで特定のエージェントへ、@all で全員へ）",
       "mention_button": "メンション",
       "send": "送信"
+    },
+    "header": {
+      "rename": "グループチャット名を変更",
+      "squad_fallback": "スクワッド"
+    },
+    "menu": {
+      "members": "メンバー管理",
+      "memories": "共有メモリ",
+      "settings": "グループ設定",
+      "project": "紐づくプロジェクト",
+      "delete": "グループチャットを削除",
+      "stop_all": "すべてのタスクを停止"
     }
   }
 }

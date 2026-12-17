@@ -328,7 +328,11 @@
       "pending_approvals_other": "승인 대기 {{count}}건",
       "unread_other": "읽지 않은 메시지 {{count}}개",
       "no_messages": "아직 메시지가 없습니다",
-      "you_prefix": "나: "
+      "you_prefix": "나: ",
+      "actions_aria": "그룹 채팅 작업",
+      "rename": "이름 변경",
+      "rename_success": "그룹 채팅 이름을 변경했습니다",
+      "rename_failed": "그룹 채팅 이름을 변경하지 못했습니다"
     },
     "create": {
       "title": "새 그룹 채팅",
@@ -465,7 +469,11 @@
       "reassign_aria": "재배정",
       "reassign_placeholder": "재배정…",
       "reassign_success": "{{name}} 님에게 재배정했습니다",
-      "reassign_failed": "재배정하지 못했습니다"
+      "reassign_failed": "재배정하지 못했습니다",
+      "heading": "진행 중인 작업",
+      "more_aria": "작업 작업",
+      "reassign_to": "{{name}} 님에게 재배정",
+      "stop": "작업 중지"
     },
     "messages": {
       "empty": "아직 메시지가 없습니다. 일반 메시지는 리더가 먼저 받고, @로 특정 멤버를, @all로 모두를 부릅니다.",
@@ -483,6 +491,18 @@
       "placeholder": "그룹에 메시지… (@ 없으면 리더가 먼저 받고, @멤버는 해당 에이전트만, @all은 모두를 깨웁니다)",
       "mention_button": "멘션",
       "send": "보내기"
+    },
+    "header": {
+      "rename": "그룹 채팅 이름 변경",
+      "squad_fallback": "스쿼드"
+    },
+    "menu": {
+      "members": "멤버 관리",
+      "memories": "공유 기억",
+      "settings": "그룹 설정",
+      "project": "연결된 프로젝트",
+      "delete": "그룹 채팅 삭제",
+      "stop_all": "모든 작업 중지"
     }
   }
 }

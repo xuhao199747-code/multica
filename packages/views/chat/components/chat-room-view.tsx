@@ -1,27 +1,41 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { isImeComposing } from "@multica/core/utils";
 import { useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
-  ArrowLeft,
   AtSign,
   Brain,
   Check,
+  Clock,
+  CornerDownRight,
+  Ellipsis,
+  FolderKanban,
+  Loader2,
+  MoreHorizontal,
   Pencil,
   RefreshCw,
-  Settings,
+  Settings2,
   Square,
   Trash2,
   TriangleAlert,
   Users,
-  X,
 } from "@multica/ui/icons";
 import { Button } from "@multica/ui/components/ui/button";
+import { IconButton } from "@multica/ui/components/common/icon-button";
+import { TooltipHint } from "@multica/ui/components/common/tooltip-hint";
 import { Input } from "@multica/ui/components/ui/input";
 import { Spinner } from "@multica/ui/components/ui/spinner";
 import { Textarea } from "@multica/ui/components/ui/textarea";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@multica/ui/components/ui/dialog";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -32,8 +46,22 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@multica/ui/components/ui/alert-dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@multica/ui/components/ui/dropdown-menu";
 import { cn } from "@multica/ui/lib/utils";
-import type { Agent, ChatRoomApproval, ChatRoomMessage, Project } from "@multica/core/types";
+import type {
+  Agent,
+  ChatRoomApproval,
+  ChatRoomMessage,
+  ChatRoomTask,
+  Project,
+  Squad,
+} from "@multica/core/types";
 import {
   chatRoomDetailOptions,
   chatRoomMemoriesOptions,
@@ -46,8 +74,12 @@ import {
   useSendChatRoomMessage,
   useUpdateChatRoom,
 } from "@multica/core/chat/rooms";
+import { ActorAvatar } from "../../common/actor-avatar";
+import { BreadcrumbHeader } from "../../layout/breadcrumb-header";
 import { useLocale, useT } from "../../i18n";
 import { roomSelectClassName } from "./chat-room-create-dialog";
+import { SessionRenameInput } from "./session-rename-input";
+import { CHAT_COLUMN, CHAT_GUTTER } from "./chat-column";
 
 function timeLabel(iso: string, locale: string): string {
   const d = new Date(iso);
@@ -74,12 +106,16 @@ type ConfirmAction =
   | { kind: "clear-memories" }
   | { kind: "delete-room" };
 
+type RoomDialog = "none" | "members" | "memories" | "settings" | "project";
+
 export function ChatRoomView({
   wsId,
   roomId,
   agents,
   projects,
+  squads = [],
   currentUserName,
+  leading,
   onBack,
   onDeleted,
 }: {
@@ -87,11 +123,15 @@ export function ChatRoomView({
   roomId: string;
   agents: Agent[];
   projects: Project[];
+  squads?: Squad[];
   currentUserName?: string;
+  /** Far-left header control, mirroring ChatSessionHeader's `leading`. */
+  leading?: ReactNode;
   onBack?: () => void;
   onDeleted?: () => void;
 }) {
   const { t } = useT("chat");
+  const { t: tCommon } = useT("common");
   const locale = useLocale();
   const roomQuery = useQuery(chatRoomDetailOptions(wsId, roomId));
   const messagesQuery = useQuery(chatRoomMessagesOptions(wsId, roomId));
@@ -101,6 +141,7 @@ export function ChatRoomView({
   const memories = memoriesQuery.data?.memories ?? [];
   const memoryLimit = memoriesQuery.data?.limit ?? 32;
   const memoryMaxChars = memoriesQuery.data?.max_chars ?? 500;
+  const squad = squads.find((item) => item.id === room?.squad_id);
 
   const sendMessage = useSendChatRoomMessage(roomId);
   const updateRoom = useUpdateChatRoom(roomId);
@@ -113,7 +154,8 @@ export function ChatRoomView({
   const [draft, setDraft] = useState("");
   const [mentionOpen, setMentionOpen] = useState(false);
   const [mentionIndex, setMentionIndex] = useState(0);
-  const [panel, setPanel] = useState<"none" | "members" | "memories" | "settings">("none");
+  const [dialog, setDialog] = useState<RoomDialog>("none");
+  const [editingTitle, setEditingTitle] = useState(false);
   const [confirmAction, setConfirmAction] = useState<ConfirmAction | null>(null);
   const [newMemory, setNewMemory] = useState("");
   const [editingMemoryId, setEditingMemoryId] = useState<string | null>(null);
@@ -122,7 +164,6 @@ export function ChatRoomView({
   const [settingsInstructions, setSettingsInstructions] = useState("");
   const [settingsProjectId, setSettingsProjectId] = useState("");
   const [addAgentId, setAddAgentId] = useState("");
-  const [reassignTarget, setReassignTarget] = useState<Record<string, string>>({});
   const listRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
@@ -140,6 +181,9 @@ export function ChatRoomView({
   useEffect(() => {
     lastMarkedSequenceRef.current = 0;
     stickToBottomRef.current = true;
+    setDialog("none");
+    setEditingTitle(false);
+    setConfirmAction(null);
   }, [roomId]);
 
   useEffect(() => {
@@ -180,10 +224,6 @@ export function ChatRoomView({
   const memberById = useMemo(
     () => new Map((room?.members ?? []).map((m) => [m.agent_id, m])),
     [room?.members],
-  );
-  const pendingApprovals = useMemo(
-    () => (room?.approvals ?? []).filter((a) => a.status === "pending"),
-    [room?.approvals],
   );
   const approvalById = useMemo(() => {
     const map = new Map<string, ChatRoomApproval>();
@@ -233,6 +273,57 @@ export function ChatRoomView({
     } catch (err) {
       toastError(err, t(($) => $.room.messages.send_failed));
       setDraft(content);
+    }
+  };
+
+  const handleRenameTitle = async (value: string) => {
+    setEditingTitle(false);
+    const title = value.trim();
+    if (!title || title === room?.title) return;
+    try {
+      await updateRoom.mutateAsync({ title });
+      toast.success(t(($) => $.room.list.rename_success));
+    } catch (err) {
+      toastError(err, t(($) => $.room.list.rename_failed));
+    }
+  };
+
+  const handleSaveSettings = async () => {
+    if (!settingsTitle.trim()) {
+      toast.error(t(($) => $.room.settings.title_required));
+      return;
+    }
+    try {
+      await updateRoom.mutateAsync({
+        title: settingsTitle.trim(),
+        instructions: settingsInstructions,
+      });
+      toast.success(t(($) => $.room.settings.save_success));
+      setDialog("none");
+    } catch (err) {
+      toastError(err, t(($) => $.room.settings.save_failed));
+    }
+  };
+
+  const handleSaveProject = async () => {
+    try {
+      await updateRoom.mutateAsync({
+        project_id: settingsProjectId || null,
+        clear_project: !settingsProjectId,
+      });
+      toast.success(t(($) => $.room.settings.save_success));
+      setDialog("none");
+    } catch (err) {
+      toastError(err, t(($) => $.room.settings.save_failed));
+    }
+  };
+
+  const handleStopAll = async () => {
+    try {
+      const res = await taskControls.stopAll.mutateAsync();
+      toast.success(t(($) => $.room.view.stop_all_success, { count: res.stopped }));
+    } catch (err) {
+      toastError(err, t(($) => $.room.view.stop_all_failed));
     }
   };
 
@@ -331,14 +422,6 @@ export function ChatRoomView({
     );
   }
 
-  const panelTitle =
-    panel === "members"
-      ? t(($) => $.room.panel.members)
-      : panel === "memories"
-        ? t(($) => $.room.panel.memories)
-        : panel === "settings"
-          ? t(($) => $.room.panel.settings)
-          : "";
   const newMemoryChars = charCount(newMemory.trim());
   const editingMemoryChars = charCount(editingMemoryText.trim());
   const confirmCopy =
@@ -376,706 +459,675 @@ export function ChatRoomView({
               }
             : null;
 
+  const headerTitle = editingTitle ? (
+    <div className="min-w-0 max-w-96 flex-1">
+      <SessionRenameInput
+        initialValue={room.title}
+        ariaLabel={t(($) => $.room.header.rename)}
+        onSubmit={(value) => void handleRenameTitle(value)}
+        onCancel={() => setEditingTitle(false)}
+      />
+    </div>
+  ) : (
+    <TooltipHint label={t(($) => $.room.header.rename)}>
+      <button
+        type="button"
+        onClick={() => setEditingTitle(true)}
+        className="min-w-0 truncate text-left text-body font-medium text-foreground outline-none hover:text-foreground/80 focus-visible:text-foreground/80"
+      >
+        {room.title}
+      </button>
+    </TooltipHint>
+  );
+
   return (
     <div className="flex min-h-0 flex-1 flex-col @container">
-      <div className="flex h-12 shrink-0 items-center gap-1 border-b border-surface-border px-3">
-        {onBack && (
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            aria-label={t(($) => $.room.view.back_aria)}
-            onClick={onBack}
-          >
-            <ArrowLeft />
-          </Button>
-        )}
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5 truncate text-body font-medium">
-            <Users className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-            <span className="truncate">{room.title}</span>
+      <BreadcrumbHeader
+        leading={leading ?? false}
+        segments={[]}
+        leaf={
+          <div className="flex min-w-0 items-center gap-1.5">
+            <ActorAvatar
+              actorType="squad"
+              actorId={room.squad_id ?? room.id}
+              name={squad?.name ?? t(($) => $.room.header.squad_fallback)}
+              avatarUrl={squad?.avatar_url ?? null}
+              size="sm"
+              profileLink={false}
+            />
+            {headerTitle}
           </div>
-          <div className="truncate text-micro text-muted-foreground">
-            {room.members
-              ?.map((m) =>
-                m.role === "leader"
-                  ? t(($) => $.room.view.leader_name, { name: m.name ?? "" })
-                  : m.name,
-              )
-              .join(" · ")}
-            {room.project_id
-              ? ` · ${t(($) => $.room.view.project_suffix, {
-                  name: linkedProject?.title ?? t(($) => $.room.view.project_fallback),
-                })}`
-              : ""}
-          </div>
-        </div>
-        {room.active_tasks > 0 && (
-          <Button
-            variant="outline"
-            size="sm"
-            aria-label={t(($) => $.room.view.stop_all_aria)}
-            disabled={taskControls.stopAll.isPending}
-            onClick={async () => {
-              try {
-                const res = await taskControls.stopAll.mutateAsync();
-                toast.success(
-                  t(($) => $.room.view.stop_all_success, { count: res.stopped }),
-                );
-              } catch (err) {
-                toastError(err, t(($) => $.room.view.stop_all_failed));
+        }
+        actions={
+          <DropdownMenu>
+            <DropdownMenuTrigger
+              render={
+                <IconButton
+                  label={tCommon(($) => $.more_actions)}
+                  tooltipSide="bottom"
+                  className="text-muted-foreground"
+                />
               }
-            }}
-          >
-            <Square className="size-3" />
-            <span className="hidden @md:inline">{t(($) => $.room.view.stop_all)}</span>
-          </Button>
-        )}
-        <Button
-          variant="ghost"
-          size="sm"
-          aria-label={t(($) => $.room.view.members_aria)}
-          aria-expanded={panel === "members"}
-          className={cn("px-2", panel === "members" && "bg-accent text-foreground")}
-          onClick={() => setPanel(panel === "members" ? "none" : "members")}
-        >
-          <Users className="size-3.5" />
-          <span className="hidden @md:inline">{t(($) => $.room.view.members_tab)}</span>
-        </Button>
-        <Button
-          variant="ghost"
-          size="sm"
-          aria-label={t(($) => $.room.view.memories_aria)}
-          aria-expanded={panel === "memories"}
-          className={cn("px-2", panel === "memories" && "bg-accent text-foreground")}
-          onClick={() => setPanel(panel === "memories" ? "none" : "memories")}
-        >
-          <Brain className="size-3.5" />
-          <span className="hidden @md:inline">{t(($) => $.room.view.memories_tab)}</span>
-        </Button>
-        <Button
-          variant="ghost"
-          size="sm"
-          aria-label={t(($) => $.room.view.settings_aria)}
-          aria-expanded={panel === "settings"}
-          className={cn("px-2", panel === "settings" && "bg-accent text-foreground")}
-          onClick={() => setPanel(panel === "settings" ? "none" : "settings")}
-        >
-          <Settings className="size-3.5" />
-          <span className="hidden @md:inline">{t(($) => $.room.view.settings_tab)}</span>
-        </Button>
-      </div>
-
-      {panel !== "none" && (
-        <div className="max-h-[min(24rem,50%)] shrink-0 overflow-y-auto border-b border-surface-border bg-muted/30 px-3 py-3 text-body">
-          <div className="mb-2.5 flex items-center justify-between">
-            <span className="text-caption font-semibold">{panelTitle}</span>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              aria-label={t(($) => $.room.view.panel_close)}
-              onClick={() => setPanel("none")}
             >
-              <X className="size-3.5" />
-            </Button>
-          </div>
-
-          {panel === "members" && (
-            <div className="space-y-2">
-              {(room.members ?? []).map((m) => (
-                <div
-                  key={m.agent_id}
-                  className="flex items-center justify-between gap-2 rounded-lg border border-surface-border bg-surface-raised px-2.5 py-2"
-                >
-                  <div className="flex min-w-0 items-center gap-2">
-                    <span className="truncate font-medium">
-                      {m.name ?? m.agent_id.slice(0, 8)}
-                    </span>
-                    <span className="rounded-sm bg-muted px-1.5 py-0.5 text-micro text-muted-foreground">
-                      {m.role === "leader"
-                        ? t(($) => $.room.members.leader)
-                        : t(($) => $.room.members.member)}
-                    </span>
-                    {m.archived && (
-                      <span className="rounded-sm bg-muted px-1.5 py-0.5 text-micro text-muted-foreground">
-                        {t(($) => $.room.members.archived)}
-                      </span>
-                    )}
-                  </div>
-                  {m.role !== "leader" && (
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className="text-muted-foreground hover:text-destructive"
-                      disabled={memberOps.remove.isPending}
-                      onClick={() =>
-                        setConfirmAction({
-                          kind: "remove-member",
-                          agentId: m.agent_id,
-                          name: m.name ?? m.agent_id.slice(0, 8),
-                        })
-                      }
-                    >
-                      <Trash2 className="size-3.5" />
-                      {t(($) => $.room.members.remove)}
-                    </Button>
-                  )}
-                </div>
-              ))}
-              <div className="flex flex-wrap items-center gap-2 pt-1">
-                <select
-                  aria-label={t(($) => $.room.members.add_aria)}
-                  className={cn(roomSelectClassName, "w-auto min-w-40 flex-1 sm:flex-none")}
-                  value={addAgentId}
-                  disabled={availableToAdd.length === 0 || memberOps.add.isPending}
-                  onChange={(e) => setAddAgentId(e.target.value)}
-                >
-                  <option value="">
-                    {availableToAdd.length === 0
-                      ? t(($) => $.room.members.add_none)
-                      : t(($) => $.room.members.add_placeholder)}
-                  </option>
-                  {availableToAdd.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.name}
-                    </option>
-                  ))}
-                </select>
-                <Button
-                  size="sm"
-                  disabled={!addAgentId || memberOps.add.isPending}
-                  onClick={async () => {
-                    try {
-                      await memberOps.add.mutateAsync(addAgentId);
-                      setAddAgentId("");
-                      toast.success(t(($) => $.room.members.add_success));
-                    } catch (err) {
-                      toastError(err, t(($) => $.room.members.add_failed));
-                    }
-                  }}
-                >
-                  {t(($) => $.room.members.add_action)}
-                </Button>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={!room.squad_id || memberOps.sync.isPending}
-                  onClick={async () => {
-                    try {
-                      await memberOps.sync.mutateAsync();
-                      toast.success(t(($) => $.room.members.sync_success));
-                    } catch (err) {
-                      toastError(err, t(($) => $.room.members.sync_failed));
-                    }
-                  }}
-                >
-                  <RefreshCw
-                    className={cn("size-3.5", memberOps.sync.isPending && "animate-spin motion-reduce:animate-none")}
-                  />
-                  {t(($) => $.room.members.sync)}
-                </Button>
-              </div>
-              <p className="text-micro leading-4 text-muted-foreground">
-                {t(($) => $.room.members.sync_hint)}
-              </p>
-            </div>
-          )}
-
-          {panel === "memories" && (
-            <div className="space-y-2">
-              <div className="flex items-center justify-between text-micro text-muted-foreground">
-                <span>
-                  {t(($) => $.room.memories.count, {
-                    count: memories.length,
-                    limit: memoryLimit,
-                    max: memoryMaxChars,
-                  })}
-                </span>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                <Input
-                  aria-label={t(($) => $.room.memories.add_aria)}
-                  className="min-w-40 flex-1"
-                  placeholder={t(($) => $.room.memories.add_placeholder, {
-                    max: memoryMaxChars,
-                  })}
-                  maxLength={memoryMaxChars}
-                  value={newMemory}
-                  onChange={(e) => setNewMemory(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !isImeComposing(e)) {
-                      e.preventDefault();
-                      void handleAddMemory();
-                    }
-                  }}
-                />
-                <Button
-                  size="sm"
-                  disabled={
-                    !newMemory.trim() ||
-                    newMemoryChars > memoryMaxChars ||
-                    memories.length >= memoryLimit ||
-                    memoryOps.create.isPending
-                  }
-                  onClick={() => void handleAddMemory()}
-                >
-                  {t(($) => $.room.memories.add_action)}
-                </Button>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={memories.length === 0 || memoryOps.clear.isPending}
-                  onClick={() => setConfirmAction({ kind: "clear-memories" })}
-                >
-                  {t(($) => $.room.memories.clear)}
-                </Button>
-              </div>
-              {newMemoryChars > memoryMaxChars && (
-                <p className="text-micro text-destructive">
-                  {t(($) => $.room.memories.over_by, {
-                    count: newMemoryChars - memoryMaxChars,
-                  })}
-                </p>
+              <MoreHorizontal className="h-4 w-4" />
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-auto">
+              <DropdownMenuItem onClick={() => setEditingTitle(true)}>
+                <Pencil className="h-4 w-4" />
+                {t(($) => $.room.header.rename)}
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem onClick={() => setDialog("members")}>
+                <Users className="h-4 w-4" />
+                {t(($) => $.room.menu.members)}
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={() => setDialog("memories")}>
+                <Brain className="h-4 w-4" />
+                {t(($) => $.room.menu.memories)}
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={() => setDialog("settings")}>
+                <Settings2 className="h-4 w-4" />
+                {t(($) => $.room.menu.settings)}
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={() => setDialog("project")}>
+                <FolderKanban className="h-4 w-4" />
+                {t(($) => $.room.menu.project)}
+              </DropdownMenuItem>
+              {activeTasks.length > 0 && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    disabled={taskControls.stopAll.isPending}
+                    onClick={() => void handleStopAll()}
+                  >
+                    <Square className="h-4 w-4" />
+                    {t(($) => $.room.menu.stop_all)}
+                  </DropdownMenuItem>
+                </>
               )}
-              {memories.length === 0 && (
-                <p className="text-caption text-muted-foreground">
-                  {t(($) => $.room.memories.empty)}
-                </p>
-              )}
-              {memories.map((m) => (
-                <div
-                  key={m.id}
-                  className="rounded-lg border border-surface-border bg-surface-raised px-2.5 py-2"
-                >
-                  {editingMemoryId === m.id ? (
-                    <div className="space-y-1.5">
-                      <div className="flex flex-wrap gap-2">
-                        <Input
-                          aria-label={t(($) => $.room.memories.edit_aria)}
-                          className="min-w-40 flex-1"
-                          maxLength={memoryMaxChars}
-                          value={editingMemoryText}
-                          onChange={(e) => setEditingMemoryText(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (isImeComposing(e)) return;
-                            if (e.key === "Enter") {
-                              e.preventDefault();
-                              void handleSaveMemory(m.id);
-                            }
-                            if (e.key === "Escape") setEditingMemoryId(null);
-                          }}
-                        />
-                        <Button
-                          size="sm"
-                          disabled={
-                            !editingMemoryText.trim() ||
-                            editingMemoryChars > memoryMaxChars ||
-                            memoryOps.update.isPending
-                          }
-                          onClick={() => void handleSaveMemory(m.id)}
-                        >
-                          {t(($) => $.room.memories.save)}
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => setEditingMemoryId(null)}
-                        >
-                          {t(($) => $.room.memories.cancel)}
-                        </Button>
-                      </div>
-                      {editingMemoryChars > memoryMaxChars && (
-                        <p className="text-micro text-destructive">
-                          {t(($) => $.room.memories.over_by, {
-                            count: editingMemoryChars - memoryMaxChars,
-                          })}
-                        </p>
-                      )}
-                    </div>
-                  ) : (
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <p className="whitespace-pre-wrap break-words text-body">{m.text}</p>
-                        <span className="text-micro text-muted-foreground">
-                          {m.origin === "manual" || m.protected
-                            ? t(($) => $.room.memories.origin_manual)
-                            : t(($) => $.room.memories.origin_auto)}
-                        </span>
-                      </div>
-                      <div className="flex shrink-0 gap-1">
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          aria-label={t(($) => $.room.memories.edit_action_aria)}
-                          onClick={() => {
-                            setEditingMemoryId(m.id);
-                            setEditingMemoryText(m.text);
-                          }}
-                        >
-                          <Pencil className="size-3.5" />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          aria-label={t(($) => $.room.memories.delete_action_aria)}
-                          disabled={memoryOps.remove.isPending}
-                          onClick={() =>
-                            setConfirmAction({ kind: "delete-memory", memoryId: m.id })
-                          }
-                        >
-                          <Trash2 className="size-3.5" />
-                        </Button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-
-          {panel === "settings" && (
-            <div className="space-y-3">
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="chat-room-settings-title"
-                  className="block text-caption font-medium"
-                >
-                  {t(($) => $.room.settings.title_label)}
-                </label>
-                <Input
-                  id="chat-room-settings-title"
-                  aria-label={t(($) => $.room.settings.title_aria)}
-                  value={settingsTitle}
-                  onChange={(e) => setSettingsTitle(e.target.value)}
-                />
-              </div>
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="chat-room-settings-instructions"
-                  className="block text-caption font-medium"
-                >
-                  {t(($) => $.room.settings.instructions_label)}
-                </label>
-                <Textarea
-                  id="chat-room-settings-instructions"
-                  aria-label={t(($) => $.room.settings.instructions_aria)}
-                  className="min-h-16"
-                  value={settingsInstructions}
-                  onChange={(e) => setSettingsInstructions(e.target.value)}
-                />
-              </div>
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="chat-room-settings-project"
-                  className="block text-caption font-medium"
-                >
-                  {t(($) => $.room.settings.project_label)}
-                </label>
-                <select
-                  id="chat-room-settings-project"
-                  aria-label={t(($) => $.room.settings.project_aria)}
-                  className={roomSelectClassName}
-                  value={settingsProjectId}
-                  onChange={(e) => setSettingsProjectId(e.target.value)}
-                >
-                  <option value="">{t(($) => $.room.settings.project_none)}</option>
-                  {projects.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.title}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  size="sm"
-                  disabled={!settingsTitle.trim() || updateRoom.isPending}
-                  onClick={async () => {
-                    if (!settingsTitle.trim()) {
-                      toast.error(t(($) => $.room.settings.title_required));
-                      return;
-                    }
-                    try {
-                      await updateRoom.mutateAsync({
-                        title: settingsTitle.trim(),
-                        instructions: settingsInstructions,
-                        project_id: settingsProjectId || null,
-                        clear_project: !settingsProjectId,
-                      });
-                      toast.success(t(($) => $.room.settings.save_success));
-                    } catch (err) {
-                      toastError(err, t(($) => $.room.settings.save_failed));
-                    }
-                  }}
-                >
-                  {t(($) => $.room.settings.save)}
-                </Button>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="text-destructive"
-                  disabled={deleteRoom.isPending}
-                  onClick={() => setConfirmAction({ kind: "delete-room" })}
-                >
-                  <Trash2 className="size-3.5" />
-                  {t(($) => $.room.settings.delete)}
-                </Button>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-
-      {pendingApprovals.length > 0 && (
-        <div
-          role="status"
-          className="flex items-center gap-2 border-b border-warning/30 bg-warning/10 px-3 py-2"
-        >
-          <TriangleAlert className="size-3.5 shrink-0 text-warning" aria-hidden="true" />
-          <span className="min-w-0 flex-1 text-caption text-foreground">
-            {t(($) => $.room.approvals.banner, { count: pendingApprovals.length })}
-          </span>
-        </div>
-      )}
-
-      {activeTasks.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5 border-b border-surface-border px-3 py-2 text-micro">
-          {activeTasks.map((task) => (
-            <span
-              key={task.id}
-              title={task.instruction}
-              className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-surface-border bg-surface-raised py-0.5 pr-1 pl-2"
-            >
-              <span
-                aria-hidden="true"
-                className={cn(
-                  "size-1.5 shrink-0 rounded-full",
-                  task.state === "paused"
-                    ? "bg-warning"
-                    : task.state === "queued"
-                      ? "bg-muted-foreground"
-                      : "bg-success",
-                )}
-              />
-              <span className="max-w-32 truncate font-medium">
-                {memberName(task.owner_agent_id)}
-              </span>
-              <span className="text-muted-foreground">
-                {task.state === "paused"
-                  ? t(($) => $.room.tasks.paused)
-                  : task.state === "queued"
-                    ? t(($) => $.room.tasks.queued)
-                    : t(($) => $.room.tasks.running)}
-              </span>
-              <button
-                type="button"
-                aria-label={t(($) => $.room.tasks.stop_aria)}
-                disabled={taskControls.stop.isPending}
-                className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
-                onClick={async () => {
-                  try {
-                    await taskControls.stop.mutateAsync(task.id);
-                  } catch (err) {
-                    toastError(err, t(($) => $.room.tasks.stop_failed));
-                  }
-                }}
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                variant="destructive"
+                onClick={() => setConfirmAction({ kind: "delete-room" })}
               >
-                <Square className="size-2.5" />
-              </button>
-              {task.state !== "paused" && (
-                <select
-                  aria-label={t(($) => $.room.tasks.reassign_aria)}
-                  className={cn(
-                    roomSelectClassName,
-                    "h-6 w-auto max-w-32 px-1 text-micro",
-                  )}
-                  disabled={taskControls.reassign.isPending}
-                  value={reassignTarget[task.id] ?? ""}
-                  onChange={async (e) => {
-                    const target = e.target.value;
-                    if (!target) return;
-                    setReassignTarget((prev) => ({ ...prev, [task.id]: target }));
-                    try {
-                      await taskControls.reassign.mutateAsync({
-                        taskId: task.id,
-                        agentId: target,
-                      });
-                      toast.success(
-                        t(($) => $.room.tasks.reassign_success, {
-                          name: memberName(target),
-                        }),
-                      );
-                    } catch (err) {
-                      toastError(err, t(($) => $.room.tasks.reassign_failed));
-                    } finally {
-                      setReassignTarget((prev) => {
-                        const next = { ...prev };
-                        delete next[task.id];
-                        return next;
-                      });
-                    }
-                  }}
-                >
-                  <option value="">{t(($) => $.room.tasks.reassign_placeholder)}</option>
-                  {(room.members ?? [])
-                    .filter((m) => m.agent_id !== task.owner_agent_id)
-                    .map((m) => (
-                      <option key={m.agent_id} value={m.agent_id}>
-                        {m.name}
-                      </option>
-                    ))}
-                </select>
-              )}
-            </span>
-          ))}
-        </div>
-      )}
+                <Trash2 className="h-4 w-4" />
+                {t(($) => $.room.menu.delete)}
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        }
+      />
 
       <div
         ref={listRef}
         onScroll={handleMessageListScroll}
-        className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4"
+        className={cn("min-h-0 flex-1 overflow-y-auto", CHAT_GUTTER)}
       >
-        {messages.length === 0 && (
-          <p className="mx-auto max-w-md py-10 text-center text-body text-muted-foreground">
-            {t(($) => $.room.messages.empty)}
-          </p>
-        )}
-        {messages.map((m) => (
-          <RoomMessageRow
-            key={m.id}
-            message={m}
-            room={room}
-            memberName={memberName}
-            currentUserName={currentUserName}
-            locale={locale}
-            approval={
-              m.metadata?.approval_id
-                ? approvalById.get(String(m.metadata.approval_id))
-                : undefined
-            }
-            approving={taskControls.approve.isPending}
-            rejecting={taskControls.reject.isPending}
-            onApprove={async (id) => {
-              try {
-                await taskControls.approve.mutateAsync(id);
-              } catch (err) {
-                toastError(err, t(($) => $.room.approvals.approve_failed));
+        <div className={cn(CHAT_COLUMN, "space-y-4 py-4")}>
+          {messages.length === 0 && (
+            <p className="mx-auto max-w-md py-10 text-center text-body text-muted-foreground">
+              {t(($) => $.room.messages.empty)}
+            </p>
+          )}
+          {messages.map((m) => (
+            <RoomMessageRow
+              key={m.id}
+              message={m}
+              room={room}
+              memberName={memberName}
+              currentUserName={currentUserName}
+              locale={locale}
+              approval={
+                m.metadata?.approval_id
+                  ? approvalById.get(String(m.metadata.approval_id))
+                  : undefined
               }
-            }}
-            onReject={async (id) => {
-              try {
-                await taskControls.reject.mutateAsync(id);
-              } catch (err) {
-                toastError(err, t(($) => $.room.approvals.reject_failed));
-              }
-            }}
-          />
-        ))}
+              approving={taskControls.approve.isPending}
+              rejecting={taskControls.reject.isPending}
+              onApprove={async (id) => {
+                try {
+                  await taskControls.approve.mutateAsync(id);
+                } catch (err) {
+                  toastError(err, t(($) => $.room.approvals.approve_failed));
+                }
+              }}
+              onReject={async (id) => {
+                try {
+                  await taskControls.reject.mutateAsync(id);
+                } catch (err) {
+                  toastError(err, t(($) => $.room.approvals.reject_failed));
+                }
+              }}
+            />
+          ))}
+        </div>
       </div>
 
-      <div
-        ref={composerRef}
-        className="relative border-t border-surface-border px-3 py-3"
-        onKeyDown={(e) => {
-          if (e.key === "Escape" && mentionOpen) {
-            e.stopPropagation();
-            setMentionOpen(false);
-          }
-        }}
-      >
-        {mentionOpen && (
+      {activeTasks.length > 0 && (
+        <RoomTaskQueue
+          tasks={activeTasks}
+          room={room}
+          memberName={memberName}
+          stopPending={taskControls.stop.isPending}
+          reassignPending={taskControls.reassign.isPending}
+          onStop={async (taskId) => {
+            try {
+              await taskControls.stop.mutateAsync(taskId);
+            } catch (err) {
+              toastError(err, t(($) => $.room.tasks.stop_failed));
+            }
+          }}
+          onReassign={async (taskId, agentId) => {
+            try {
+              await taskControls.reassign.mutateAsync({ taskId, agentId });
+              toast.success(
+                t(($) => $.room.tasks.reassign_success, {
+                  name: memberName(agentId),
+                }),
+              );
+            } catch (err) {
+              toastError(err, t(($) => $.room.tasks.reassign_failed));
+            }
+          }}
+        />
+      )}
+
+      <div className={cn(CHAT_GUTTER, "relative z-10 pb-3 pt-0")}>
+        <div className={CHAT_COLUMN}>
           <div
-            role="listbox"
-            aria-label={t(($) => $.room.composer.mention_aria)}
-            className="absolute bottom-full left-3 z-10 mb-1 w-60 overflow-hidden rounded-lg border border-surface-border bg-popover p-1 shadow-menu"
-          >
-            {mentionOptions.map((option, index) => (
-              <button
-                type="button"
-                role="option"
-                aria-selected={index === mentionIndex}
-                key={`${option.name}-${index}`}
-                className={cn(
-                  "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-body transition-colors hover:bg-accent",
-                  index === mentionIndex && "bg-accent",
-                )}
-                onMouseEnter={() => setMentionIndex(index)}
-                onClick={() => insertMention(option.name)}
-              >
-                <AtSign className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                <span className="min-w-0 flex-1 truncate">{option.label}</span>
-                {option.isLeader && (
-                  <span className="ml-auto shrink-0 text-micro text-muted-foreground">
-                    {t(($) => $.room.composer.leader)}
-                  </span>
-                )}
-              </button>
-            ))}
-          </div>
-        )}
-        <div className="rounded-lg border border-surface-border bg-surface transition-[border-color,box-shadow] focus-within:border-brand focus-within:ring-2 focus-within:ring-ring/20">
-          <textarea
-            aria-label={t(($) => $.room.composer.input_aria)}
-            className="min-h-16 w-full resize-none bg-transparent px-3 py-2 text-body outline-none placeholder:text-muted-foreground"
-            placeholder={t(($) => $.room.composer.placeholder)}
-            value={draft}
-            onChange={(e) => {
-              const next = e.target.value;
-              setDraft(next);
-              if (next.endsWith("@")) {
-                setMentionOpen(true);
-                setMentionIndex(0);
-              } else if (mentionOpen && !next.includes("@")) {
+            ref={composerRef}
+            className="relative"
+            onKeyDown={(e) => {
+              if (e.key === "Escape" && mentionOpen) {
+                e.stopPropagation();
                 setMentionOpen(false);
               }
             }}
-            onKeyDown={(e) => {
-              if (isImeComposing(e)) return;
-              if (mentionOpen && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
-                e.preventDefault();
-                setMentionIndex((index) =>
-                  mentionOptions.length === 0
-                    ? 0
-                    : (index + (e.key === "ArrowDown" ? 1 : -1) + mentionOptions.length) %
-                      mentionOptions.length,
-                );
-                return;
-              }
-              if (mentionOpen && e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                const option = mentionOptions[mentionIndex] ?? mentionOptions[0];
-                if (option) insertMention(option.name);
-                return;
-              }
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                void handleSend();
-              }
-            }}
-          />
-          <div className="flex items-center justify-between gap-2 px-2 pb-2">
-            <Button
-              variant="ghost"
-              size="sm"
-              aria-expanded={mentionOpen}
-              onClick={() => {
-                setMentionOpen((v) => !v);
-                setMentionIndex(0);
-              }}
-            >
-              <AtSign className="size-3.5" />
-              {t(($) => $.room.composer.mention_button)}
-            </Button>
-            <Button
-              size="sm"
-              disabled={!draft.trim() || sendMessage.isPending}
-              onClick={() => void handleSend()}
-            >
-              {t(($) => $.room.composer.send)}
-            </Button>
+          >
+            {mentionOpen && (
+              <div
+                role="listbox"
+                aria-label={t(($) => $.room.composer.mention_aria)}
+                className="absolute bottom-full left-0 z-10 mb-1 w-60 overflow-hidden rounded-lg border border-surface-border bg-popover p-1 shadow-menu"
+              >
+                {mentionOptions.map((option, index) => (
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={index === mentionIndex}
+                    key={`${option.name}-${index}`}
+                    className={cn(
+                      "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-body transition-colors hover:bg-accent",
+                      index === mentionIndex && "bg-accent",
+                    )}
+                    onMouseEnter={() => setMentionIndex(index)}
+                    onClick={() => insertMention(option.name)}
+                  >
+                    <AtSign className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                    <span className="min-w-0 flex-1 truncate">{option.label}</span>
+                    {option.isLeader && (
+                      <span className="ml-auto shrink-0 text-micro text-muted-foreground">
+                        {t(($) => $.room.composer.leader)}
+                      </span>
+                    )}
+                  </button>
+                ))}
+              </div>
+            )}
+            <div className="rounded-lg border border-surface-border bg-surface transition-[border-color,box-shadow] focus-within:border-brand focus-within:ring-2 focus-within:ring-ring/20">
+              <textarea
+                aria-label={t(($) => $.room.composer.input_aria)}
+                className="min-h-16 w-full resize-none bg-transparent px-3 py-2 text-body outline-none placeholder:text-muted-foreground"
+                placeholder={t(($) => $.room.composer.placeholder)}
+                value={draft}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setDraft(next);
+                  if (next.endsWith("@")) {
+                    setMentionOpen(true);
+                    setMentionIndex(0);
+                  } else if (mentionOpen && !next.includes("@")) {
+                    setMentionOpen(false);
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (isImeComposing(e)) return;
+                  if (mentionOpen && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+                    e.preventDefault();
+                    setMentionIndex((index) =>
+                      mentionOptions.length === 0
+                        ? 0
+                        : (index + (e.key === "ArrowDown" ? 1 : -1) + mentionOptions.length) %
+                          mentionOptions.length,
+                    );
+                    return;
+                  }
+                  if (mentionOpen && e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    const option = mentionOptions[mentionIndex] ?? mentionOptions[0];
+                    if (option) insertMention(option.name);
+                    return;
+                  }
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    void handleSend();
+                  }
+                }}
+              />
+              <div className="flex items-center justify-between gap-2 px-2 pb-2">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  aria-expanded={mentionOpen}
+                  onClick={() => {
+                    setMentionOpen((v) => !v);
+                    setMentionIndex(0);
+                  }}
+                >
+                  <AtSign className="size-3.5" />
+                  {t(($) => $.room.composer.mention_button)}
+                </Button>
+                <Button
+                  size="sm"
+                  disabled={!draft.trim() || sendMessage.isPending}
+                  onClick={() => void handleSend()}
+                >
+                  {t(($) => $.room.composer.send)}
+                </Button>
+              </div>
+            </div>
           </div>
         </div>
       </div>
+
+      <Dialog
+        open={dialog === "members"}
+        onOpenChange={(open) => {
+          if (!open) setDialog("none");
+        }}
+      >
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{t(($) => $.room.panel.members)}</DialogTitle>
+            <DialogDescription>{t(($) => $.room.members.sync_hint)}</DialogDescription>
+          </DialogHeader>
+          <div className="max-h-[55vh] space-y-2 overflow-y-auto pr-1">
+            {(room.members ?? []).map((m) => (
+              <div
+                key={m.agent_id}
+                className="flex items-center justify-between gap-2 rounded-lg border border-surface-border bg-surface-raised px-2.5 py-2"
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <ActorAvatar
+                    actorType="agent"
+                    actorId={m.agent_id}
+                    name={m.name}
+                    size="sm"
+                    profileLink={false}
+                  />
+                  <span className="truncate font-medium">
+                    {m.name ?? m.agent_id.slice(0, 8)}
+                  </span>
+                  <span className="rounded-sm bg-muted px-1.5 py-0.5 text-micro text-muted-foreground">
+                    {m.role === "leader"
+                      ? t(($) => $.room.members.leader)
+                      : t(($) => $.room.members.member)}
+                  </span>
+                  {m.archived && (
+                    <span className="rounded-sm bg-muted px-1.5 py-0.5 text-micro text-muted-foreground">
+                      {t(($) => $.room.members.archived)}
+                    </span>
+                  )}
+                </div>
+                {m.role !== "leader" && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="text-muted-foreground hover:text-destructive"
+                    disabled={memberOps.remove.isPending}
+                    onClick={() =>
+                      setConfirmAction({
+                        kind: "remove-member",
+                        agentId: m.agent_id,
+                        name: m.name ?? m.agent_id.slice(0, 8),
+                      })
+                    }
+                  >
+                    <Trash2 className="size-3.5" />
+                    {t(($) => $.room.members.remove)}
+                  </Button>
+                )}
+              </div>
+            ))}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label={t(($) => $.room.members.add_aria)}
+              className={cn(roomSelectClassName, "w-auto min-w-40 flex-1 sm:flex-none")}
+              value={addAgentId}
+              disabled={availableToAdd.length === 0 || memberOps.add.isPending}
+              onChange={(e) => setAddAgentId(e.target.value)}
+            >
+              <option value="">
+                {availableToAdd.length === 0
+                  ? t(($) => $.room.members.add_none)
+                  : t(($) => $.room.members.add_placeholder)}
+              </option>
+              {availableToAdd.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.name}
+                </option>
+              ))}
+            </select>
+            <Button
+              size="sm"
+              disabled={!addAgentId || memberOps.add.isPending}
+              onClick={async () => {
+                try {
+                  await memberOps.add.mutateAsync(addAgentId);
+                  setAddAgentId("");
+                  toast.success(t(($) => $.room.members.add_success));
+                } catch (err) {
+                  toastError(err, t(($) => $.room.members.add_failed));
+                }
+              }}
+            >
+              {t(($) => $.room.members.add_action)}
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={!room.squad_id || memberOps.sync.isPending}
+              onClick={async () => {
+                try {
+                  await memberOps.sync.mutateAsync();
+                  toast.success(t(($) => $.room.members.sync_success));
+                } catch (err) {
+                  toastError(err, t(($) => $.room.members.sync_failed));
+                }
+              }}
+            >
+              <RefreshCw
+                className={cn(
+                  "size-3.5",
+                  memberOps.sync.isPending && "animate-spin motion-reduce:animate-none",
+                )}
+              />
+              {t(($) => $.room.members.sync)}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={dialog === "memories"}
+        onOpenChange={(open) => {
+          if (!open) setDialog("none");
+        }}
+      >
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{t(($) => $.room.panel.memories)}</DialogTitle>
+            <DialogDescription>
+              {t(($) => $.room.memories.count, {
+                count: memories.length,
+                limit: memoryLimit,
+                max: memoryMaxChars,
+              })}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex flex-wrap gap-2">
+            <Input
+              aria-label={t(($) => $.room.memories.add_aria)}
+              className="min-w-40 flex-1"
+              placeholder={t(($) => $.room.memories.add_placeholder, {
+                max: memoryMaxChars,
+              })}
+              maxLength={memoryMaxChars}
+              value={newMemory}
+              onChange={(e) => setNewMemory(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !isImeComposing(e)) {
+                  e.preventDefault();
+                  void handleAddMemory();
+                }
+              }}
+            />
+            <Button
+              size="sm"
+              disabled={
+                !newMemory.trim() ||
+                newMemoryChars > memoryMaxChars ||
+                memories.length >= memoryLimit ||
+                memoryOps.create.isPending
+              }
+              onClick={() => void handleAddMemory()}
+            >
+              {t(($) => $.room.memories.add_action)}
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={memories.length === 0 || memoryOps.clear.isPending}
+              onClick={() => setConfirmAction({ kind: "clear-memories" })}
+            >
+              {t(($) => $.room.memories.clear)}
+            </Button>
+          </div>
+          {newMemoryChars > memoryMaxChars && (
+            <p className="text-micro text-destructive">
+              {t(($) => $.room.memories.over_by, {
+                count: newMemoryChars - memoryMaxChars,
+              })}
+            </p>
+          )}
+          <div className="max-h-[50vh] space-y-2 overflow-y-auto pr-1">
+            {memories.length === 0 && (
+              <p className="text-caption text-muted-foreground">
+                {t(($) => $.room.memories.empty)}
+              </p>
+            )}
+            {memories.map((m) => (
+              <div
+                key={m.id}
+                className="rounded-lg border border-surface-border bg-surface-raised px-2.5 py-2"
+              >
+                {editingMemoryId === m.id ? (
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap gap-2">
+                      <Input
+                        aria-label={t(($) => $.room.memories.edit_aria)}
+                        className="min-w-40 flex-1"
+                        maxLength={memoryMaxChars}
+                        value={editingMemoryText}
+                        onChange={(e) => setEditingMemoryText(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (isImeComposing(e)) return;
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            void handleSaveMemory(m.id);
+                          }
+                          if (e.key === "Escape") setEditingMemoryId(null);
+                        }}
+                      />
+                      <Button
+                        size="sm"
+                        disabled={
+                          !editingMemoryText.trim() ||
+                          editingMemoryChars > memoryMaxChars ||
+                          memoryOps.update.isPending
+                        }
+                        onClick={() => void handleSaveMemory(m.id)}
+                      >
+                        {t(($) => $.room.memories.save)}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => setEditingMemoryId(null)}
+                      >
+                        {t(($) => $.room.memories.cancel)}
+                      </Button>
+                    </div>
+                    {editingMemoryChars > memoryMaxChars && (
+                      <p className="text-micro text-destructive">
+                        {t(($) => $.room.memories.over_by, {
+                          count: editingMemoryChars - memoryMaxChars,
+                        })}
+                      </p>
+                    )}
+                  </div>
+                ) : (
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="whitespace-pre-wrap break-words text-body">{m.text}</p>
+                      <span className="text-micro text-muted-foreground">
+                        {m.origin === "manual" || m.protected
+                          ? t(($) => $.room.memories.origin_manual)
+                          : t(($) => $.room.memories.origin_auto)}
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 gap-1">
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label={t(($) => $.room.memories.edit_action_aria)}
+                        onClick={() => {
+                          setEditingMemoryId(m.id);
+                          setEditingMemoryText(m.text);
+                        }}
+                      >
+                        <Pencil className="size-3.5" />
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label={t(($) => $.room.memories.delete_action_aria)}
+                        disabled={memoryOps.remove.isPending}
+                        onClick={() =>
+                          setConfirmAction({ kind: "delete-memory", memoryId: m.id })
+                        }
+                      >
+                        <Trash2 className="size-3.5" />
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={dialog === "settings"}
+        onOpenChange={(open) => {
+          if (!open) setDialog("none");
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>{t(($) => $.room.panel.settings)}</DialogTitle>
+            <DialogDescription className="sr-only">
+              {t(($) => $.room.panel.settings)}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3">
+            <div className="space-y-1.5">
+              <label
+                htmlFor="chat-room-settings-title"
+                className="block text-caption font-medium"
+              >
+                {t(($) => $.room.settings.title_label)}
+              </label>
+              <Input
+                id="chat-room-settings-title"
+                aria-label={t(($) => $.room.settings.title_aria)}
+                value={settingsTitle}
+                onChange={(e) => setSettingsTitle(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label
+                htmlFor="chat-room-settings-instructions"
+                className="block text-caption font-medium"
+              >
+                {t(($) => $.room.settings.instructions_label)}
+              </label>
+              <Textarea
+                id="chat-room-settings-instructions"
+                aria-label={t(($) => $.room.settings.instructions_aria)}
+                className="min-h-20"
+                value={settingsInstructions}
+                onChange={(e) => setSettingsInstructions(e.target.value)}
+              />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDialog("none")}>
+              {t(($) => $.room.settings.cancel)}
+            </Button>
+            <Button
+              disabled={!settingsTitle.trim() || updateRoom.isPending}
+              onClick={() => void handleSaveSettings()}
+            >
+              {t(($) => $.room.settings.save)}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={dialog === "project"}
+        onOpenChange={(open) => {
+          if (!open) setDialog("none");
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>{t(($) => $.room.menu.project)}</DialogTitle>
+            <DialogDescription className="sr-only">
+              {t(($) => $.room.settings.project_label)}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2">
+            <label
+              htmlFor="chat-room-settings-project"
+              className="block text-caption font-medium"
+            >
+              {t(($) => $.room.settings.project_label)}
+            </label>
+            <select
+              id="chat-room-settings-project"
+              aria-label={t(($) => $.room.settings.project_aria)}
+              className={roomSelectClassName}
+              value={settingsProjectId}
+              onChange={(e) => setSettingsProjectId(e.target.value)}
+            >
+              <option value="">{t(($) => $.room.settings.project_none)}</option>
+              {projects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.title}
+                </option>
+              ))}
+            </select>
+            {linkedProject && (
+              <p className="text-caption text-muted-foreground">{linkedProject.title}</p>
+            )}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDialog("none")}>
+              {t(($) => $.room.settings.cancel)}
+            </Button>
+            <Button
+              disabled={updateRoom.isPending}
+              onClick={() => void handleSaveProject()}
+            >
+              {t(($) => $.room.settings.save)}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <AlertDialog
         open={!!confirmAction}
@@ -1104,6 +1156,141 @@ export function ChatRoomView({
     if (!el) return;
     stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 80;
   }
+}
+
+function RoomTaskQueue({
+  tasks,
+  room,
+  memberName,
+  stopPending,
+  reassignPending,
+  onStop,
+  onReassign,
+}: {
+  tasks: ChatRoomTask[];
+  room: { members?: { agent_id: string; name?: string; role: string }[] };
+  memberName: (id?: string) => string;
+  stopPending: boolean;
+  reassignPending: boolean;
+  onStop: (taskId: string) => void | Promise<void>;
+  onReassign: (taskId: string, agentId: string) => void | Promise<void>;
+}) {
+  const { t } = useT("chat");
+
+  return (
+    <div className={cn(CHAT_GUTTER, "relative z-0 -mb-3")}>
+      <div className={CHAT_COLUMN}>
+        <section
+          aria-label={t(($) => $.room.tasks.heading)}
+          className="mx-3 overflow-hidden rounded-lg border border-surface-border bg-surface pb-4"
+        >
+          <div className="max-h-40 overflow-y-auto px-2 py-1">
+            {tasks.map((task) => {
+              const isPaused = task.state === "paused";
+              const isQueued = task.state === "queued";
+              const stateLabel = isPaused
+                ? t(($) => $.room.tasks.paused)
+                : isQueued
+                  ? t(($) => $.room.tasks.queued)
+                  : t(($) => $.room.tasks.running);
+              const targets = (room.members ?? []).filter(
+                (m) => m.agent_id !== task.owner_agent_id,
+              );
+              return (
+                <div
+                  key={task.id}
+                  className="flex min-h-7 w-full min-w-0 items-center gap-2 rounded-md px-1.5 py-0.5 text-caption"
+                >
+                  {isPaused ? (
+                    <TriangleAlert
+                      className="size-3.5 shrink-0 text-warning"
+                      aria-hidden="true"
+                    />
+                  ) : isQueued ? (
+                    <Clock
+                      className="size-3.5 shrink-0 text-faint-foreground"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <Loader2
+                      className="size-3.5 shrink-0 animate-spin text-success motion-reduce:animate-none"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span
+                    className="min-w-0 flex-1 truncate text-muted-foreground"
+                    title={task.instruction}
+                  >
+                    <span className="font-medium text-foreground/80">
+                      {memberName(task.owner_agent_id)}
+                    </span>
+                    <span> · {stateLabel}</span>
+                    {task.instruction ? <span> — {task.instruction}</span> : null}
+                  </span>
+                  <div className="flex shrink-0 items-center gap-0.5">
+                    <IconButton
+                      variant="ghost"
+                      size="icon-xs"
+                      className="shrink-0 text-muted-foreground"
+                      disabled={stopPending}
+                      label={t(($) => $.room.tasks.stop_aria)}
+                      onClick={() => void onStop(task.id)}
+                    >
+                      <Square aria-hidden="true" />
+                    </IconButton>
+                    <DropdownMenu>
+                      <DropdownMenuTrigger
+                        render={
+                          <IconButton
+                            variant="ghost"
+                            size="icon-xs"
+                            className="shrink-0 text-muted-foreground"
+                            disabled={reassignPending}
+                            label={t(($) => $.room.tasks.more_aria)}
+                          />
+                        }
+                      >
+                        <Ellipsis aria-hidden="true" />
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent
+                        align="end"
+                        side="top"
+                        sideOffset={6}
+                        className="w-auto"
+                      >
+                        {!isPaused &&
+                          targets.map((m) => (
+                            <DropdownMenuItem
+                              key={m.agent_id}
+                              disabled={reassignPending}
+                              onClick={() => void onReassign(task.id, m.agent_id)}
+                            >
+                              <CornerDownRight aria-hidden="true" />
+                              {t(($) => $.room.tasks.reassign_to, {
+                                name: m.name ?? m.agent_id.slice(0, 8),
+                              })}
+                            </DropdownMenuItem>
+                          ))}
+                        {!isPaused && targets.length > 0 && <DropdownMenuSeparator />}
+                        <DropdownMenuItem
+                          variant="destructive"
+                          disabled={stopPending}
+                          onClick={() => void onStop(task.id)}
+                        >
+                          <Square aria-hidden="true" />
+                          {t(($) => $.room.tasks.stop)}
+                        </DropdownMenuItem>
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      </div>
+    </div>
+  );
 }
 
 function RoomMessageRow({
@@ -1204,9 +1391,7 @@ function RoomMessageRow({
       <div
         className={cn(
           "max-w-[85%] whitespace-pre-wrap break-words rounded-2xl px-3.5 py-2 text-body",
-          isMember
-            ? "bg-muted"
-            : "border border-surface-border bg-surface-raised",
+          isMember ? "bg-muted" : "border border-surface-border bg-surface-raised",
         )}
       >
         {message.content}

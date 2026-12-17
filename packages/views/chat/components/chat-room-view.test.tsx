@@ -4,8 +4,23 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "@multica/core/i18n/react";
 import type { Agent, ChatRoom, ChatRoomMessage, Project } from "@multica/core/types";
 import zhChat from "../../locales/zh-Hans/chat.json";
+import zhCommon from "../../locales/zh-Hans/common.json";
 
-const TEST_RESOURCES = { "zh-Hans": { chat: zhChat } };
+const TEST_RESOURCES = { "zh-Hans": { chat: zhChat, common: zhCommon } };
+const squad = {
+  id: "squad-1",
+  workspace_id: "ws-1",
+  name: "产品小队",
+  description: "",
+  instructions: "",
+  avatar_url: "https://example.com/squad-avatar.png",
+  leader_id: "agent-lead",
+  creator_id: "user-1",
+  created_at: "2026-12-16T10:00:00Z",
+  updated_at: "2026-12-16T10:00:00Z",
+  archived_at: null,
+  archived_by: null,
+};
 
 const toastError = vi.hoisted(() => vi.fn());
 const toastSuccess = vi.hoisted(() => vi.fn());
@@ -43,6 +58,26 @@ function mutation(fn: ReturnType<typeof vi.fn>) {
 
 vi.mock("sonner", () => ({
   toast: { error: toastError, success: toastSuccess },
+}));
+
+vi.mock("../../common/actor-avatar", () => ({
+  ActorAvatar: ({
+    actorType,
+    actorId,
+    name,
+    avatarUrl,
+  }: {
+    actorType: string;
+    actorId: string;
+    name?: string;
+    avatarUrl?: string | null;
+  }) => (
+    <span
+      data-testid={`avatar-${actorType}-${actorId}`}
+      data-avatar-url={avatarUrl ?? ""}
+      data-name={name ?? ""}
+    />
+  ),
 }));
 
 vi.mock("@multica/core/chat/rooms", () => ({
@@ -128,10 +163,25 @@ function renderRoom(props: Partial<React.ComponentProps<typeof ChatRoomView>> = 
   return render(
     <QueryClientProvider client={client}>
       <I18nProvider locale="zh-Hans" resources={TEST_RESOURCES}>
-        <ChatRoomView wsId="ws-1" roomId="room-1" agents={agents} projects={projects} {...props} />
+        <ChatRoomView
+          wsId="ws-1"
+          roomId="room-1"
+          agents={agents}
+          projects={projects}
+          squads={[squad as unknown as import("@multica/core/types").Squad]}
+          {...props}
+        />
       </I18nProvider>
     </QueryClientProvider>,
   );
+}
+
+function openRoomMenu() {
+  fireEvent.click(screen.getByRole("button", { name: "更多操作" }));
+}
+
+function clickMenuItem(name: string) {
+  fireEvent.click(screen.getByRole("menuitem", { name }));
 }
 
 beforeEach(() => {
@@ -238,33 +288,54 @@ describe("ChatRoomView", () => {
     renderRoom();
 
     expect(await screen.findByText("产品小队")).toBeInTheDocument();
-    expect(screen.getByText(/项目：企业官网/)).toBeInTheDocument();
+    // Header uses the shared squad avatar image instead of a generic icon.
+    const headerAvatar = screen.getAllByTestId("avatar-squad-squad-1")[0]!;
+    expect(headerAvatar).toHaveAttribute(
+      "data-avatar-url",
+      "https://example.com/squad-avatar.png",
+    );
+    expect(screen.queryByText(/项目：企业官网/)).not.toBeInTheDocument();
     expect(screen.getByText("你")).toBeInTheDocument();
     expect(screen.getAllByText("队长甲").length).toBeGreaterThan(0);
     expect(screen.getAllByText("队长").length).toBeGreaterThan(0);
     expect(screen.getByText("派活")).toBeInTheDocument();
     expect(screen.getByText("需要确认")).toBeInTheDocument();
     expect(screen.getAllByText("派发次数已达上限，是否继续？").length).toBeGreaterThan(0);
+    // Active tasks render as a ChatQueue-style card above the composer.
+    expect(screen.getByRole("region", { name: "进行中的任务" })).toBeInTheDocument();
     expect(screen.getByTitle("整理需求")).toBeInTheDocument();
-    expect(screen.getByText("等待确认")).toBeInTheDocument();
-    expect(screen.getByLabelText("全部停止")).toBeInTheDocument();
+    expect(screen.getByTitle("等待确认")).toBeInTheDocument();
+
+    // Header only carries the ⋯ menu; settings entries are not scattered buttons.
+    expect(screen.queryByLabelText("群成员")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("群共享记忆")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("群聊设置")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("全部停止")).not.toBeInTheDocument();
 
     // Approval card inside the stream
     const approveButtons = screen.getAllByRole("button", { name: /批准/ });
     fireEvent.click(approveButtons[approveButtons.length - 1]!);
     await waitFor(() => expect(mocks.approve).toHaveBeenCalledWith("approval-1"));
 
-    // Header stop-all
-    fireEvent.click(screen.getByLabelText("全部停止"));
+    // Stop-all lives in the header ⋯ menu.
+    openRoomMenu();
+    expect(screen.getByRole("menuitem", { name: "成员管理" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "群共享记忆" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "群聊设置" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "关联项目" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "删除群聊" })).toBeInTheDocument();
+    clickMenuItem("停止全部任务");
     await waitFor(() => expect(mocks.stopAll).toHaveBeenCalled());
 
-    // Task stop + reassign
+    // Task stop + reassign use the queue row icon and its ⋯ menu.
     fireEvent.click(screen.getAllByLabelText("停止该任务")[0]!);
     await waitFor(() => expect(mocks.stop).toHaveBeenCalledWith("task-1"));
 
-    const reassign = screen.getAllByLabelText("重新指派")[0]!;
-    fireEvent.change(reassign, { target: { value: "agent-lead" } });
-    await waitFor(() => expect(mocks.reassign).toHaveBeenCalledWith({ taskId: "task-1", agentId: "agent-lead" }));
+    fireEvent.click(screen.getAllByLabelText("任务操作")[0]!);
+    clickMenuItem("重新指派给 队长甲");
+    await waitFor(() =>
+      expect(mocks.reassign).toHaveBeenCalledWith({ taskId: "task-1", agentId: "agent-lead" }),
+    );
   });
 
   it("advances the read cursor when the room has unread messages", async () => {
@@ -339,7 +410,8 @@ describe("ChatRoomView", () => {
     renderRoom();
     await screen.findByText("产品小队");
 
-    fireEvent.click(screen.getByLabelText("群共享记忆"));
+    openRoomMenu();
+    clickMenuItem("群共享记忆");
     expect(await screen.findByText("客户叫老王，偏好中文")).toBeInTheDocument();
     expect(screen.getByText("人工内容（自动整理不会覆盖）")).toBeInTheDocument();
     expect(screen.getByText("自动整理")).toBeInTheDocument();
@@ -387,7 +459,8 @@ describe("ChatRoomView", () => {
     ];
     renderRoom();
     await screen.findByText("产品小队");
-    fireEvent.click(screen.getByLabelText("群共享记忆"));
+    openRoomMenu();
+    clickMenuItem("群共享记忆");
     fireEvent.click(await screen.findByRole("button", { name: "清空" }));
     const dialog = await screen.findByRole("alertdialog");
     fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
@@ -401,7 +474,8 @@ describe("ChatRoomView", () => {
     renderRoom();
     await screen.findByText("产品小队");
 
-    fireEvent.click(screen.getByLabelText("群成员"));
+    openRoomMenu();
+    clickMenuItem("成员管理");
     // Leader cannot be removed
     const removeButtons = screen.getAllByRole("button", { name: "移除" });
     expect(removeButtons).toHaveLength(1);
@@ -423,45 +497,74 @@ describe("ChatRoomView", () => {
     expect(toastSuccess).toHaveBeenCalledWith("已同步小队成员");
   });
 
-  it("validates and saves room settings, then deletes the room after confirm", async () => {
-    const onDeleted = vi.fn();
+  it("renames the room inline from the header title", async () => {
     mocks.updateRoom.mockResolvedValue({});
-    mocks.deleteRoom.mockResolvedValue(undefined);
-    renderRoom({ onDeleted });
+    renderRoom();
+    await screen.findByText("产品小队");
+    fireEvent.click(screen.getByRole("button", { name: "产品小队" }));
+    const input = screen.getByLabelText("重命名群聊");
+    fireEvent.change(input, { target: { value: "新群名" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(mocks.updateRoom).toHaveBeenCalledWith({ title: "新群名" }));
+    expect(toastSuccess).toHaveBeenCalledWith("已重命名群聊");
+  });
+
+  it("validates and saves room settings and project link from the ⋯ menu", async () => {
+    mocks.updateRoom.mockResolvedValue({});
+    renderRoom();
     await screen.findByText("产品小队");
 
-    fireEvent.click(screen.getByLabelText("群聊设置"));
+    openRoomMenu();
+    clickMenuItem("群聊设置");
     const titleInput = screen.getByLabelText("群聊名称");
     fireEvent.change(titleInput, { target: { value: "   " } });
     expect(screen.getByRole("button", { name: "保存设置" })).toBeDisabled();
 
     fireEvent.change(titleInput, { target: { value: "新标题" } });
     fireEvent.change(screen.getByLabelText("群聊说明"), { target: { value: "额外规则" } });
-    fireEvent.change(screen.getByLabelText("关联项目"), { target: { value: "project-1" } });
     fireEvent.click(screen.getByRole("button", { name: "保存设置" }));
     await waitFor(() =>
       expect(mocks.updateRoom).toHaveBeenCalledWith({
         title: "新标题",
         instructions: "额外规则",
-        project_id: "project-1",
-        clear_project: false,
       }),
     );
     expect(toastSuccess).toHaveBeenCalledWith("已保存群聊设置");
 
-    // Clearing the project sends clear_project so the backend detaches it.
-    fireEvent.change(screen.getByLabelText("关联项目"), { target: { value: "" } });
+    // Project linking has its own entry in the same ⋯ menu.
+    openRoomMenu();
+    clickMenuItem("关联项目");
+    const projectSelect = screen.getByRole("combobox", { name: "关联项目" }) as HTMLSelectElement;
+    fireEvent.change(projectSelect, { target: { value: "project-1" } });
     fireEvent.click(screen.getByRole("button", { name: "保存设置" }));
     await waitFor(() =>
       expect(mocks.updateRoom).toHaveBeenLastCalledWith({
-        title: "新标题",
-        instructions: "额外规则",
+        project_id: "project-1",
+        clear_project: false,
+      }),
+    );
+
+    // Clearing the project sends clear_project so the backend detaches it.
+    openRoomMenu();
+    clickMenuItem("关联项目");
+    fireEvent.change(screen.getByRole("combobox", { name: "关联项目" }), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存设置" }));
+    await waitFor(() =>
+      expect(mocks.updateRoom).toHaveBeenLastCalledWith({
         project_id: null,
         clear_project: true,
       }),
     );
+  });
 
-    fireEvent.click(screen.getByRole("button", { name: /删除群聊/ }));
+  it("deletes the room from the ⋯ menu after confirmation", async () => {
+    const onDeleted = vi.fn();
+    mocks.deleteRoom.mockResolvedValue(undefined);
+    renderRoom({ onDeleted });
+    await screen.findByText("产品小队");
+
+    openRoomMenu();
+    clickMenuItem("删除群聊");
     const deleteDialog = await screen.findByRole("alertdialog");
     expect(within(deleteDialog).getByText(/删除群聊「产品小队」/)).toBeInTheDocument();
     fireEvent.click(within(deleteDialog).getByRole("button", { name: "删除群聊" }));
@@ -473,7 +576,8 @@ describe("ChatRoomView", () => {
     mocks.syncMembers.mockRejectedValueOnce(new Error("squad not found"));
     renderRoom();
     await screen.findByText("产品小队");
-    fireEvent.click(screen.getByLabelText("群成员"));
+    openRoomMenu();
+    clickMenuItem("成员管理");
     fireEvent.click(screen.getByRole("button", { name: /同步小队成员/ }));
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("同步小队成员失败"));
   });

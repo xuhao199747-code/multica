@@ -335,7 +335,11 @@
       "unread_one": "{{count}} mensagem não lida",
       "unread_other": "{{count}} mensagens não lidas",
       "no_messages": "Nenhuma mensagem ainda",
-      "you_prefix": "Você: "
+      "you_prefix": "Você: ",
+      "actions_aria": "Ações do chat em grupo",
+      "rename": "Renomear",
+      "rename_success": "Chat em grupo renomeado",
+      "rename_failed": "Não foi possível renomear o chat em grupo"
     },
     "create": {
       "title": "Novo chat em grupo",
@@ -474,7 +478,11 @@
       "reassign_aria": "Reatribuir",
       "reassign_placeholder": "Reatribuir…",
       "reassign_success": "Reatribuído para {{name}}",
-      "reassign_failed": "Não foi possível reatribuir"
+      "reassign_failed": "Não foi possível reatribuir",
+      "heading": "Tarefas ativas",
+      "more_aria": "Ações da tarefa",
+      "reassign_to": "Reatribuir para {{name}}",
+      "stop": "Parar tarefa"
     },
     "messages": {
       "empty": "Nenhuma mensagem ainda. Uma mensagem simples vai primeiro para o líder; use @ para chamar um membro ou @all para acordar todos.",
@@ -492,6 +500,18 @@
       "placeholder": "Escreva para o grupo… (sem @, o líder responde primeiro; @membro chama um agente; @all acorda todos)",
       "mention_button": "Mencionar",
       "send": "Enviar"
+    },
+    "header": {
+      "rename": "Renomear chat em grupo",
+      "squad_fallback": "Esquadrão"
+    },
+    "menu": {
+      "members": "Gerenciar membros",
+      "memories": "Memória compartilhada",
+      "settings": "Configurações do grupo",
+      "project": "Projeto vinculado",
+      "delete": "Excluir chat em grupo",
+      "stop_all": "Parar todas as tarefas"
     }
   }
 }

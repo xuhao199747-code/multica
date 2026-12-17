@@ -335,7 +335,11 @@
       "unread_one": "{{count}} mensaje sin leer",
       "unread_other": "{{count}} mensajes sin leer",
       "no_messages": "Aún no hay mensajes",
-      "you_prefix": "Tú: "
+      "you_prefix": "Tú: ",
+      "actions_aria": "Acciones del chat grupal",
+      "rename": "Cambiar nombre",
+      "rename_success": "Chat grupal renombrado",
+      "rename_failed": "No se pudo cambiar el nombre del chat grupal"
     },
     "create": {
       "title": "Nuevo chat grupal",
@@ -474,7 +478,11 @@
       "reassign_aria": "Reasignar",
       "reassign_placeholder": "Reasignar…",
       "reassign_success": "Reasignado a {{name}}",
-      "reassign_failed": "No se pudo reasignar"
+      "reassign_failed": "No se pudo reasignar",
+      "heading": "Tareas activas",
+      "more_aria": "Acciones de la tarea",
+      "reassign_to": "Reasignar a {{name}}",
+      "stop": "Detener tarea"
     },
     "messages": {
       "empty": "Aún no hay mensajes. Un mensaje normal lo recibe primero el líder; usa @ para llamar a un miembro o @all para despertar a todos.",
@@ -492,6 +500,18 @@
       "placeholder": "Escribe al grupo… (sin @ responde el líder; @miembro llama a un agente; @all despierta a todos)",
       "mention_button": "Mencionar",
       "send": "Enviar"
+    },
+    "header": {
+      "rename": "Cambiar nombre del chat grupal",
+      "squad_fallback": "Escuadrón"
+    },
+    "menu": {
+      "members": "Gestionar miembros",
+      "memories": "Memoria compartida",
+      "settings": "Ajustes del grupo",
+      "project": "Proyecto vinculado",
+      "delete": "Eliminar chat grupal",
+      "stop_all": "Detener todas las tareas"
     }
   }
 }

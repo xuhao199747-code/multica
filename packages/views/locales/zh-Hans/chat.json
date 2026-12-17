@@ -328,7 +328,11 @@
       "pending_approvals_other": "{{count}} 项待审批",
       "unread_other": "{{count}} 条未读消息",
       "no_messages": "还没有消息",
-      "you_prefix": "你："
+      "you_prefix": "你：",
+      "actions_aria": "群聊操作",
+      "rename": "重命名",
+      "rename_success": "已重命名群聊",
+      "rename_failed": "重命名群聊失败"
     },
     "create": {
       "title": "新建群聊",
@@ -465,7 +469,11 @@
       "reassign_aria": "重新指派",
       "reassign_placeholder": "重新指派…",
       "reassign_success": "已重新指派给 {{name}}",
-      "reassign_failed": "重新指派失败"
+      "reassign_failed": "重新指派失败",
+      "heading": "进行中的任务",
+      "more_aria": "任务操作",
+      "reassign_to": "重新指派给 {{name}}",
+      "stop": "停止任务"
     },
     "messages": {
       "empty": "还没有消息。直接说话默认由队长先接；用 @ 可以只叫某位成员，@all 唤醒全体。",
@@ -483,6 +491,18 @@
       "placeholder": "在群里说点什么…（不 @ 默认队长先接，@成员 只叫它，@all 唤醒全体）",
       "mention_button": "成员",
       "send": "发送"
+    },
+    "header": {
+      "rename": "重命名群聊",
+      "squad_fallback": "小队"
+    },
+    "menu": {
+      "members": "成员管理",
+      "memories": "群共享记忆",
+      "settings": "群聊设置",
+      "project": "关联项目",
+      "delete": "删除群聊",
+      "stop_all": "停止全部任务"
     }
   }
 }

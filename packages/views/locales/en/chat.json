@@ -335,7 +335,11 @@
       "unread_one": "{{count}} unread message",
       "unread_other": "{{count}} unread messages",
       "no_messages": "No messages yet",
-      "you_prefix": "You: "
+      "you_prefix": "You: ",
+      "actions_aria": "Group chat actions",
+      "rename": "Rename",
+      "rename_success": "Group chat renamed",
+      "rename_failed": "Failed to rename group chat"
     },
     "create": {
       "title": "New group chat",
@@ -474,7 +478,11 @@
       "reassign_aria": "Reassign",
       "reassign_placeholder": "Reassign…",
       "reassign_success": "Reassigned to {{name}}",
-      "reassign_failed": "Failed to reassign"
+      "reassign_failed": "Failed to reassign",
+      "heading": "Active tasks",
+      "more_aria": "Task actions",
+      "reassign_to": "Reassign to {{name}}",
+      "stop": "Stop task"
     },
     "messages": {
       "empty": "No messages yet. A plain message goes to the leader first; use @ to call one member, or @all to wake everyone.",
@@ -492,6 +500,18 @@
       "placeholder": "Message the group… (no @ mentions the leader first; @member calls one agent; @all wakes everyone)",
       "mention_button": "Mention",
       "send": "Send"
+    },
+    "header": {
+      "rename": "Rename group chat",
+      "squad_fallback": "Squad"
+    },
+    "menu": {
+      "members": "Manage members",
+      "memories": "Shared memory",
+      "settings": "Group settings",
+      "project": "Linked project",
+      "delete": "Delete group chat",
+      "stop_all": "Stop all tasks"
     }
   }
 }

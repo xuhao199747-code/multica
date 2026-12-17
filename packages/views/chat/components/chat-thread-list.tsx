@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlarmClock,
@@ -54,7 +54,7 @@ import {
 } from "@multica/core/chat/mutations";
 import { useChatStore } from "@multica/core/chat";
 import { useChatOrderStore } from "@multica/core/chat/order-store";
-import type { Agent, ChatRoom, ChatSession, PendingChatTasksResponse, Project } from "@multica/core/types";
+import type { Agent, ChatRoom, ChatSession, PendingChatTasksResponse, Project, Squad } from "@multica/core/types";
 import { ActorAvatar } from "../../common/actor-avatar";
 import { DeferredTooltip } from "../../common/deferred-tooltip";
 import {
@@ -164,8 +164,10 @@ export function ChatThreadList({
   onNewProjectChat,
   onNewProjectGroupChat,
   rooms = [],
+  squads = [],
   activeRoomId = null,
   onSelectRoom,
+  onRoomDeleted,
 }: {
   sessions: ChatSession[];
   agents: Agent[];
@@ -183,8 +185,11 @@ export function ChatThreadList({
   onNewProjectGroupChat?: (projectId: string) => void;
   /** Group chat rooms, rendered under their linked project when present. */
   rooms?: ChatRoom[];
+  /** Squads backing the rooms; their avatars are the room avatars. */
+  squads?: Squad[];
   activeRoomId?: string | null;
   onSelectRoom?: (roomId: string) => void;
+  onRoomDeleted?: (roomId: string) => void;
 }) {
   const { t } = useT("chat");
   const { t: tLayout } = useT("layout");
@@ -192,6 +197,7 @@ export function ChatThreadList({
   const wsId = useWorkspaceId();
   const projectPickerUserId = useAuthStore((s) => s.user?.id);
   const [projectPickerId, setProjectPickerId] = useState<string | null>(null);
+  const [expandedHistoryKeys, setExpandedHistoryKeys] = useState<string[]>([]);
   // Null-safe slug (not useWorkspacePaths, which throws): the list renders in
   // tests outside a workspace route; without a slug the web modifier-click
   // affordance simply stays off.
@@ -847,6 +853,10 @@ export function ChatThreadList({
     (session) =>
       !session.project_id || !activeProjectIds.has(session.project_id),
   );
+  const ungroupedRooms = rooms.filter(
+    (room) => !room.project_id || !activeProjectIds.has(room.project_id),
+  );
+  const squadById = new Map((squads ?? []).map((squad) => [squad.id, squad]));
   const folderSections = folders.folders
     .map((folder) => ({
       folder,
@@ -1024,6 +1034,91 @@ export function ChatThreadList({
     });
     setDraggingFolderId(null);
     setDropFolderId(null);
+  };
+
+  const renderMixedRoomList = (
+    key: string,
+    listSessions: ChatSession[],
+    listRooms: ChatRoom[],
+    alwaysVisibleId: string | null,
+    projectId?: string,
+  ) => {
+    type MixedEntry = {
+      key: string;
+      pinned: boolean;
+      timestamp: number;
+      node: React.ReactNode;
+    };
+    const entries: MixedEntry[] = [
+      ...listSessions.map((session) => ({
+        key: `session:${session.id}`,
+        pinned: !!session.pinned,
+        timestamp:
+          Date.parse(session.last_message?.created_at ?? session.updated_at) || 0,
+        node: renderRow(session),
+      })),
+      ...listRooms.map((room) => ({
+        key: `room:${room.id}`,
+        pinned: false,
+        timestamp: Date.parse(room.last_message?.created_at ?? room.updated_at) || 0,
+        node: (
+          <ChatRoomListRow
+            key={room.id}
+            room={room}
+            active={activeRoomId === room.id}
+            squad={room.squad_id ? squadById.get(room.squad_id) : undefined}
+            onSelect={onSelectRoom ?? (() => {})}
+            onDeleted={onRoomDeleted}
+            data-chat-project-room={projectId ? room.id : undefined}
+            data-chat-room={projectId ? undefined : room.id}
+          />
+        ),
+      })),
+    ];
+    entries.sort(
+      (a, b) => Number(b.pinned) - Number(a.pinned) || b.timestamp - a.timestamp,
+    );
+    const unpinned = entries.filter((entry) => !entry.pinned);
+    const canCollapse = unpinned.length > SESSION_LIST_COLLAPSE_AFTER;
+    const expanded = expandedHistoryKeys.includes(key);
+    const visible = (() => {
+      if (!canCollapse || expanded) return entries;
+      const visibleKeys = new Set(
+        entries.filter((entry) => entry.pinned).map((entry) => entry.key),
+      );
+      for (const entry of unpinned.slice(0, SESSION_LIST_COLLAPSE_AFTER)) {
+        visibleKeys.add(entry.key);
+      }
+      if (alwaysVisibleId) visibleKeys.add(`session:${alwaysVisibleId}`);
+      if (activeRoomId) visibleKeys.add(`room:${activeRoomId}`);
+      return entries.filter((entry) => visibleKeys.has(entry.key));
+    })();
+    const hiddenCount = entries.length - visible.length;
+    return (
+      <>
+        {visible.map((entry) => (
+          <Fragment key={entry.key}>{entry.node}</Fragment>
+        ))}
+        {canCollapse && (
+          <button
+            type="button"
+            aria-expanded={expanded}
+            onClick={() =>
+              setExpandedHistoryKeys((current) =>
+                expanded
+                  ? current.filter((item) => item !== key)
+                  : [...current, key],
+              )
+            }
+            className="flex w-full items-center justify-center gap-1 rounded-md px-2 py-1 text-center text-caption font-medium text-faint-foreground outline-none transition-colors hover:bg-accent/50 hover:text-muted-foreground focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            {expanded
+              ? t(($) => $.list.show_less)
+              : t(($) => $.list.show_more, { count: hiddenCount })}
+          </button>
+        )}
+      </>
+    );
   };
 
   const renderProjectGroup = (project: Project) => {
@@ -1215,22 +1310,17 @@ export function ChatThreadList({
           </div>
         </div>
         {!collapsed && projectRooms.length > 0 && (
-          <div
-            className="space-y-0.5 px-2 pb-1"
-            data-chat-project-rooms={project.id}
-          >
-            {projectRooms.map((room) => (
-              <ChatRoomListRow
-                key={room.id}
-                room={room}
-                active={activeRoomId === room.id}
-                onSelect={onSelectRoom ?? (() => {})}
-                data-chat-project-room={room.id}
-              />
-            ))}
+          <div data-chat-project-rooms={project.id}>
+            {renderMixedRoomList(
+              `project:${project.id}`,
+              projectSessions,
+              projectRooms,
+              activeSessionId,
+              project.id,
+            )}
           </div>
         )}
-        {!collapsed && (
+        {!collapsed && projectRooms.length === 0 && (
           <SessionHistoryList
             sessions={projectSessions}
             renderRow={renderRow}
@@ -1248,6 +1338,7 @@ export function ChatThreadList({
 
   if (
     historySessions.length === 0 &&
+    rooms.length === 0 &&
     activeProjects.length === 0 &&
     folders.folders.length === 0
   ) {
@@ -1428,7 +1519,7 @@ export function ChatThreadList({
             {looseProjects.map(renderProjectGroup)}
           </section>
         )}
-        {(ungroupedSessions.length > 0 || hasProjectGroups) && (
+        {(ungroupedSessions.length > 0 || ungroupedRooms.length > 0 || hasProjectGroups) && (
         <section
           data-testid="chat-section-history"
           data-chat-section="history"
@@ -1459,7 +1550,17 @@ export function ChatThreadList({
               {t(($) => $.window.history_group)}
             </button>
           )}
-          {!historyCollapsed && (
+          {!historyCollapsed && ungroupedRooms.length > 0 && (
+            <div data-chat-history-rooms="">
+              {renderMixedRoomList(
+                "history",
+                ungroupedSessions,
+                ungroupedRooms,
+                activeSessionId,
+              )}
+            </div>
+          )}
+          {!historyCollapsed && ungroupedRooms.length === 0 && (
             <SessionHistoryList
               key="history"
               sessions={ungroupedSessions}

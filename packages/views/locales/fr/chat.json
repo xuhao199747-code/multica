@@ -335,7 +335,11 @@
       "unread_one": "{{count}} message non lu",
       "unread_other": "{{count}} messages non lus",
       "no_messages": "Aucun message pour l'instant",
-      "you_prefix": "Vous : "
+      "you_prefix": "Vous : ",
+      "actions_aria": "Actions de la discussion de groupe",
+      "rename": "Renommer",
+      "rename_success": "Discussion de groupe renommée",
+      "rename_failed": "Impossible de renommer la discussion de groupe"
     },
     "create": {
       "title": "Nouvelle discussion de groupe",
@@ -474,7 +478,11 @@
       "reassign_aria": "Réassigner",
       "reassign_placeholder": "Réassigner…",
       "reassign_success": "Réassigné à {{name}}",
-      "reassign_failed": "Impossible de réassigner"
+      "reassign_failed": "Impossible de réassigner",
+      "heading": "Tâches actives",
+      "more_aria": "Actions de la tâche",
+      "reassign_to": "Réassigner à {{name}}",
+      "stop": "Arrêter la tâche"
     },
     "messages": {
       "empty": "Aucun message pour l'instant. Un message simple est d'abord reçu par le chef ; utilisez @ pour appeler un membre, ou @all pour réveiller tout le monde.",
@@ -492,6 +500,18 @@
       "placeholder": "Écrivez au groupe… (sans @, le chef répond en premier ; @membre appelle un agent ; @all réveille tout le monde)",
       "mention_button": "Mentionner",
       "send": "Envoyer"
+    },
+    "header": {
+      "rename": "Renommer la discussion de groupe",
+      "squad_fallback": "Escadron"
+    },
+    "menu": {
+      "members": "Gérer les membres",
+      "memories": "Mémoire partagée",
+      "settings": "Paramètres du groupe",
+      "project": "Projet lié",
+      "delete": "Supprimer la discussion de groupe",
+      "stop_all": "Arrêter toutes les tâches"
     }
   }
 }
