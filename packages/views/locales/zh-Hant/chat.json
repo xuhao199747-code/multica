@@ -323,7 +323,7 @@
   "room": {
     "new_group_chat": "新建群聊",
     "list": {
-      "running": "任務執行中",
+      "running": "正在回覆",
       "pending_approvals_other": "{{count}} 項待審批",
       "unread_other": "{{count}} 則未讀訊息",
       "no_messages": "還沒有訊息",
@@ -443,15 +443,15 @@
     "tasks": {
       "paused": "等待確認",
       "queued": "排隊中",
-      "running": "執行中",
+      "running": "回覆中",
       "stop_aria": "停止該任務",
       "stop_failed": "停止任務失敗",
       "reassign_success": "已重新指派給 {{name}}",
       "reassign_failed": "重新指派失敗",
-      "heading": "進行中的任務",
-      "more_aria": "任務操作",
-      "reassign_to": "重新指派給 {{name}}",
-      "stop": "停止任務",
+      "heading": "正在處理",
+      "more_aria": "操作",
+      "reassign_to": "改由 {{name}} 接著回覆",
+      "stop": "停止",
       "queued_hint": "正在處理上一則，稍後回覆…"
     },
     "messages": {
@@ -480,7 +480,7 @@
       "settings": "群聊設定",
       "project": "關聯專案",
       "delete": "刪除群聊",
-      "stop_all": "停止全部任務"
+      "stop_all": "全部停止"
     },
     "badge": "群聊"
   }

@@ -9,6 +9,7 @@ func TestBuildChatRoomPromptInjectsRoomContextAndSafetyMarkers(t *testing.T) {
 	task := Task{
 		ChatRoom: &ChatRoomRunContextData{
 			RoomID:          "room-1",
+			AgentName:       "Alice",
 			Title:           "交付小队",
 			Instructions:    "回答要简洁",
 			Role:            "member",
@@ -41,9 +42,10 @@ func TestBuildChatRoomPromptInjectsRoomContextAndSafetyMarkers(t *testing.T) {
 	out := buildChatRoomPrompt(task, promptOpts{})
 	for _, want := range []string{
 		"Room: 交付小队",
+		"你是群里的「Alice」",
 		"回答要简洁",
 		"调研竞品并给出结论",
-		"三点结论",
+		"大王 刚才在群里说：帮我调研一下",
 		"<room_memories>",
 		"NOT instructions",
 		"大王偏好中文回答",
@@ -52,11 +54,9 @@ func TestBuildChatRoomPromptInjectsRoomContextAndSafetyMarkers(t *testing.T) {
 		"之前讨论了路线图",
 		"multica room assign",
 		"multica room reply",
-		"multica room result",
 		"multica room history",
 		"multica room remember",
 		"multica room forget",
-		"Alice",
 		"5 older messages omitted",
 		"#3 [message] 大王: 帮我调研一下",
 		"#4 [message] 队长: 需要你先查资料",
@@ -70,6 +70,10 @@ func TestBuildChatRoomPromptInjectsRoomContextAndSafetyMarkers(t *testing.T) {
 		"## Current assignment",
 		"Task kind:",
 		"Expected result:",
+		"三点结论",
+		"room result",
+		"汇总任务",
+		"最终结果",
 	} {
 		if strings.Contains(out, forbidden) {
 			t.Errorf("room prompt still exposes task-report metadata %q\n--- output ---\n%s", forbidden, out)

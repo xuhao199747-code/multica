@@ -323,7 +323,7 @@
   "room": {
     "new_group_chat": "새 그룹 채팅",
     "list": {
-      "running": "작업 실행 중",
+      "running": "답변 중",
       "pending_approvals_other": "승인 대기 {{count}}건",
       "unread_other": "읽지 않은 메시지 {{count}}개",
       "no_messages": "아직 메시지가 없습니다",
@@ -443,15 +443,15 @@
     "tasks": {
       "paused": "확인 대기",
       "queued": "대기 중",
-      "running": "실행 중",
+      "running": "답변 중",
       "stop_aria": "이 작업 중지",
       "stop_failed": "작업을 중지하지 못했습니다",
       "reassign_success": "{{name}} 님에게 재배정했습니다",
       "reassign_failed": "재배정하지 못했습니다",
-      "heading": "진행 중인 작업",
-      "more_aria": "작업 작업",
-      "reassign_to": "{{name}} 님에게 재배정",
-      "stop": "작업 중지",
+      "heading": "처리 중",
+      "more_aria": "작업",
+      "reassign_to": "{{name}} 님이 이어서 답변",
+      "stop": "중지",
       "queued_hint": "이전 메시지를 처리 중이에요. 곧 답장할게요…"
     },
     "messages": {
@@ -480,7 +480,7 @@
       "settings": "그룹 설정",
       "project": "연결된 프로젝트",
       "delete": "그룹 채팅 삭제",
-      "stop_all": "모든 작업 중지"
+      "stop_all": "모두 중지"
     },
     "badge": "그룹 채팅"
   }

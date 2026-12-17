@@ -25,6 +25,7 @@ import (
 // claim payload (and rendered by BuildPrompt into the room prompt section).
 type ChatRoomRunContext struct {
 	RoomID                 string                `json:"room_id"`
+	AgentName              string                `json:"agent_name,omitempty"`
 	Title                  string                `json:"title"`
 	Instructions           string                `json:"instructions,omitempty"`
 	Role                   string                `json:"role"`
@@ -282,7 +283,7 @@ func (h *Handler) chatRoomAfterTaskTerminal(ctx context.Context, agentTaskID pgt
 		if serr == nil {
 			msg, merr := h.Queries.CreateChatRoomMessage(ctx, db.CreateChatRoomMessageParams{
 				ID: dbid.NewV7(), RoomID: room.ID, Sequence: seq, SenderType: "system",
-				Content: "一个成员任务执行失败了。", TaskID: agentTaskID, MessageKind: "system",
+				Content: "刚才那条回复没成功，等会儿再试试。", TaskID: agentTaskID, MessageKind: "system",
 			})
 			if merr == nil {
 				h.publishChatRoom(protocol.EventChatRoomMessage, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
@@ -339,13 +340,9 @@ func (h *Handler) chatRoomOrchestrateCompletedTask(ctx context.Context, room db.
 			}
 		}
 	}
-	// Directly routed members (explicit @, reply, deterministic or auto-route,
-	// leader @mention, greeting) answer on their own: the room should not force
-	// the leader to summarize every member reply. The last active answer in the
-	// round still emits the final human notification.
-	if !isLead && chatRoomTaskIsAutoRouted(fresh) {
-		// Parallel routed answers are independent root tasks; only notify the
-		// human when no other visible answer in the room is still in flight.
+	// 成员回复就是普通群消息：不再固定为队长生成「汇总」任务或“请给最终汇总”
+	// 提示词。多条成员回复并行时，只在最后一条也结束后给大王发一次完成通知。
+	if !isLead {
 		otherActive := false
 		if tasks, terr := h.Queries.ListChatRoomTasks(ctx, room.ID, 100); terr == nil {
 			for _, t := range tasks {
@@ -388,55 +385,8 @@ func (h *Handler) chatRoomOrchestrateCompletedTask(ctx context.Context, room db.
 		// chat turns are debounced and user messages never wait behind it.
 		return
 	}
-	if isLead {
-		// A lead-owned follow-up (e.g. replying to a member) stays inside the
-		// room and does not page the human.
-		h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
-			"room_id": uuidToString(room.ID),
-		})
-		return
-	}
-	// A member finished work: wake the leader to summarize / coordinate.
-	leadActive, _ := h.Queries.CountChatRoomAgentActiveTasks(ctx, room.ID, room.LeadAgentID)
-	if leadActive > 0 {
-		// Leader is already running in this room; its next turn will see this
-		// message through the incremental cursor.
-		h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
-			"room_id": uuidToString(room.ID),
-		})
-		return
-	}
-	memberName := uuidToString(fresh.OwnerAgentID)
-	if agent, aerr := h.Queries.GetAgent(ctx, fresh.OwnerAgentID); aerr == nil {
-		memberName = agent.Name
-	}
-	resultText := ""
-	if fresh.ResultMessageID.Valid {
-		if msg, merr := h.Queries.GetChatRoomMessage(ctx, fresh.ResultMessageID); merr == nil {
-			resultText = msg.Content
-		}
-	}
-	instruction := fmt.Sprintf("%s 刚刚在群里回复：\n\n%s\n\n请顺着这条回复，像平时群聊一样自然地接大王的话：简单就短短说一句；事情确实复杂时才分点总结。不要提“任务、指派、结果如下”等内部说法。", memberName, strings.TrimSpace(resultText))
-	summaryTask, terr := h.Queries.CreateChatRoomTask(ctx, db.CreateChatRoomTaskParams{
-		ID:               dbid.NewV7(),
-		RoomID:           room.ID,
-		RootTaskID:       fresh.RootTaskID,
-		ParentTaskID:     fresh.ID,
-		OwnerAgentID:     room.LeadAgentID,
-		Kind:             "summary",
-		State:            "queued",
-		Instruction:      instruction,
-		ExpectedResult:   "像群成员一样自然、简短地回复大王，必要时再汇总。",
-		TriggerMessageID: fresh.TriggerMessageID,
-		RequestedByType:  "system",
-	})
-	if terr != nil {
-		slog.Warn("chat room: create lead summary task failed", "room_id", uuidToString(room.ID), "error", terr)
-		return
-	}
-	if _, eerr := h.enqueueRoomTask(ctx, room, summaryTask); eerr != nil {
-		slog.Warn("chat room: enqueue lead summary task failed", "room_id", uuidToString(room.ID), "error", eerr)
-	}
+	// A lead-owned follow-up (e.g. replying to a member) stays inside the
+	// room and does not page the human.
 	h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
 		"room_id": uuidToString(room.ID),
 	})
@@ -873,6 +823,7 @@ func (h *Handler) populateChatRoomClaim(ctx context.Context, task *db.AgentTaskQ
 			AgentID: uuidToString(m.AgentID), Name: name, Role: m.Role,
 		})
 	}
+	ctxRoom.AgentName = memberNames[uuidToString(task.AgentID)]
 	// Trigger and reply-to quoted messages.
 	if roomTask.TriggerMessageID.Valid {
 		if msg, merr := h.Queries.GetChatRoomMessage(ctx, roomTask.TriggerMessageID); merr == nil {

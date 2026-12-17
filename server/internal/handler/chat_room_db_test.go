@@ -444,10 +444,18 @@ func TestChatRoomDB_AssignResultWakeLeaderAndComplete(t *testing.T) {
 	}
 	prompt := daemon.BuildPrompt(daemonTask, "claude")
 	for _, want := range []string{
-		"group chat room", "请帮我完成调研", "multica room assign", "multica room result", "multica room reply",
+		"group chat room", "请帮我完成调研", "multica room assign", "multica room reply",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("daemon room prompt missing %q:\n%s", want, prompt)
+		}
+	}
+	for _, forbidden := range []string{
+		"Current assignment", "Expected result", "Task kind", "multica room result", "room result",
+		"汇总任务", "最终结果",
+	} {
+		if strings.Contains(prompt, forbidden) {
+			t.Fatalf("daemon room prompt leaked %q:\n%s", forbidden, prompt)
 		}
 	}
 	// Room tasks must never carry a 1:1 chat_session_id (no bleed into private chat).
@@ -516,46 +524,31 @@ func TestChatRoomDB_AssignResultWakeLeaderAndComplete(t *testing.T) {
 	if count != 1 {
 		t.Fatalf("result message appears %d times, want 1", count)
 	}
-	// A summary task for the leader must be queued with the member result.
-	var summaryTaskID string
+	// 成员回复就是普通群消息：不再强制生成队长「汇总」任务或“请给最终汇总”提示词。
+	var summaryTasks int
 	if err := testPool.QueryRow(context.Background(), `
-		SELECT id FROM chat_room_task WHERE room_id = $1 AND kind = 'summary' AND owner_agent_id = $2 ORDER BY created_at DESC LIMIT 1
-	`, fx.RoomID, fx.LeadID).Scan(&summaryTaskID); err != nil {
-		t.Fatalf("lead summary task not created: %v", err)
+		SELECT count(*) FROM chat_room_task WHERE room_id = $1 AND kind = 'summary'
+	`, fx.RoomID).Scan(&summaryTasks); err != nil {
+		t.Fatalf("count summary tasks: %v", err)
 	}
-	summaryTask := roomTaskByID(t, summaryTaskID)
-	if !strings.Contains(summaryTask.Instruction, "A1 调研结论：方案甲可行") || !summaryTask.AgentTaskID.Valid {
-		t.Fatalf("summary task = %+v", summaryTask)
+	if summaryTasks != 0 {
+		t.Fatalf("member completion created %d forced summary tasks, want 0", summaryTasks)
 	}
-
-	// Leader claims and completes the summary turn via daemon complete.
-	summaryAgentTask := claimNextRoomTask(t, runtimeID)
-	if summaryAgentTask.ChatRoom == nil || summaryAgentTask.ChatRoom.TaskKind != "summary" {
-		t.Fatalf("summary claim context = %+v", summaryAgentTask.ChatRoom)
+	var activeTasks int
+	if err := testPool.QueryRow(context.Background(), `
+		SELECT count(*) FROM chat_room_task WHERE room_id = $1 AND state IN ('queued', 'running')
+	`, fx.RoomID).Scan(&activeTasks); err != nil {
+		t.Fatalf("count active tasks: %v", err)
 	}
-	if !strings.Contains(summaryAgentTask.ChatRoom.Instruction, "A1 调研结论：方案甲可行") {
-		t.Fatalf("summary prompt missing member result: %q", summaryAgentTask.ChatRoom.Instruction)
+	if activeTasks != 0 {
+		t.Fatalf("member completion left %d active tasks, want 0", activeTasks)
 	}
-	startRoomAgentTask(t, summaryAgentTask.ID)
-	completeRoomAgentTask(t, summaryAgentTask.ID, "最终汇总：采用方案甲", "sess-lead-sum")
-	foundFinal := false
-	for _, m := range roomMessages(t, fx.RoomID) {
-		if strings.Contains(m.Content, "最终汇总：采用方案甲") {
-			foundFinal = true
-		}
-	}
-	if !foundFinal {
-		t.Fatalf("final summary message not written to room: %+v", roomMessages(t, fx.RoomID))
-	}
-	// The final summary must emit exactly one human-facing notification.
+	// 最后一条成员回复结束后给大王发一次完成通知。
 	notesMu.Lock()
-	if len(notifications) == 0 {
-		notesMu.Unlock()
-		t.Fatal("final summary notification was not published")
-	}
 	if len(notifications) != 1 {
+		got := len(notifications)
 		notesMu.Unlock()
-		t.Fatalf("expected exactly 1 notification, got %d", len(notifications))
+		t.Fatalf("expected exactly 1 completion notification, got %d", got)
 	}
 	payload, _ := notifications[0].Payload.(map[string]any)
 	notesMu.Unlock()

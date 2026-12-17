@@ -322,7 +322,7 @@ describe("ChatRoomView", () => {
     expect(screen.getAllByText("派发次数已达上限，是否继续？").length).toBeGreaterThan(0);
     // Main surface is a normal message stream: no task strip, queue card or
     // reassign controls. A running task shows as a light chat bubble instead.
-    expect(screen.queryByRole("region", { name: "进行中的任务" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "正在处理" })).not.toBeInTheDocument();
     expect(screen.queryByLabelText("停止该任务")).not.toBeInTheDocument();
     expect(screen.queryByLabelText("任务操作")).not.toBeInTheDocument();
     expect(screen.getAllByTestId("avatar-agent-agent-lead").length).toBeGreaterThan(0);
@@ -345,20 +345,20 @@ describe("ChatRoomView", () => {
     expect(screen.getByRole("menuitem", { name: "群共享记忆" })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: "群聊设置" })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: "关联项目" })).toBeInTheDocument();
-    expect(screen.getByRole("menuitem", { name: "进行中的任务" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "正在处理" })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: "删除群聊" })).toBeInTheDocument();
-    clickMenuItem("停止全部任务");
+    clickMenuItem("全部停止");
     await waitFor(() => expect(mocks.stopAll).toHaveBeenCalled());
 
     // Stop + reassign + task details are tucked into the ⋯ menu dialog.
     openRoomMenu();
-    clickMenuItem("进行中的任务");
+    clickMenuItem("正在处理");
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText("整理需求")).toBeInTheDocument();
     expect(within(dialog).getAllByText("等待确认").length).toBeGreaterThan(0);
-    fireEvent.click(within(dialog).getAllByRole("button", { name: "停止任务" })[0]!);
+    fireEvent.click(within(dialog).getAllByRole("button", { name: "停止" })[0]!);
     await waitFor(() => expect(mocks.stop).toHaveBeenCalledWith("task-1"));
-    const reassignSelect = within(dialog).getByRole("combobox", { name: "任务操作" });
+    const reassignSelect = within(dialog).getByRole("combobox", { name: "操作" });
     fireEvent.change(reassignSelect, { target: { value: "agent-lead" } });
     await waitFor(() =>
       expect(mocks.reassign).toHaveBeenCalledWith({ taskId: "task-1", agentId: "agent-lead" }),
@@ -727,7 +727,32 @@ describe("ChatRoomView", () => {
     expect(within(live).getByText("队长甲")).toBeInTheDocument();
     expect(within(live).getAllByText("思考中").length).toBeGreaterThan(0);
     expect(within(live).getByText(/· /)).toBeInTheDocument();
-    expect(screen.queryByRole("region", { name: "进行中的任务" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "正在处理" })).not.toBeInTheDocument();
+  });
+
+  it("renders persisted room messages as rich markdown without raw syntax", async () => {
+    state.messages = [
+      {
+        id: "md-1",
+        room_id: "room-1",
+        sequence: 1,
+        sender_type: "agent",
+        sender_id: "agent-lead",
+        content:
+          "## 方案概要\n\n**重点结论**\n\n- 第一项\n- 第二项\n\n| 模块 | 落点 |\n| --- | --- |\n| 签到 | 门票列表 |\n\n```\nconst answer = 42;\n```",
+        message_kind: "message",
+        created_at: NOW,
+      },
+    ];
+    renderRoom();
+    await screen.findByText("产品小队");
+
+    expect(screen.queryByText("**重点结论**")).not.toBeInTheDocument();
+    expect(document.body.textContent).not.toContain("| --- |");
+    expect(screen.getByRole("heading", { name: "方案概要" })).toBeInTheDocument();
+    expect(screen.getByText("重点结论").tagName).toBe("STRONG");
+    expect(document.querySelector("table")).not.toBeNull();
+    expect(document.querySelector("pre")).not.toBeNull();
   });
 
   it("shows a light queued hint in chat and keeps wait details in the ⋯ task dialog", async () => {
@@ -758,10 +783,10 @@ describe("ChatRoomView", () => {
 
     expect(screen.getByText("正在处理上一条，稍后回复…")).toBeInTheDocument();
     expect(screen.queryByText(waitReason)).not.toBeInTheDocument();
-    expect(screen.queryByRole("region", { name: "进行中的任务" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "正在处理" })).not.toBeInTheDocument();
 
     openRoomMenu();
-    clickMenuItem("进行中的任务");
+    clickMenuItem("正在处理");
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText(waitReason)).toBeInTheDocument();
     expect(within(dialog).getByText("再回答一次")).toBeInTheDocument();

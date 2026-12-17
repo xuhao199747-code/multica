@@ -323,7 +323,7 @@
   "room": {
     "new_group_chat": "新しいグループチャット",
     "list": {
-      "running": "タスク実行中",
+      "running": "返信中",
       "pending_approvals_other": "承認待ち {{count}} 件",
       "unread_other": "未読メッセージ {{count}} 件",
       "no_messages": "メッセージはまだありません",
@@ -443,15 +443,15 @@
     "tasks": {
       "paused": "確認待ち",
       "queued": "待機中",
-      "running": "実行中",
+      "running": "返信中",
       "stop_aria": "このタスクを停止",
       "stop_failed": "タスクの停止に失敗しました",
       "reassign_success": "{{name}} に再割り当てしました",
       "reassign_failed": "再割り当てに失敗しました",
-      "heading": "実行中のタスク",
-      "more_aria": "タスク操作",
-      "reassign_to": "{{name}} に再割り当て",
-      "stop": "タスクを停止",
+      "heading": "対応中",
+      "more_aria": "操作",
+      "reassign_to": "{{name}} に引き継ぐ",
+      "stop": "停止",
       "queued_hint": "前のメッセージを処理中です。少々お待ちください…"
     },
     "messages": {
@@ -480,7 +480,7 @@
       "settings": "グループ設定",
       "project": "紐づくプロジェクト",
       "delete": "グループチャットを削除",
-      "stop_all": "すべてのタスクを停止"
+      "stop_all": "すべて停止"
     },
     "badge": "グループチャット"
   }

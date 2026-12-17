@@ -71,6 +71,7 @@ import {
   useUpdateChatRoom,
 } from "@multica/core/chat/rooms";
 import { ActorAvatar } from "../../common/actor-avatar";
+import { RichContent } from "../../rich-content";
 import { ChatRoomAvatar } from "./chat-room-avatar";
 import { LiveTaskMessageRow } from "./chat-message-list";
 import { BreadcrumbHeader } from "../../layout/breadcrumb-header";
@@ -1380,8 +1381,13 @@ function RoomMessageRow({
           <span className="font-medium text-foreground/80">{sender}</span>
           <span>{timeLabel(message.created_at, locale)}</span>
         </div>
-        <div className="max-w-[80%] whitespace-pre-wrap break-words rounded-2xl bg-muted px-3.5 py-2 text-body">
-          {message.content}
+        <div className="min-w-0 max-w-[80%] rounded-2xl bg-muted px-3.5 py-2 text-body">
+          <RichContent
+            content={message.content}
+            density="compact"
+            phase="settled"
+            className="leading-relaxed"
+          />
         </div>
       </div>
     );
@@ -1405,8 +1411,13 @@ function RoomMessageRow({
           )}
           <span>{timeLabel(message.created_at, locale)}</span>
         </div>
-        <div className="max-w-[80%] whitespace-pre-wrap break-words rounded-2xl border border-surface-border bg-surface-raised px-3.5 py-2 text-body">
-          {message.content}
+        <div className="min-w-0 max-w-[80%] rounded-2xl border border-surface-border bg-surface-raised px-3.5 py-2 text-body">
+          <RichContent
+            content={message.content}
+            density="compact"
+            phase="settled"
+            className="leading-relaxed"
+          />
         </div>
       </div>
     </div>

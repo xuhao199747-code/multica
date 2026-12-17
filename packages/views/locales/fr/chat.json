@@ -328,7 +328,7 @@
   "room": {
     "new_group_chat": "Nouvelle discussion de groupe",
     "list": {
-      "running": "Tâche en cours",
+      "running": "Réponse en cours",
       "pending_approvals_one": "{{count}} approbation en attente",
       "pending_approvals_other": "{{count}} approbations en attente",
       "unread_one": "{{count}} message non lu",
@@ -451,15 +451,15 @@
     "tasks": {
       "paused": "En attente de confirmation",
       "queued": "En file",
-      "running": "En cours",
+      "running": "Réponse en cours",
       "stop_aria": "Arrêter cette tâche",
       "stop_failed": "Impossible d'arrêter la tâche",
       "reassign_success": "Réassigné à {{name}}",
       "reassign_failed": "Impossible de réassigner",
-      "heading": "Tâches actives",
-      "more_aria": "Actions de la tâche",
-      "reassign_to": "Réassigner à {{name}}",
-      "stop": "Arrêter la tâche",
+      "heading": "En cours",
+      "more_aria": "Actions",
+      "reassign_to": "Confier à {{name}}",
+      "stop": "Arrêter",
       "queued_hint": "Je traite le message précédent, je te réponds tout de suite…"
     },
     "messages": {
@@ -488,7 +488,7 @@
       "settings": "Paramètres du groupe",
       "project": "Projet lié",
       "delete": "Supprimer la discussion de groupe",
-      "stop_all": "Arrêter toutes les tâches"
+      "stop_all": "Tout arrêter"
     },
     "badge": "Discussion de groupe"
   }

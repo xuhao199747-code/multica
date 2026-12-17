@@ -64,10 +64,11 @@ func TestChatRoomGuardrailDefaultsMatchApprovedSpec(t *testing.T) {
 func TestLegacyChatRoomPromptUsesNaturalChatToneWithoutTaskMetadata(t *testing.T) {
 	room := db.ChatRoom{Title: "交付小队", Instructions: "回答简洁", CreatorID: parseUUID(testUserID), LeadAgentID: parseUUID(testUserID)}
 	ctxRoom := &ChatRoomRunContext{
-		RoomID:   "room-1",
-		Title:    "交付小队",
-		Role:     "leader",
-		IsLeader: true,
+		RoomID:    "room-1",
+		AgentName: "山本",
+		Title:     "交付小队",
+		Role:      "leader",
+		IsLeader:  true,
 		Members: []ChatRoomMemberView{
 			{AgentID: "lead-1", Name: "山本", Role: "leader"},
 			{AgentID: "a1", Name: "成员甲", Role: "member"},
@@ -79,12 +80,12 @@ func TestLegacyChatRoomPromptUsesNaturalChatToneWithoutTaskMetadata(t *testing.T
 	}
 	rt := db.ChatRoomTask{Instruction: "你们好", ExpectedResult: "简短回应"}
 	out := buildLegacyChatRoomPrompt(room, ctxRoom, rt)
-	for _, want := range []string{"群聊", "自动发送到群里", "自然、简短", "你们好", "简短回应", "大王偏好中文"} {
+	for _, want := range []string{"群聊", "自动发送到群里", "自然、简短", "你是群里的「山本」", "你们好", "大王偏好中文"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("legacy room prompt missing %q\n--- output ---\n%s", want, out)
 		}
 	}
-	for _, forbidden := range []string{"当前任务：", "期望结果：", "Current assignment", "Expected result", "multica room assign"} {
+	for _, forbidden := range []string{"当前任务：", "期望结果：", "简短回应", "Current assignment", "Expected result", "multica room assign", "room result", "汇总任务", "最终结果"} {
 		if strings.Contains(out, forbidden) {
 			t.Errorf("legacy room prompt leaked %q\n--- output ---\n%s", forbidden, out)
 		}

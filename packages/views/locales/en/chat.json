@@ -328,7 +328,7 @@
   "room": {
     "new_group_chat": "New group chat",
     "list": {
-      "running": "Task running",
+      "running": "Replying",
       "pending_approvals_one": "{{count}} pending approval",
       "pending_approvals_other": "{{count}} pending approvals",
       "unread_one": "{{count}} unread message",
@@ -451,15 +451,15 @@
     "tasks": {
       "paused": "Waiting for confirmation",
       "queued": "Queued",
-      "running": "Running",
+      "running": "Replying",
       "stop_aria": "Stop this task",
       "stop_failed": "Failed to stop task",
       "reassign_success": "Reassigned to {{name}}",
       "reassign_failed": "Failed to reassign",
-      "heading": "Active tasks",
-      "more_aria": "Task actions",
-      "reassign_to": "Reassign to {{name}}",
-      "stop": "Stop task",
+      "heading": "In progress",
+      "more_aria": "Actions",
+      "reassign_to": "Hand off to {{name}}",
+      "stop": "Stop",
       "queued_hint": "Handling the previous message — I'll reply shortly…"
     },
     "messages": {
@@ -488,7 +488,7 @@
       "settings": "Group settings",
       "project": "Linked project",
       "delete": "Delete group chat",
-      "stop_all": "Stop all tasks"
+      "stop_all": "Stop all"
     },
     "badge": "Group chat"
   }

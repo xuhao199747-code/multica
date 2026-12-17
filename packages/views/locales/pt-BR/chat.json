@@ -328,7 +328,7 @@
   "room": {
     "new_group_chat": "Novo chat em grupo",
     "list": {
-      "running": "Tarefa em execução",
+      "running": "Respondendo",
       "pending_approvals_one": "{{count}} aprovação pendente",
       "pending_approvals_other": "{{count}} aprovações pendentes",
       "unread_one": "{{count}} mensagem não lida",
@@ -451,15 +451,15 @@
     "tasks": {
       "paused": "Aguardando confirmação",
       "queued": "Na fila",
-      "running": "Em execução",
+      "running": "Respondendo",
       "stop_aria": "Parar esta tarefa",
       "stop_failed": "Não foi possível parar a tarefa",
       "reassign_success": "Reatribuído para {{name}}",
       "reassign_failed": "Não foi possível reatribuir",
-      "heading": "Tarefas ativas",
-      "more_aria": "Ações da tarefa",
-      "reassign_to": "Reatribuir para {{name}}",
-      "stop": "Parar tarefa",
+      "heading": "Em andamento",
+      "more_aria": "Ações",
+      "reassign_to": "Passar para {{name}}",
+      "stop": "Parar",
       "queued_hint": "Processando a mensagem anterior, já te respondo…"
     },
     "messages": {
@@ -488,7 +488,7 @@
       "settings": "Configurações do grupo",
       "project": "Projeto vinculado",
       "delete": "Excluir chat em grupo",
-      "stop_all": "Parar todas as tarefas"
+      "stop_all": "Parar tudo"
     },
     "badge": "Chat em grupo"
   }
