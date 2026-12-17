@@ -239,17 +239,15 @@ export function ChatModelPicker({
     ? levelLabel(draggedLevel.value, draggedLevel.label)
     : effortLabel || t(($) => $.model_picker.effort_default);
 
-  // The rail is inset 0.375rem (px-1.5) on both ends; map a pointer's clientX
-  // to the nearest discrete level so the slider can be dragged like Codex.
+  // Map a pointer's clientX across the rail to the nearest discrete level so
+  // the slider can be dragged from any point (including the thumb).
   const levelIndexFromPointer = (clientX: number) => {
     if (levels.length === 0) return null;
     const el = sliderRef.current;
     if (!el) return null;
     const rect = el.getBoundingClientRect();
-    const inset = 6;
-    const usable = rect.width - inset * 2;
-    if (usable <= 0) return 0;
-    const ratio = Math.min(1, Math.max(0, (clientX - rect.left - inset) / usable));
+    if (rect.width <= 0) return 0;
+    const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
     if (levels.length <= 1) return 0;
     return Math.round(ratio * (levels.length - 1));
   };
@@ -297,9 +295,9 @@ export function ChatModelPicker({
   // Circular controls are sliders/radios (allowed shape exceptions); keep the
   // classes out of JSX attributes so the round-control lint sees intent.
   const effortStopClass =
-    "absolute top-1/2 z-10 flex h-6 w-6 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+    "absolute top-1/2 z-10 flex h-8 w-8 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
   const effortAutoClass = cn(
-    "flex h-6 w-6 shrink-0 items-center justify-center rounded-full border text-body leading-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+    "flex h-8 w-8 shrink-0 items-center justify-center rounded-full border text-title-sm leading-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
     isAutoEffort && dragIndex === null
       ? "border-brand bg-brand/10 text-brand"
       : "border-border text-muted-foreground hover:bg-accent hover:text-foreground",
@@ -382,37 +380,36 @@ export function ChatModelPicker({
                     ref={sliderRef}
                     role="radiogroup"
                     aria-label={t(($) => $.model_picker.effort_label)}
-                    className="relative h-6 flex-1 cursor-pointer touch-none select-none"
+                    className="relative mx-2 h-8 flex-1 cursor-pointer touch-none select-none"
                     onPointerDown={startEffortDrag}
                     onPointerMove={moveEffortDrag}
                     onPointerUp={finishEffortDrag}
                     onPointerCancel={cancelEffortDrag}
                   >
-                    <div className="absolute top-1/2 right-1.5 left-1.5 h-1 -translate-y-1/2 rounded-full bg-muted" />
+                    <div className="absolute inset-0 rounded-full bg-muted" />
                     {displayIndex >= 0 && (
                       <div
                         className={cn(
-                          "absolute top-1/2 left-1.5 h-1 -translate-y-1/2 rounded-full bg-brand",
+                          "absolute inset-y-0 left-0 rounded-full bg-brand",
                           dragIndex === null &&
                             "transition-[width] duration-150 motion-reduce:transition-none",
                         )}
                         style={{
-                          width: `calc((100% - 0.75rem) * ${
+                          width: `${
                             levels.length <= 1
-                              ? 1
-                              : displayIndex / (levels.length - 1)
-                          })`,
+                              ? 100
+                              : (displayIndex / (levels.length - 1)) * 100
+                          }%`,
                         }}
                       />
                     )}
                     {levels.map((level, index) => {
                       const checked = level.value === effectiveThinking;
                       const visualActive = displayIndex === index;
-                      const ratio =
+                      const left =
                         levels.length <= 1
-                          ? 0.5
-                          : index / (levels.length - 1);
-                      const left = `calc(0.375rem + (100% - 0.75rem) * ${ratio})`;
+                          ? 50
+                          : (index / (levels.length - 1)) * 100;
                       const inFill = displayIndex >= 0 && index <= displayIndex;
                       const label = levelLabel(level.value, level.label);
                       return (
@@ -428,14 +425,14 @@ export function ChatModelPicker({
                             void selectEffort(level.value);
                           }}
                           className={effortStopClass}
-                          style={{ left }}
+                          style={{ left: `${left}%` }}
                         >
                           {visualActive ? (
-                            <span className="h-3.5 w-3.5 rounded-full border-2 border-brand bg-background" />
+                            <span className="h-5 w-5 rounded-full border-2 border-brand bg-background" />
                           ) : (
                             <span
                               className={cn(
-                                "h-1 w-1 rounded-full transition-colors",
+                                "h-1.5 w-1.5 rounded-full transition-colors",
                                 inFill
                                   ? "bg-brand-foreground/70"
                                   : "bg-muted-foreground/40",
