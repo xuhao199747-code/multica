@@ -439,8 +439,10 @@ func isRoomCalloutPrefixCue(r rune) bool {
 
 func isRoomCalloutSuffixCue(r rune) bool {
 	switch r {
-	case '你', '请', '来', '帮', '看', '处', '负', '说', '出', '报', '交', '跟',
-		'做', '搞', '回', '答', '集', '上', '先', '下':
+	// Only direct address / roll-call starters count. Task verbs such as
+	// "负责/处理/跟进" are ordinary prose ("市丸银负责接单") and must not wake
+	// a member accidentally.
+	case '你', '请', '来', '帮', '看', '说', '出', '报', '回', '答', '集':
 		return true
 	}
 	return false

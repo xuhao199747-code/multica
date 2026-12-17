@@ -132,6 +132,7 @@ func TestMatchRoomMentionsSupportsFullNameAndShortAlias(t *testing.T) {
 	infos := []roomMemberInfo{
 		testRoomMemberInfo("11111111-1111-1111-1111-111111111111", "冬狮郎-研发", "", ""),
 		testRoomMemberInfo("22222222-2222-2222-2222-222222222222", "白哉-设计", "", ""),
+		testRoomMemberInfo("44444444-4444-4444-4444-444444444444", "市丸银-接单", "", ""),
 	}
 	for _, content := range []string{"@冬狮郎 你来看下", "@冬狮郎-研发 你来看下"} {
 		targets, all := matchRoomMentions(content, infos)
@@ -162,9 +163,10 @@ func TestMatchRoomPlainNameCalloutsConservative(t *testing.T) {
 	}{
 		{"冬狮郎、白哉出来报到", "冬狮郎-研发,白哉-设计"},
 		{"冬狮郎，你来看下这个问题", "冬狮郎-研发"},
-		{"让冬狮郎处理一下", "冬狮郎-研发"},
+		{"让冬狮郎来看看", "冬狮郎-研发"},
 		{"这件事冬狮郎已经做过了", ""},
 		{"团队里白哉做得很好", ""},
+		{"市丸银负责接单和跟进，白哉负责设计", ""},
 		{"@冬狮郎 你来看下", ""},
 	}
 	for _, tc := range cases {
