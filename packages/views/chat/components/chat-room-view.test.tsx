@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "@multica/core/i18n/react";
 import { setApiInstance, type ApiClient } from "@multica/core/api";
+import { createChatStore, registerChatStore, useChatStore } from "@multica/core/chat";
 import { chatKeys } from "@multica/core/chat/queries";
 import type {
   Agent,
@@ -15,6 +16,16 @@ import zhChat from "../../locales/zh-Hans/chat.json";
 import zhCommon from "../../locales/zh-Hans/common.json";
 
 const TEST_RESOURCES = { "zh-Hans": { chat: zhChat, common: zhCommon } };
+const draftMemory = new Map<string, string>();
+registerChatStore(
+  createChatStore({
+    storage: {
+      getItem: (k) => draftMemory.get(k) ?? null,
+      setItem: (k, v) => void draftMemory.set(k, v),
+      removeItem: (k) => void draftMemory.delete(k),
+    },
+  }),
+);
 const squad = {
   id: "squad-1",
   workspace_id: "ws-1",
@@ -33,9 +44,13 @@ const squad = {
 const toastError = vi.hoisted(() => vi.fn());
 const toastSuccess = vi.hoisted(() => vi.fn());
 const markRead = vi.hoisted(() => vi.fn());
+const copyTextMock = vi.hoisted(() => vi.fn(async () => true));
+const uploadFileMock = vi.hoisted(() => vi.fn());
+const listOlderMessagesMock = vi.hoisted(() => vi.fn());
 const state = vi.hoisted(() => ({
   room: null as ChatRoom | null,
   messages: [] as ChatRoomMessage[],
+  hasMore: false,
   memories: [] as { id: string; room_id: string; text: string; origin: string; protected: boolean; version: number; created_at: string; updated_at: string }[],
   limit: 32,
   maxChars: 500,
@@ -70,6 +85,10 @@ vi.mock("sonner", () => ({
   toast: { error: toastError, success: toastSuccess },
 }));
 
+vi.mock("@multica/ui/lib/clipboard", () => ({
+  copyText: copyTextMock,
+}));
+
 vi.mock("../../common/actor-avatar", () => ({
   ActorAvatar: ({
     actorType,
@@ -94,7 +113,11 @@ vi.mock("@multica/core/chat/rooms", () => ({
   chatRoomDetailOptions: () => ({ queryKey: ["test-room"], queryFn: async () => state.room }),
   chatRoomMessagesOptions: () => ({
     queryKey: ["test-messages"],
-    queryFn: async () => ({ messages: state.messages, next_sequence: state.nextSequence }),
+    queryFn: async () => ({
+      messages: state.messages,
+      next_sequence: state.nextSequence,
+      has_more: state.hasMore,
+    }),
   }),
   chatRoomMemoriesOptions: () => ({
     queryKey: ["test-memories"],
@@ -143,6 +166,7 @@ function makeRoom(overrides: Partial<ChatRoom> = {}): ChatRoom {
     title: "产品小队",
     instructions: "",
     status: "active",
+    pinned: false,
     next_sequence: 10,
     last_read_sequence: 10,
     unread_count: 0,
@@ -198,14 +222,32 @@ function clickMenuItem(name: string) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  draftMemory.clear();
+  useChatStore.getState().clearInputDraft("room:room-1");
   state.room = makeRoom();
   state.messages = [];
+  state.hasMore = false;
   state.memories = [];
   state.limit = 32;
   state.maxChars = 500;
   state.nextSequence = 10;
+  copyTextMock.mockResolvedValue(true);
+  uploadFileMock.mockResolvedValue({
+    id: "att-1",
+    filename: "photo.png",
+    content_type: "image/png",
+    size_bytes: 4,
+    url: "https://cdn.example.com/photo.png",
+    download_url: "/api/attachments/att-1/download",
+    markdown_url: "/api/attachments/att-1/download",
+  });
+  listOlderMessagesMock.mockResolvedValue({ messages: [], next_sequence: 10, has_more: false });
   listTaskMessages.mockResolvedValue([]);
-  setApiInstance({ listTaskMessages } as unknown as ApiClient);
+  setApiInstance({
+    listTaskMessages,
+    uploadFile: uploadFileMock,
+    listChatRoomMessages: listOlderMessagesMock,
+  } as unknown as ApiClient);
   for (const fn of Object.values(mocks)) fn.mockResolvedValue(undefined);
 });
 
@@ -389,7 +431,13 @@ describe("ChatRoomView", () => {
 
     fireEvent.change(textarea, { target: { value: "@成员乙 请看下接口" } });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
-    await waitFor(() => expect(mocks.send).toHaveBeenCalledWith("@成员乙 请看下接口"));
+    await waitFor(() =>
+      expect(mocks.send).toHaveBeenCalledWith({
+        content: "@成员乙 请看下接口",
+        replyToMessageId: undefined,
+        attachmentIds: undefined,
+      }),
+    );
 
     // Typing "@" opens the picker and Escape closes it.
     fireEvent.change(textarea, { target: { value: "hello @" } });
@@ -790,5 +838,155 @@ describe("ChatRoomView", () => {
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText(waitReason)).toBeInTheDocument();
     expect(within(dialog).getByText("再回答一次")).toBeInTheDocument();
+  });
+
+  it("persists room drafts per room across remounts and clears them after send", async () => {
+    const first = renderRoom();
+    await screen.findByText("产品小队");
+    const textarea = screen.getByLabelText("群聊消息输入框") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "未发送的草稿" } });
+    expect(useChatStore.getState().inputDrafts["room:room-1"]).toBe("未发送的草稿");
+    first.unmount();
+
+    // A fresh mount (refresh/navigation) restores the same room's draft.
+    const second = renderRoom();
+    await screen.findByText("产品小队");
+    expect(
+      (screen.getByLabelText("群聊消息输入框") as HTMLTextAreaElement).value,
+    ).toBe("未发送的草稿");
+
+    // Another room gets its own empty slot.
+    second.unmount();
+    renderRoom({ roomId: "room-2" });
+    await screen.findByText("产品小队");
+    expect(
+      (screen.getByLabelText("群聊消息输入框") as HTMLTextAreaElement).value,
+    ).toBe("");
+  });
+
+  it("clears the persisted draft after a successful send", async () => {
+    renderRoom();
+    await screen.findByText("产品小队");
+    const textarea = screen.getByLabelText("群聊消息输入框") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "发出去的草稿" } });
+    mocks.send.mockResolvedValueOnce({});
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await waitFor(() => expect(mocks.send).toHaveBeenCalled());
+    expect(useChatStore.getState().inputDrafts["room:room-1"]).toBeUndefined();
+  });
+
+  it("uploads pasted attachments and sends their ids", async () => {
+    renderRoom();
+    await screen.findByText("产品小队");
+    const textarea = screen.getByLabelText("群聊消息输入框") as HTMLTextAreaElement;
+    const file = new File(["data"], "photo.png", { type: "image/png" });
+    fireEvent.paste(textarea, { clipboardData: { files: [file], items: [] } });
+    await waitFor(() => expect(uploadFileMock).toHaveBeenCalledTimes(1));
+    expect(uploadFileMock.mock.calls[0]?.[0]).toBe(file);
+    // No chat_session_id context for room uploads: they stay room-scoped and
+    // are bound to the group message on send.
+    expect(uploadFileMock.mock.calls[0]?.[1]).toEqual({
+      issueId: undefined,
+      commentId: undefined,
+      chatSessionId: undefined,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await waitFor(() =>
+      expect(mocks.send).toHaveBeenCalledWith({
+        content: "",
+        replyToMessageId: undefined,
+        attachmentIds: ["att-1"],
+      }),
+    );
+  });
+
+  it("renders attachment cards and quoted replies, and sends reply_to_message_id", async () => {
+    state.messages = [
+      {
+        id: "m1",
+        room_id: "room-1",
+        sequence: 1,
+        sender_type: "agent",
+        sender_id: "agent-lead",
+        content: "原消息内容",
+        message_kind: "message",
+        created_at: NOW,
+      },
+      {
+        id: "m2",
+        room_id: "room-1",
+        sequence: 2,
+        sender_type: "member",
+        sender_id: "user-1",
+        content: "",
+        reply_to_message_id: "m1",
+        message_kind: "message",
+        attachments: [
+          {
+            id: "att-m2",
+            filename: "截图.png",
+            content_type: "image/png",
+            size_bytes: 12,
+            url: "https://cdn.example.com/shot.png",
+            download_url: "/api/attachments/att-m2/download",
+            markdown_url: "/api/attachments/att-m2/download",
+          } as never,
+        ],
+        created_at: NOW,
+      },
+    ];
+    renderRoom();
+    await screen.findByText("产品小队");
+    expect(
+      within(screen.getByTestId("room-message-m1")).getByText("原消息内容"),
+    ).toBeInTheDocument();
+    const quoted = screen.getByTestId("room-message-m2").querySelector('[data-testid="room-quoted-message"]');
+    expect(quoted?.textContent).toContain("原消息内容");
+
+    const firstRow = screen.getByTestId("room-message-m1");
+    fireEvent.click(within(firstRow).getByRole("button", { name: "回复" }));
+    expect(screen.getByTestId("room-reply-preview").textContent).toContain("原消息内容");
+    const textarea = screen.getByLabelText("群聊消息输入框") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "引用回复" } });
+    mocks.send.mockResolvedValueOnce({});
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await waitFor(() =>
+      expect(mocks.send).toHaveBeenCalledWith({
+        content: "引用回复",
+        replyToMessageId: "m1",
+        attachmentIds: undefined,
+      }),
+    );
+  });
+
+  it("copies a message and loads older history pages", async () => {
+    state.messages = [
+      { id: "m6", room_id: "room-1", sequence: 6, sender_type: "agent", sender_id: "agent-lead", content: "较新消息", message_kind: "message", created_at: NOW },
+      { id: "m7", room_id: "room-1", sequence: 7, sender_type: "member", sender_id: "user-1", content: "最新消息", message_kind: "message", created_at: NOW },
+    ];
+    state.hasMore = true;
+    listOlderMessagesMock.mockResolvedValueOnce({
+      messages: [
+        { id: "m5", room_id: "room-1", sequence: 5, sender_type: "agent", sender_id: "agent-lead", content: "更早的消息", message_kind: "message", created_at: NOW },
+      ],
+      next_sequence: 10,
+      has_more: true,
+    });
+    renderRoom();
+    await screen.findByText("产品小队");
+
+    const row = screen.getByTestId("room-message-m7");
+    fireEvent.click(within(row).getByRole("button", { name: "复制" }));
+    await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith("最新消息"));
+    expect(toastSuccess).toHaveBeenCalledWith("已复制");
+
+    fireEvent.click(screen.getByRole("button", { name: "加载更早消息" }));
+    await waitFor(() =>
+      expect(listOlderMessagesMock).toHaveBeenCalledWith("room-1", {
+        before_sequence: 6,
+        limit: 50,
+      }),
+    );
+    expect(await screen.findByText("更早的消息")).toBeInTheDocument();
   });
 });

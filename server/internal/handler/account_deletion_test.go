@@ -780,6 +780,69 @@ func TestAccountDeletionRetriesChatFilesUntilStorageConfirms(t *testing.T) {
 	}
 }
 
+// Group-chat attachments follow the same durable cleanup as 1:1 chat files:
+// deleting the account removes the rows and records their stored objects as
+// pending, so a storage failure retries instead of orphaning the objects.
+func TestAccountDeletionRetriesRoomChatFilesUntilStorageConfirms(t *testing.T) {
+	ctx := context.Background()
+	store := &flakyObjectStorage{failures: 1}
+	h := *testHandler
+	h.Storage = store
+
+	userID, _ := newDeletionTestUser(t, "")
+	ws := dbfx.Workspace(t, "Room files", "account-deletion-room-files-"+uuid.NewString()[:8])
+	dbfx.Member(t, ws, userID, "member")
+	roomID := dbfx.Insert(t, "chat_room", testutil.Cols{
+		"workspace_id": ws, "creator_id": userID, "lead_agent_id": uuid.NewString(), "title": "Deletion room",
+	})
+	msgID := dbfx.Insert(t, "chat_room_message", testutil.Cols{
+		"room_id": roomID, "sequence": 1, "sender_type": "member", "sender_id": userID, "content": "room file",
+	})
+	dbfx.Cleanup(t, `DELETE FROM chat_room_message_attachment WHERE room_id = $1`, roomID)
+	dbfx.Cleanup(t, `DELETE FROM chat_room_message WHERE room_id = $1`, roomID)
+	dbfx.Cleanup(t, `DELETE FROM chat_room WHERE id = $1`, roomID)
+
+	attID := uuid.Must(uuid.NewV7()).String()
+	fileKey := "workspaces/" + ws + "/" + attID + ".pdf"
+	dbfx.Insert(t, "attachment", testutil.Cols{
+		"id": attID, "workspace_id": ws, "uploader_type": "member", "uploader_id": userID,
+		"filename": "room-notes.pdf", "url": "https://cdn.example.com/" + fileKey,
+		"content_type": "application/pdf", "size_bytes": 10,
+	})
+	dbfx.Exec(t, `INSERT INTO chat_room_message_attachment (message_id, attachment_id, room_id) VALUES ($1, $2, $3)`,
+		msgID, attID, roomID)
+	deletion := commitTestDeletion(t, userID, accountDeletionReport{})
+
+	h.RunAccountDeletionCleanup(ctx, deletion.ID)
+	row, _ := h.Queries.GetAccountDeletionByUser(ctx, parseUUID(userID))
+	if row.Status == "completed" || row.Step != accountDeletionStepObjects {
+		t.Fatalf("deletion = status %s step %s, want running at the objects step", row.Status, row.Step)
+	}
+	pending, err := h.Queries.GetAccountDeletionPendingObjects(ctx, deletion.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || pending[0] != fileKey {
+		t.Fatalf("pending objects = %v, want the room chat file %q", pending, fileKey)
+	}
+
+	dbfx.Exec(t, `UPDATE account_deletion SET next_attempt_at = now() WHERE id = $1`, uuidToString(deletion.ID))
+	h.RunAccountDeletionCleanup(ctx, deletion.ID)
+	row, _ = h.Queries.GetAccountDeletionByUser(ctx, parseUUID(userID))
+	if row.Status != "completed" {
+		t.Fatalf("deletion = step %s error %q, want completed", row.Step, row.LastError.String)
+	}
+	store.mu.Lock()
+	deleted := strings.Join(store.deleted, ",")
+	store.mu.Unlock()
+	if deleted != fileKey {
+		t.Fatalf("deleted objects = %q, want %q", deleted, fileKey)
+	}
+	if pending, _ := h.Queries.GetAccountDeletionPendingObjects(ctx, deletion.ID); len(pending) != 0 {
+		t.Fatalf("pending objects after a confirmed delete = %v", pending)
+	}
+}
+
 // A file whose upload commits while the cleanup is deleting its chat is
 // deleted too: the cleanup locks the chat before reading its files, so the
 // upload either lands first and is read, or is refused.

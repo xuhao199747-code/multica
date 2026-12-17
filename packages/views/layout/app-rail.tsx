@@ -21,6 +21,7 @@ import { toast } from "sonner";
 import { useChatStore } from "@multica/core/chat";
 import { useMarkAllChatSessionsRead } from "@multica/core/chat/mutations";
 import { chatSessionsOptions } from "@multica/core/chat/queries";
+import { chatRoomsOptions, useMarkAllChatRoomsRead } from "@multica/core/chat/rooms";
 import { countUnreadChatMessages } from "@multica/core/chat/unread";
 import {
   deduplicateInboxItems,
@@ -89,6 +90,10 @@ function useRailBadges(guest: boolean): Partial<Record<RailSpaceId, RailBadge>> 
     ...chatSessionsOptions(wsId ?? ""),
     enabled: !!memberWsId,
   });
+  const { data: chatRooms = [] } = useQuery({
+    ...chatRoomsOptions(wsId ?? ""),
+    enabled: !!memberWsId,
+  });
   // The session the user is reading right now must not count: its row shows 0
   // (auto mark-read is about to clear it) and a reply landing there would
   // flash a count with no matching row. "Reading" = a session is active, a
@@ -103,8 +108,8 @@ function useRailBadges(guest: boolean): Partial<Record<RailSpaceId, RailBadge>> 
       ? activeChatSessionId
       : null;
   const chatUnread = useMemo(
-    () => countUnreadChatMessages(chatSessions, viewedChatSessionId),
-    [chatSessions, viewedChatSessionId],
+    () => countUnreadChatMessages(chatSessions, viewedChatSessionId, chatRooms),
+    [chatSessions, viewedChatSessionId, chatRooms],
   );
 
   const { stuck } = useTeamAgentStatus(memberWsId);
@@ -303,11 +308,20 @@ function RailSpaceMenu({
   const markAllRead = useMarkAllInboxRead();
   const inboxUnread = useInboxUnreadCount(wsId);
   const markAllChatsRead = useMarkAllChatSessionsRead();
+  const markAllChatRoomsRead = useMarkAllChatRoomsRead();
   const { data: chatSessions = [] } = useQuery({
     ...chatSessionsOptions(wsId ?? ""),
     enabled: space === "chat" && !!wsId,
   });
+  const { data: chatRooms = [] } = useQuery({
+    ...chatRoomsOptions(wsId ?? ""),
+    enabled: space === "chat" && !!wsId,
+  });
   const unreadChatIds = chatSessions.filter((s) => (s.unread_count ?? 0) > 0).map((s) => s.id);
+  const unreadRoomIds = chatRooms
+    .filter((room) => room.status !== "archived" && (room.unread_count ?? 0) > 0)
+    .map((room) => room.id);
+  const hasUnreadChats = unreadChatIds.length > 0 || unreadRoomIds.length > 0;
   const customOrder = useRailOrderStore((s) => s.order !== null);
   const setOrder = useRailOrderStore((s) => s.setOrder);
   return (
@@ -336,15 +350,15 @@ function RailSpaceMenu({
             </DropdownMenuItem>
           </>
         )}
-        {space === "chat" && unreadChatIds.length > 0 && (
+        {space === "chat" && hasUnreadChats && (
           <>
             <DropdownMenuSeparator />
             <DropdownMenuItem
-              onClick={() =>
-                markAllChatsRead.mutate(unreadChatIds, {
-                  onError: () => toast.error(t(($) => $.rail.mark_all_read_failed)),
-                })
-              }
+              onClick={() => {
+                const onError = () => toast.error(t(($) => $.rail.mark_all_read_failed));
+                if (unreadChatIds.length > 0) markAllChatsRead.mutate(unreadChatIds, { onError });
+                if (unreadRoomIds.length > 0) markAllChatRoomsRead.mutate(unreadRoomIds, { onError });
+              }}
             >
               <CheckCheck />
               {t(($) => $.rail.mark_all_read)}

@@ -753,3 +753,45 @@ describe("ChatPage archive and session transitions", () => {
     expect(screen.getByRole("button", { name: "select-thread" })).toBeInTheDocument();
   });
 });
+
+describe("ChatPage room URL deep links", () => {
+  it("opens a ?room= deep link on load and clears any persisted 1:1 selection", () => {
+    storeRef.current = { activeSessionId: "session-old" };
+    renderPage("room=room-1");
+
+    expect(screen.getByText("chat-room-view")).toBeInTheDocument();
+    expect(mockSetActiveSession).toHaveBeenCalledWith(null);
+  });
+
+  it("writes ?room= when selecting a room and leaves the room on back", () => {
+    layout.width = FOLD_INNER_PORTRAIT;
+    const push = vi.fn();
+    const replace = vi.fn();
+    const navigation: NavigationAdapter = {
+      push,
+      replace,
+      back: vi.fn(),
+      pathname: "/acme/chat",
+      searchParams: new URLSearchParams(""),
+      hash: "",
+      getShareableUrl: (path) => path,
+    };
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <I18nProvider locale="en" resources={TEST_RESOURCES}>
+          <NavigationProvider value={navigation}>
+            <ChatPage />
+          </NavigationProvider>
+        </I18nProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "select-room" }));
+    expect(push).toHaveBeenCalledWith("/acme/chat?room=room-1");
+    expect(screen.getByText("chat-room-view")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "room-back" }));
+    expect(replace).toHaveBeenCalledWith("/acme/chat");
+    expect(screen.queryByText("chat-room-view")).not.toBeInTheDocument();
+  });
+});

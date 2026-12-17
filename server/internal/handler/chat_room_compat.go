@@ -113,12 +113,24 @@ func buildLegacyChatRoomPrompt(room db.ChatRoom, ctxRoom *ChatRoomRunContext, rt
 		b.WriteString(strings.TrimSpace(ctxRoom.Summary))
 		b.WriteString("\n")
 	}
+	hasAttachments := false
 	if len(ctxRoom.Messages) > 0 {
 		b.WriteString("\n最近群消息：\n")
 		for _, m := range ctxRoom.Messages {
 			b.WriteString(chatRoomRunContextView(m))
 			b.WriteString("\n")
+			for _, a := range m.Attachments {
+				hasAttachments = true
+				if a.ContentType != "" {
+					fmt.Fprintf(&b, "  - 附件 id=%s filename=%q content_type=%s\n", a.ID, a.Filename, a.ContentType)
+				} else {
+					fmt.Fprintf(&b, "  - 附件 id=%s filename=%q\n", a.ID, a.Filename)
+				}
+			}
 		}
+	}
+	if hasAttachments {
+		b.WriteString("附件下载：运行 `multica attachment download <id>` 把附件取到本地后再查看/读取。\n")
 	}
 	b.WriteString("\n现在需要你像群成员一样自然接话：\n")
 	b.WriteString(strings.TrimSpace(rt.Instruction))

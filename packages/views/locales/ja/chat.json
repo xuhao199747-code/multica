@@ -460,7 +460,13 @@
       "leader": "リーダー",
       "kind_assignment": "割り当て",
       "kind_reply": "返信",
-      "send_failed": "送信に失敗しました"
+      "send_failed": "送信に失敗しました",
+      "reply_action": "返信",
+      "quoted_unavailable": "引用メッセージ",
+      "system": "システム",
+      "load_older": "以前のメッセージを読み込む",
+      "load_older_loading": "読み込み中…",
+      "load_older_failed": "以前のメッセージを読み込めませんでした"
     },
     "composer": {
       "mention_aria": "@メンション選択",
@@ -469,7 +475,9 @@
       "input_aria": "グループチャットのメッセージ",
       "placeholder": "グループにメッセージ…（@なしはリーダーへ、@メンバーで特定のエージェントへ、@all で全員へ）",
       "mention_button": "メンション",
-      "send": "送信"
+      "send": "送信",
+      "reply_to": "{{name}} に返信",
+      "reply_cancel": "引用をキャンセル"
     },
     "header": {
       "rename": "グループチャット名を変更"

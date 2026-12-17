@@ -44,15 +44,30 @@ type ChatRoomMemberData struct {
 }
 
 type ChatRoomMessageData struct {
-	ID               string `json:"id"`
-	Sequence         int64  `json:"sequence"`
-	SenderType       string `json:"sender_type"`
-	SenderID         string `json:"sender_id,omitempty"`
-	SenderName       string `json:"sender_name,omitempty"`
-	Content          string `json:"content"`
-	ReplyToMessageID string `json:"reply_to_message_id,omitempty"`
-	MessageKind      string `json:"message_kind,omitempty"`
-	CreatedAt        string `json:"created_at"`
+	ID               string               `json:"id"`
+	Sequence         int64                `json:"sequence"`
+	SenderType       string               `json:"sender_type"`
+	SenderID         string               `json:"sender_id,omitempty"`
+	SenderName       string               `json:"sender_name,omitempty"`
+	Content          string               `json:"content"`
+	ReplyToMessageID string               `json:"reply_to_message_id,omitempty"`
+	MessageKind      string               `json:"message_kind,omitempty"`
+	Attachments      []ChatAttachmentMeta `json:"attachments,omitempty"`
+	CreatedAt        string               `json:"created_at"`
+}
+
+func appendRoomAttachmentLines(b *strings.Builder, indent string, atts []ChatAttachmentMeta) bool {
+	if len(atts) == 0 {
+		return false
+	}
+	for _, a := range atts {
+		if a.ContentType != "" {
+			fmt.Fprintf(b, "%s- attachment id=%s filename=%q content_type=%s\n", indent, a.ID, a.Filename, a.ContentType)
+		} else {
+			fmt.Fprintf(b, "%s- attachment id=%s filename=%q\n", indent, a.ID, a.Filename)
+		}
+	}
+	return true
 }
 
 func buildChatRoomPrompt(task Task, opts promptOpts) string {
@@ -95,10 +110,15 @@ func buildChatRoomPrompt(task Task, opts promptOpts) string {
 	// 当前谁说了什么；底层 room task / 指派 / 期望结果等只做内部记账，不进提示词。
 	b.WriteString("## 群聊里正在聊什么\n")
 	instruction := strings.TrimSpace(room.Instruction)
+	hasAttachments := false
 	if room.TriggerMessage != nil {
 		trigger := strings.TrimSpace(room.TriggerMessage.Content)
 		if trigger != "" && trigger != instruction {
 			fmt.Fprintf(&b, "%s 刚才在群里说：%s\n", senderLabel(*room.TriggerMessage), trigger)
+		}
+		if len(room.TriggerMessage.Attachments) > 0 {
+			b.WriteString("这则消息带有附件（用 `multica attachment download <id>` 下载到本地后查看，图片可直接看，文件可读取）：\n")
+			hasAttachments = appendRoomAttachmentLines(&b, "  ", room.TriggerMessage.Attachments) || hasAttachments
 		}
 	}
 	if instruction != "" {
@@ -110,6 +130,12 @@ func buildChatRoomPrompt(task Task, opts promptOpts) string {
 	}
 	if room.ReplyToMessage != nil {
 		fmt.Fprintf(&b, "你是在回应 %s 刚才说的：%s\n", senderLabel(*room.ReplyToMessage), room.ReplyToMessage.Content)
+		if len(room.ReplyToMessage.Attachments) > 0 {
+			hasAttachments = appendRoomAttachmentLines(&b, "  ", room.ReplyToMessage.Attachments) || hasAttachments
+		}
+	}
+	if hasAttachments {
+		b.WriteString("附件下载：运行 `multica attachment download <id>` 将附件取到本地；图片可以直接查看，文档请先读取再回答。\n")
 	}
 	b.WriteString("\n")
 
@@ -174,6 +200,9 @@ func buildChatRoomPrompt(task Task, opts promptOpts) string {
 	} else {
 		for _, m := range room.Messages {
 			fmt.Fprintf(&b, "#%d [%s] %s: %s\n", m.Sequence, m.MessageKind, senderLabel(m), m.Content)
+			if len(m.Attachments) > 0 {
+				appendRoomAttachmentLines(&b, "  ", m.Attachments)
+			}
 		}
 	}
 	b.WriteString("\nProject context / resources, if any, are provided separately in the runtime brief and follow normal permissions.\n")
