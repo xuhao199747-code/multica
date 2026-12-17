@@ -1089,10 +1089,22 @@ func (h *Handler) SendChatRoomMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	_, _ = h.Queries.MarkChatRoomRead(r.Context(), room.ID, msg.Sequence)
 
-	// A human message always wins: cancel queued/running hidden maintenance
-	// tasks for this room before enqueueing user work so internal upkeep can
-	// never block a reply (especially on serial/legacy runtimes).
-	h.preemptChatRoomInternalTasks(r.Context(), room)
+	message := msg
+	messageResp := chatRoomMessageToResponseWithAttachments(msg, attachmentResponses)
+	h.publishChatRoom(protocol.EventChatRoomMessage, workspaceID, userID, uuidToString(room.ID), map[string]any{
+		"room_id": uuidToString(room.ID), "message": messageResp,
+	})
+
+	// Explicit in-chat remember/forget works on every runtime version (old
+	// 0.13.0 daemons have no room memory CLI). It persists support/manual
+	// memories server-side and never enters the leader task queue.
+	if h.handleHumanChatRoomMemoryCommand(r.Context(), room, content) {
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"message": messageResp,
+			"tasks":   chatRoomTasksToResponse(nil),
+		})
+		return
+	}
 
 	members, err := h.Queries.ListChatRoomMembers(r.Context(), room.ID)
 	if err != nil {
@@ -1108,46 +1120,13 @@ func (h *Handler) SendChatRoomMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to route room message")
 		return
 	}
-	message := msg
-	messageResp := chatRoomMessageToResponseWithAttachments(msg, attachmentResponses)
-	h.publishChatRoom(protocol.EventChatRoomMessage, workspaceID, userID, uuidToString(room.ID), map[string]any{
-		"room_id": uuidToString(room.ID), "message": messageResp,
-	})
-
-	var created []db.ChatRoomTask
-	if route.Mode == "leader_route" {
-		// Ambiguous message with role metadata: ask the leader runtime for a
-		// short hidden routing decision. Any failure falls back to the leader.
-		routeTask, rerr := h.enqueueRoomRouteTask(r.Context(), room, message, parseUUID(userID))
-		if rerr != nil {
-			slog.Warn("chat room: enqueue hidden route task failed, falling back to leader",
-				"room_id", uuidToString(room.ID), "error", rerr)
-			route.Mode = "leader_fallback"
-			for _, info := range h.availableRoomMemberInfos(r.Context(), members) {
-				if strings.EqualFold(uuidToString(info.Member.AgentID), uuidToString(room.LeadAgentID)) {
-					route.Targets = []roomMemberInfo{info}
-					break
-				}
-			}
-			if len(route.Targets) == 0 {
-				writeJSON(w, http.StatusCreated, map[string]any{
-					"message": messageResp,
-					"tasks":   chatRoomTasksToResponse(created),
-				})
-				return
-			}
-		} else {
-			slog.Debug("chat room: hidden route task queued", "room_id", uuidToString(room.ID), "room_task_id", uuidToString(routeTask.ID))
-			writeJSON(w, http.StatusCreated, map[string]any{
-				"message": messageResp,
-				"tasks":   chatRoomTasksToResponse(created),
-			})
-			return
-		}
+	if route.Mode == "backend_route" {
+		route = h.resolveBackendRoomRoute(r.Context(), room, members, message, routeContent)
 	}
+	var created []db.ChatRoomTask
 	created = h.dispatchRoomMessageTargets(r.Context(), room, message, parseUUID(userID), route.Targets, route.Mode, route.Greeting)
 	switch route.Mode {
-	case "deterministic", "deterministic_multi", "continue":
+	case "deterministic", "deterministic_multi", "continue", "route_auto", "route_all":
 		h.postRoomRouteHint(r.Context(), room, route.Targets, route.Mode)
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{

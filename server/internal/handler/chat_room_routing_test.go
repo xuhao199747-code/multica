@@ -206,3 +206,114 @@ func TestAmbiguousShortAliasesAreNotSelected(t *testing.T) {
 		t.Fatalf("@设计 targets = %+v, want only 设计-视觉", targets)
 	}
 }
+
+func TestParseBackendRoomRouteDecisionStrict(t *testing.T) {
+	infos := []roomMemberInfo{
+		testRoomMemberInfo("11111111-1111-1111-1111-111111111111", "赫丽贝尔-设计", "负责视觉设计", ""),
+		testRoomMemberInfo("22222222-2222-2222-2222-222222222222", "市丸银-接单", "负责接单", ""),
+	}
+	good := []struct {
+		name    string
+		raw     string
+		content string
+		mode    string
+		targets int
+	}{
+		{"reply_full_name", `{"action":"reply","agents":["赫丽贝尔-设计"]}`, "帮我设计海报", "route_auto", 1},
+		{"reply_short_alias", `{"action":"reply","agents":["@赫丽贝尔"]}`, "帮我设计海报", "route_auto", 1},
+		{"reply_agent_id", `{"action":"reply","agents":["22222222-2222-2222-2222-222222222222"]}`, "帮我接单", "route_auto", 1},
+		{"all_with_group_cue", `{"action":"all","agents":[]}`, "你们给我唱个歌", "route_all", 2},
+		{"all_omitted_agents", `{"action":"all"}`, "大家都说说", "route_all", 2},
+		{"leader", `{"action":"leader","agents":[]}`, "群里现在什么情况", "route_leader", 0},
+		{"idle", `{"action":"idle","agents":[]}`, "谢谢", "idle", 0},
+		{"continue", `{"action":"continue","agents":[]}`, "接着把刚才的事说完", "continue", 0},
+	}
+	for _, tc := range good {
+		t.Run("good_"+tc.name, func(t *testing.T) {
+			got, err := parseBackendRoomRouteDecision(tc.raw, infos, tc.content)
+			if err != nil {
+				t.Fatalf("parseBackendRoomRouteDecision(%s): %v", tc.raw, err)
+			}
+			if got.Mode != tc.mode || len(got.Targets) != tc.targets {
+				t.Fatalf("decision(%s) = mode %q targets %d, want %q/%d", tc.raw, got.Mode, len(got.Targets), tc.mode, tc.targets)
+			}
+		})
+	}
+	bad := []struct {
+		name    string
+		raw     string
+		content string
+	}{
+		{"markdown_fence", "```json\n{\"action\":\"leader\",\"agents\":[]}\n```", "问问看"},
+		{"plain_text", "leader", "问问看"},
+		{"empty", "", "问问看"},
+		{"unknown_field", `{"action":"leader","agents":[],"reason":"x"}`, "问问看"},
+		{"trailing_json", `{"action":"leader","agents":[]}{"action":"all"}`, "问问看"},
+		{"unknown_action", `{"action":"broadcast","agents":[]}`, "问问看"},
+		{"non_normalized_action", `{"action":"Leader","agents":[]}`, "问问看"},
+		{"reply_empty_agents", `{"action":"reply","agents":[]}`, "帮我看看"},
+		{"reply_unknown_member", `{"action":"reply","agents":["不存在"]}`, "帮我看看"},
+		{"reply_duplicate_member", `{"action":"reply","agents":["赫丽贝尔-设计","赫丽贝尔-设计"]}`, "帮我看看"},
+		{"reply_too_many", `{"action":"reply","agents":["a","b","c","d","e"]}`, "帮我看看"},
+		{"leader_with_agents", `{"action":"leader","agents":["赫丽贝尔-设计"]}`, "问问看"},
+		{"all_with_agents", `{"action":"all","agents":["赫丽贝尔-设计"]}`, "大家都说说"},
+		{"all_without_group_cue", `{"action":"all","agents":[]}`, "帮我看看这个代码"},
+		{"idle_with_agents", `{"action":"idle","agents":["市丸银-接单"]}`, "谢谢"},
+	}
+	for _, tc := range bad {
+		t.Run("bad_"+tc.name, func(t *testing.T) {
+			if got, err := parseBackendRoomRouteDecision(tc.raw, infos, tc.content); err == nil {
+				t.Fatalf("parseBackendRoomRouteDecision(%s) unexpectedly succeeded: %+v", tc.raw, got)
+			}
+		})
+	}
+	// Ambiguous short alias shared by two members must be rejected.
+	ambiguous := []roomMemberInfo{
+		testRoomMemberInfo("11111111-1111-1111-1111-111111111111", "研发-前端", "", ""),
+		testRoomMemberInfo("22222222-2222-2222-2222-222222222222", "研发-后端", "", ""),
+	}
+	if _, err := parseBackendRoomRouteDecision(`{"action":"reply","agents":["研发"]}`, ambiguous, "帮我看看"); err == nil {
+		t.Fatal("ambiguous short alias must be rejected")
+	}
+}
+
+func TestParseRoomRememberForgetCommands(t *testing.T) {
+	rememberCases := map[string]string{
+		"记住：大王喜欢简洁回答":              "大王喜欢简洁回答",
+		"请记住: 回复要短":                "回复要短",
+		"帮我记一下，项目使用 Go":            "项目使用 Go",
+		"记住 以后先给结论":                "以后先给结论",
+		"remember: answer briefly": "answer briefly",
+	}
+	for input, want := range rememberCases {
+		got, ok := parseRoomRememberCommand(input)
+		if !ok || got != want {
+			t.Errorf("parseRoomRememberCommand(%q) = %q,%v want %q,true", input, got, ok, want)
+		}
+	}
+	if got, ok := parseRoomRememberCommand("记住我喜欢简洁回答"); !ok || got != "我喜欢简洁回答" {
+		t.Errorf("parseRoomRememberCommand remembered=%q ok=%v, want 我喜欢简洁回答", got, ok)
+	}
+	for _, input := range []string{"我还记得吗", "我记住了", "普通聊天"} {
+		if _, ok := parseRoomRememberCommand(input); ok {
+			t.Errorf("parseRoomRememberCommand(%q) should not match normal prose", input)
+		}
+	}
+	forgetCases := map[string]string{
+		"忘掉：旧规则":           "旧规则",
+		"忘记 过期事实":          "过期事实",
+		"删除群记忆：旧规则":        "旧规则",
+		"forget: old fact": "old fact",
+	}
+	for input, want := range forgetCases {
+		got, ok := parseRoomForgetCommand(input)
+		if !ok || got != want {
+			t.Errorf("parseRoomForgetCommand(%q) = %q,%v want %q,true", input, got, ok, want)
+		}
+	}
+	for _, input := range []string{"忘掉", "删掉这个文件", "普通聊天"} {
+		if _, ok := parseRoomForgetCommand(input); ok {
+			t.Errorf("parseRoomForgetCommand(%q) should not match normal prose", input)
+		}
+	}
+}

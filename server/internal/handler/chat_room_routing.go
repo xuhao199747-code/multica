@@ -3,11 +3,14 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -32,6 +35,15 @@ const (
 	chatRoomRouteMessageTextLimit   = 500
 	chatRoomRouteContextAgentsLimit = 20
 )
+
+// chatRoomRouteLLMTimeout bounds the server-side lightweight routing call.
+// Routing is deliberately a single short upstream request: a slow or failed
+// model must fall back to the leader quickly instead of holding the message.
+var chatRoomRouteLLMTimeout = 5 * time.Second
+
+const chatRoomRoutingSystemPrompt = `You are the lightweight message router for a Multica group chat room.
+Follow the routing request exactly and return ONLY the strict JSON object it asks for.
+Do not call tools, do not add extra fields, and do not wrap the JSON in markdown fences.`
 
 var chatRoomMentionLinkRe = regexp.MustCompile(`mention://agent/([0-9a-fA-F-]{36})`)
 
@@ -582,15 +594,215 @@ func (h *Handler) resolveRoomMessageRoute(
 		return roomMessageRoute{Mode: mode, Targets: keywordTargets}, nil
 	}
 	if info, ok := roomLeaderInfo(infos, room); ok {
-		// At most one hidden routing turn is active per room. If a previous
-		// ambiguous message is still being routed, answer the latest message
-		// directly as the leader instead of stacking endless route tasks.
-		if roomHasRoleMetadata(infos, room) && h.roomLeaderSupportsRouting(ctx, room) && !h.roomHasActiveRouteTask(ctx, room.ID) {
-			return roomMessageRoute{Mode: "leader_route"}, nil
+		// Backend lightweight routing is independent of the leader runtime
+		// version, so legacy 0.13.0 leader rooms can still pick the right
+		// member by topic/role. Any model failure falls back to this leader.
+		if roomHasRoleMetadata(infos, room) && h.roomBackendRoutingEnabled() {
+			return roomMessageRoute{Mode: "backend_route"}, nil
 		}
 		return roomMessageRoute{Mode: "leader_fallback", Targets: []roomMemberInfo{info}}, nil
 	}
 	return roomMessageRoute{Mode: "leader_fallback", Targets: infos[:1]}, nil
+}
+
+func (h *Handler) roomBackendRoutingEnabled() bool {
+	return h != nil && h.LLM != nil && h.LLM.Enabled()
+}
+
+// resolveBackendRoomRoute performs the lightweight, server-side routing call
+// for otherwise ambiguous unmentioned room messages. It never creates a
+// visible task, route task, or system notice on failure: every invalid or
+// failed outcome safely falls back to the leader.
+func (h *Handler) resolveBackendRoomRoute(
+	ctx context.Context,
+	room db.ChatRoom,
+	members []db.ChatRoomMember,
+	triggerMsg db.ChatRoomMessage,
+	content string,
+) roomMessageRoute {
+	infos := h.availableRoomMemberInfos(ctx, members)
+	fallback := func(reason string, err error) roomMessageRoute {
+		slog.Warn("chat room backend route: falling back to leader",
+			"room_id", uuidToString(room.ID), "reason", reason, "error", err)
+		if info, ok := roomLeaderInfo(infos, room); ok {
+			return roomMessageRoute{Mode: "leader_fallback", Targets: []roomMemberInfo{info}}
+		}
+		if len(infos) > 0 {
+			return roomMessageRoute{Mode: "leader_fallback", Targets: infos[:1]}
+		}
+		return roomMessageRoute{Mode: "leader_fallback"}
+	}
+	if !h.roomBackendRoutingEnabled() || len(infos) == 0 {
+		return fallback("llm_disabled", nil)
+	}
+	triggerMsg.Content = strings.TrimSpace(content)
+	prompt := h.buildRoomRoutingInstruction(ctx, room, infos, triggerMsg)
+	callCtx, cancel := context.WithTimeout(ctx, chatRoomRouteLLMTimeout)
+	defer cancel()
+	raw, err := h.LLM.GenerateJSON(callCtx, "", chatRoomRoutingSystemPrompt, prompt, 0.1, 400)
+	if err != nil {
+		return fallback("llm_error", err)
+	}
+	decision, err := parseBackendRoomRouteDecision(raw, infos, content)
+	if err != nil {
+		return fallback("invalid_output", err)
+	}
+	switch decision.Mode {
+	case "route_auto", "route_all":
+		if len(decision.Targets) == 0 {
+			return fallback("empty_targets", errors.New("route decision selected no members"))
+		}
+		return roomMessageRoute{Mode: decision.Mode, Targets: decision.Targets}
+	case "route_leader":
+		if info, ok := roomLeaderInfo(infos, room); ok {
+			return roomMessageRoute{Mode: "route_leader", Targets: []roomMemberInfo{info}}
+		}
+		return fallback("leader_missing", errors.New("leader not found"))
+	case "idle":
+		return roomMessageRoute{Mode: "idle"}
+	case "continue":
+		if owner, ok := roomLatestTaskOwner(ctx, h, room, infos); ok {
+			return roomMessageRoute{Mode: "continue", Targets: []roomMemberInfo{owner}}
+		}
+		return fallback("no_continue_owner", errors.New("no active owner for continue"))
+	default:
+		return fallback("unknown_mode", fmt.Errorf("unexpected route mode %q", decision.Mode))
+	}
+}
+
+type backendRoomRouteDecision struct {
+	Action string   `json:"action"`
+	Agents []string `json:"agents"`
+}
+
+type backendRoomRoute struct {
+	Mode    string
+	Targets []roomMemberInfo
+}
+
+// parseBackendRoomRouteDecision enforces a strict JSON object contract. Any
+// unknown field, malformed JSON, unknown/ambiguous member, non-empty agents
+// for a non-reply action, or an all broadcast without a group-address cue is
+// rejected so the caller falls back to the leader instead of guessing.
+func parseBackendRoomRouteDecision(raw string, infos []roomMemberInfo, content string) (backendRoomRoute, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
+		return backendRoomRoute{}, errors.New("route output is not a JSON object")
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	var d backendRoomRouteDecision
+	if err := dec.Decode(&d); err != nil {
+		return backendRoomRoute{}, err
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return backendRoomRoute{}, errors.New("route output contains trailing JSON")
+		}
+		return backendRoomRoute{}, err
+	}
+	action := strings.ToLower(strings.TrimSpace(d.Action))
+	if action == "" || action != d.Action {
+		return backendRoomRoute{}, errors.New("route action missing or not normalized")
+	}
+	switch action {
+	case "reply":
+		if len(d.Agents) == 0 {
+			return backendRoomRoute{}, errors.New("reply action requires at least one member")
+		}
+		if len(d.Agents) > chatRoomRouteMaxTargets {
+			return backendRoomRoute{}, fmt.Errorf("reply action lists too many members: %d", len(d.Agents))
+		}
+		seen := map[string]bool{}
+		targets := make([]roomMemberInfo, 0, len(d.Agents))
+		for _, token := range d.Agents {
+			info, err := resolveRoomRouteAgentStrict(token, infos)
+			if err != nil {
+				return backendRoomRoute{}, err
+			}
+			id := uuidToString(info.Member.AgentID)
+			if seen[id] {
+				return backendRoomRoute{}, fmt.Errorf("duplicate member in route output: %s", token)
+			}
+			seen[id] = true
+			targets = append(targets, info)
+		}
+		return backendRoomRoute{Mode: "route_auto", Targets: targets}, nil
+	case "all":
+		if len(d.Agents) != 0 {
+			return backendRoomRoute{}, errors.New("all action must not list agents")
+		}
+		if !roomMessageAddressesGroup(content) {
+			return backendRoomRoute{}, errors.New("all action rejected without explicit group address")
+		}
+		return backendRoomRoute{Mode: "route_all", Targets: append([]roomMemberInfo(nil), infos...)}, nil
+	case "leader":
+		if len(d.Agents) != 0 {
+			return backendRoomRoute{}, errors.New("leader action must not list agents")
+		}
+		return backendRoomRoute{Mode: "route_leader"}, nil
+	case "idle":
+		if len(d.Agents) != 0 {
+			return backendRoomRoute{}, errors.New("idle action must not list agents")
+		}
+		return backendRoomRoute{Mode: "idle"}, nil
+	case "continue":
+		if len(d.Agents) != 0 {
+			return backendRoomRoute{}, errors.New("continue action must not list agents")
+		}
+		return backendRoomRoute{Mode: "continue"}, nil
+	default:
+		return backendRoomRoute{}, fmt.Errorf("unknown route action %q", d.Action)
+	}
+}
+
+func resolveRoomRouteAgentStrict(token string, infos []roomMemberInfo) (roomMemberInfo, error) {
+	trimmed := strings.TrimSpace(token)
+	trimmed = strings.TrimPrefix(trimmed, "@")
+	trimmed = strings.TrimSpace(trimmed)
+	if trimmed == "" {
+		return roomMemberInfo{}, errors.New("empty member token in route output")
+	}
+	lower := strings.ToLower(trimmed)
+	matches := map[string]roomMemberInfo{}
+	for _, info := range infos {
+		id := uuidToString(info.Member.AgentID)
+		if strings.ToLower(id) == lower {
+			matches[id] = info
+			continue
+		}
+		for _, name := range roomMemberNameCandidates(info.Agent) {
+			if strings.ToLower(strings.TrimSpace(name)) == lower {
+				matches[id] = info
+				break
+			}
+		}
+	}
+	if len(matches) == 0 {
+		return roomMemberInfo{}, fmt.Errorf("unknown room member %q", token)
+	}
+	if len(matches) > 1 {
+		return roomMemberInfo{}, fmt.Errorf("ambiguous room member %q", token)
+	}
+	for _, info := range matches {
+		return info, nil
+	}
+	return roomMemberInfo{}, fmt.Errorf("unknown room member %q", token)
+}
+
+func roomMessageAddressesGroup(content string) bool {
+	normalized := normalizeRoomCueText(content)
+	if normalized == "" {
+		return false
+	}
+	for _, cue := range []string{
+		"你们", "大家", "各位", "全体", "全员", "所有人", "一起", "咱们", "都", "each", "everyone", "everybody", "all",
+	} {
+		if strings.Contains(normalized, cue) {
+			return true
+		}
+	}
+	return false
 }
 
 func roomTaskMetadata(autoRouted bool, routeMode string) []byte {
@@ -621,7 +833,7 @@ func roomExpectedReply(role string, greeting bool, mode string) string {
 	if greeting {
 		return "大王在和大家打招呼/开场，请像群成员一样用 1–2 句自然打个招呼或简短介绍自己；不要写岗位说明书式长文，也不要汇报任务。"
 	}
-	if mode == "natural_all" {
+	if mode == "natural_all" || mode == "route_all" {
 		return "大王在对大家说话/叫大家出来，请像群成员一样用 1–2 句自然、简短地回应；不要写长文，也不要汇报任务。"
 	}
 	if mode == "continue" {
@@ -724,17 +936,17 @@ func (h *Handler) postRoomRouteHint(ctx context.Context, room db.ChatRoom, targe
 
 func (h *Handler) buildRoomRoutingInstruction(ctx context.Context, room db.ChatRoom, infos []roomMemberInfo, triggerMsg db.ChatRoomMessage) string {
 	var b strings.Builder
-	b.WriteString("你是群聊的队长，现在需要做一次很轻量的消息路由判断：只决定这条群消息应该由谁来回应，不要自己回答问题，不要调用任何工具或房间命令。\n\n")
-	b.WriteString("返回严格 JSON（不要 markdown 代码块）：\n")
+	b.WriteString("你是群聊的消息路由器，现在需要做一次很轻量的消息路由判断：只决定这条群消息应该由谁来回应，不要自己回答问题，不要调用任何工具或房间命令。\n\n")
+	b.WriteString("返回严格 JSON 对象，只能包含 action 和 agents 两个字段（不要 markdown 代码块、不要额外字段）：\n")
 	b.WriteString(`{"action":"reply","agents":["成员名字"]}` + "\n")
-	b.WriteString("可用 action：reply（回复，agents 填成员名字或 id 列表）、continue（续给已有任务/负责人）、all（所有可用成员）、leader（队长自己回应）、idle（客套/无需回复）。\n\n")
-	b.WriteString("路由规则：\n")
+	b.WriteString("可用 action：reply（回复，agents 填 1–4 个相关成员的名字或 id）、all（明显对全体说时使用，agents 填 []）、leader（只用队长回应）、idle（客套/感谢/无需回复，agents 填 []）、continue（延续之前未完成的事，agents 填 []）。\n\n")
+	b.WriteString("路由规则（对齐 OpenBot）：\n")
 	b.WriteString("- 只选角色或职责真正相关的成员，而且只选这些人；不确定就不要多选。\n")
 	b.WriteString("- 一个成员的领域能覆盖的，只给该成员，不要什么都让队长自己答。\n")
 	b.WriteString("- 如果大王要求某人找其他人协作再汇总，只给该成员，由它自己分派。\n")
 	b.WriteString("- 问候、问群/频道本身、说不清、没人对口 → 只用队长回应（action=leader）。\n")
 	b.WriteString("- 征求意见/反馈 → 给观点或职责不同的相关成员。\n")
-	b.WriteString("- 明显对全体说 → action=all。\n")
+	b.WriteString("- 明显对全体/每个人说（如「都出来嗨」「大家都说说」「你们给我唱个歌」这类明确面向全体的闲聊）→ action=all；普通任务消息不要轻易 all。\n")
 	b.WriteString("- 只是客套、感谢、无需回复 → action=idle。\n")
 	b.WriteString("- 延续之前未完成的事 → action=continue 或选之前负责的成员。\n")
 	b.WriteString("- 输出不合法/超时/失败时系统会回退给队长，所以宁可保守，不要误群发。\n\n")
