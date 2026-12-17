@@ -2509,7 +2509,7 @@ func TestChatRoomDB_MessageAttachmentLinkFailureRollsBack(t *testing.T) {
 	// inserts a join row for attB, so the subsequent link statement can bind
 	// only attA and reports a partial count. The handler must roll back the
 	// whole transaction, leaving neither the message nor any join rows.
-	if _, err := testPool.Exec(context.Background(), fmt.Sprintf(`
+	if err := testutil.ExecDDL(context.Background(), testPool, fmt.Sprintf(`
 		CREATE OR REPLACE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN
 			IF NEW.room_id = '%s'::uuid AND NEW.sender_type = 'member' THEN
@@ -2526,8 +2526,12 @@ func TestChatRoomDB_MessageAttachmentLinkFailureRollsBack(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		ctx := context.Background()
-		testPool.Exec(ctx, `DROP TRIGGER IF EXISTS `+trigger+` ON chat_room_message`)
-		testPool.Exec(ctx, `DROP FUNCTION IF EXISTS `+fn+`()`)
+		if err := testutil.ExecDDL(ctx, testPool, fmt.Sprintf(`
+			DROP TRIGGER IF EXISTS %s ON chat_room_message;
+			DROP FUNCTION IF EXISTS %s();
+		`, trigger, fn)); err != nil {
+			t.Logf("cleanup link-conflict trigger: %v", err)
+		}
 		// Remove the fixture message if the handler unexpectedly left it.
 		testPool.Exec(ctx, `DELETE FROM chat_room_message_attachment WHERE room_id = $1`, fx.RoomID)
 		testPool.Exec(ctx, `DELETE FROM chat_room_message WHERE room_id = $1 AND content = '并发绑定失败测试'`, fx.RoomID)
