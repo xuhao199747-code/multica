@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	openai "github.com/openai/openai-go/v3"
@@ -475,5 +476,56 @@ func TestChatStream(t *testing.T) {
 	}
 	if content.String() != "Hello" {
 		t.Fatalf("expected assembled content %q, got %q", "Hello", content.String())
+	}
+}
+
+func TestParseExtraHeaders(t *testing.T) {
+	if got, err := ParseExtraHeaders("  "); err != nil || len(got) != 0 {
+		t.Fatalf("empty raw headers = %v, %v; want nil, nil", got, err)
+	}
+	got, err := ParseExtraHeaders(`{"x-opencode-session":"multica-backend"}`)
+	if err != nil || got["x-opencode-session"] != "multica-backend" {
+		t.Fatalf("parse headers = %v, %v", got, err)
+	}
+	for _, bad := range []string{`not-json`, `["x"]`, `{"x":123}`, `{"": "v"}`} {
+		if _, err := ParseExtraHeaders(bad); err == nil {
+			t.Errorf("ParseExtraHeaders(%q) = nil error, want error", bad)
+		}
+	}
+}
+
+func TestExtraHeadersAppliedToUpstreamRequests(t *testing.T) {
+	var mu sync.Mutex
+	var sessions []string
+	var serialized []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		sessions = append(sessions, r.Header.Get("x-opencode-session"))
+		serialized = append(serialized, r.Header.Get("x-custom-header"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"cmpl-h","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	withHeaders := New(Config{
+		APIKey:       "test-key",
+		BaseURL:      srv.URL,
+		ExtraHeaders: map[string]string{"x-opencode-session": "multica-backend", "x-custom-header": "v1"},
+	})
+	if _, err := withHeaders.GenerateText(context.Background(), "", "", "hi"); err != nil {
+		t.Fatalf("GenerateText with extra headers: %v", err)
+	}
+	withoutHeaders := New(Config{APIKey: "test-key", BaseURL: srv.URL})
+	if _, err := withoutHeaders.GenerateText(context.Background(), "", "", "hi"); err != nil {
+		t.Fatalf("GenerateText without extra headers: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sessions) != 2 || sessions[0] != "multica-backend" || sessions[1] != "" {
+		t.Fatalf("x-opencode-session headers = %v, want [multica-backend \"\"]", sessions)
+	}
+	if len(serialized) != 2 || serialized[0] != "v1" || serialized[1] != "" {
+		t.Fatalf("x-custom-header headers = %v, want [v1 \"\"]", serialized)
 	}
 }

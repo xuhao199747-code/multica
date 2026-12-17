@@ -81,9 +81,11 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -163,9 +165,40 @@ type Config struct {
 	// GPT-5.6-family models and GPT-6 Luna already get ReasoningEffortNone from
 	// GenerateJSON; this knob targets gateways that ignore that field instead.
 	DisableThinking bool
+	// ExtraHeaders are attached to every upstream request. Deployments using an
+	// OpenAI-compatible gateway that requires a session/routing header (for
+	// example OpenCode Go's x-opencode-session) configure them through
+	// MULTICA_LLM_EXTRA_HEADERS (a JSON string map). Empty = no extra headers.
+	ExtraHeaders map[string]string
 	// HTTPClient, when set, replaces the SDK's default transport. Primarily a
 	// test seam.
 	HTTPClient option.HTTPClient
+}
+
+// ParseExtraHeaders parses MULTICA_LLM_EXTRA_HEADERS: a JSON object mapping
+// header names to string values. An empty/whitespace value means no extra
+// headers; malformed JSON or non-string values return an error so operators
+// catch a misconfigured gateway header at boot rather than silently sending
+// requests without it.
+func ParseExtraHeaders(raw string) (map[string]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	var rawMap map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &rawMap); err != nil {
+		return nil, fmt.Errorf("MULTICA_LLM_EXTRA_HEADERS must be a JSON object of string headers: %w", err)
+	}
+	headers := make(map[string]string, len(rawMap))
+	for name, value := range rawMap {
+		name = strings.TrimSpace(name)
+		str, ok := value.(string)
+		if name == "" || !ok {
+			return nil, fmt.Errorf("MULTICA_LLM_EXTRA_HEADERS entry %q must map a non-empty name to a string value", name)
+		}
+		headers[name] = str
+	}
+	return headers, nil
 }
 
 // DefaultMaxRetries is the retry budget used when Config.MaxRetries is unset.
@@ -274,6 +307,16 @@ func New(cfg Config) *Client {
 		// response_format, ...). The mutation runs after the typed body is
 		// marshaled, so it survives every GenerateText/GenerateJSON shape.
 		opts = append(opts, option.WithJSONSet("chat_template_kwargs", map[string]any{"enable_thinking": false}))
+	}
+	if len(cfg.ExtraHeaders) > 0 {
+		names := make([]string, 0, len(cfg.ExtraHeaders))
+		for name := range cfg.ExtraHeaders {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			opts = append(opts, option.WithHeader(name, cfg.ExtraHeaders[name]))
+		}
 	}
 	if cfg.HTTPClient != nil {
 		opts = append(opts, option.WithHTTPClient(cfg.HTTPClient))

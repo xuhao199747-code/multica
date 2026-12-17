@@ -158,9 +158,12 @@ type Config struct {
 	//   - LLMMaxRetries    -> MULTICA_LLM_MAX_RETRIES (transport retry budget)
 	//   - LLMDisableThinking -> MULTICA_LLM_DISABLE_THINKING (gateway hint to
 	//     turn model reasoning off; see llm.Config.DisableThinking)
+	//   - LLMExtraHeaders -> MULTICA_LLM_EXTRA_HEADERS (JSON header map for
+	//     gateways that require session/routing headers)
 	LLMAPIKey       string
 	LLMBaseURL      string
 	LLMDefaultModel string
+	LLMExtraHeaders map[string]string
 	// LLMMaxRetries is the parsed MULTICA_LLM_MAX_RETRIES budget. nil means
 	// unset (llm.DefaultMaxRetries applies); llm.Retries(0) disables retries.
 	// The type carries the validation: it can only be built through llm.Retries,
@@ -528,6 +531,7 @@ func New(queries *db.Queries, txStarter txStarter, hub *realtime.Hub, bus *event
 		DefaultModel:    cfg.LLMDefaultModel,
 		MaxRetries:      cfg.LLMMaxRetries,
 		DisableThinking: cfg.LLMDisableThinking,
+		ExtraHeaders:    cfg.LLMExtraHeaders,
 	})
 	// Report the effective retry policy so an operator can confirm from the
 	// boot log alone what a misbehaving upstream will cost, instead of inferring

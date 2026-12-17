@@ -689,6 +689,11 @@ func main() {
 		slog.Error("invalid MULTICA_LLM_DISABLE_THINKING", "error", err)
 		os.Exit(1)
 	}
+	llmExtraHeaders, err := llm.ParseExtraHeaders(os.Getenv("MULTICA_LLM_EXTRA_HEADERS"))
+	if err != nil {
+		slog.Error("invalid MULTICA_LLM_EXTRA_HEADERS", "error", err)
+		os.Exit(1)
+	}
 
 	accessAllowlist, err := auth.ParseAccessAllowlist(os.Getenv("ACCESS_ALLOWED_EMAILS"), accessAllowlistEmailLookup(queries))
 	if err != nil {
@@ -723,6 +728,7 @@ func main() {
 		HeartbeatScheduler:  heartbeatScheduler,
 		LLMMaxRetries:       llmMaxRetries,
 		LLMDisableThinking:  llmDisableThinking,
+		LLMExtraHeaders:     llmExtraHeaders,
 	})
 	// member_delegation_day exists only for self-host telemetry; DO_NOT_TRACK
 	// stops writing it as well as sending the snapshot.
