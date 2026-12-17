@@ -247,11 +247,11 @@ func (h *Handler) checkAssignGuardrails(ctx context.Context, room db.ChatRoom, r
 	}
 	agentActive, err := h.Queries.CountChatRoomAgentActiveTasks(ctx, room.ID, targetAgentID)
 	if err == nil && agentActive >= chatRoomMaxPerAgentTasks {
-		return "该成员在群内已有正在运行的任务", true
+		return "这位成员正在回复中", true
 	}
 	active, err := h.Queries.CountChatRoomActiveTasks(ctx, room.ID)
 	if err == nil && active >= chatRoomMaxConcurrentTasks {
-		return fmt.Sprintf("本群同时运行的成员任务已达上限（%d 个）", chatRoomMaxConcurrentTasks), true
+		return fmt.Sprintf("本群同时回复的成员已达上限（%d 个）", chatRoomMaxConcurrentTasks), true
 	}
 	return "", false
 }
@@ -431,7 +431,7 @@ func (h *Handler) StopChatRoomTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "room task not found")
 		return
 	}
-	h.stopRoomTask(r.Context(), room, rt, "已手动停止该任务。")
+	h.stopRoomTask(r.Context(), room, rt, "已停止这条回复。")
 	resp, _ := h.buildChatRoomResponse(r.Context(), room, true)
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -506,7 +506,7 @@ func (h *Handler) StopAllChatRoomTasks(w http.ResponseWriter, r *http.Request) {
 	}
 	if stopped > 0 {
 		// One summary notice per stop-all action, never one per stopped task.
-		h.postRoomSystemMessage(r.Context(), room, "已一键全停本轮所有任务。")
+		h.postRoomSystemMessage(r.Context(), room, "已停止本轮所有进行中的回复。")
 	}
 	resp, _ := h.buildChatRoomResponse(r.Context(), room, true)
 	writeJSON(w, http.StatusOK, map[string]any{"stopped": stopped, "room": resp})
@@ -581,7 +581,7 @@ func (h *Handler) ReassignChatRoomTask(w http.ResponseWriter, r *http.Request) {
 	if seq > 0 {
 		msg, merr := h.Queries.CreateChatRoomMessage(r.Context(), db.CreateChatRoomMessageParams{
 			ID: dbid.NewV7(), RoomID: room.ID, Sequence: seq, SenderType: "system",
-			Content: "大王已重新指派一个任务。", MessageKind: "system",
+			Content: "已改由另一位成员接着回复。", MessageKind: "system",
 		})
 		if merr == nil {
 			h.publishChatRoom(protocol.EventChatRoomMessage, workspaceID, userID, uuidToString(room.ID), map[string]any{
@@ -1816,6 +1816,6 @@ func (h *Handler) AgentRoomCancel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "only the task owner can cancel it")
 		return
 	}
-	h.stopRoomTask(r.Context(), scope.Room, rt, "成员取消了其任务。")
+	h.stopRoomTask(r.Context(), scope.Room, rt, "成员收回了这条回复。")
 	writeJSON(w, http.StatusOK, map[string]any{"status": "cancelled"})
 }

@@ -242,18 +242,18 @@ func (h *Handler) chatRoomTaskWaitReason(ctx context.Context, t db.ChatRoomTask)
 	runtimeActive, _ := h.Queries.CountActiveTasksByRuntime(ctx, runtime.ID)
 	if !runtimeSupportsChatRoom(runtime.Metadata) {
 		if agentRunning > 0 || runtimeActive > 0 {
-			return "当前电脑运行的是旧版 Multica，一次只能执行一个任务；等前一个任务结束后会自动开始。"
+			return "当前电脑运行的是旧版 Multica，一次只能回复一条消息；等前一条回复结束后会自动开始。"
 		}
-		return "等待运行环境接收任务"
+		return "等待电脑开始回复"
 	}
 	if agentRunning > 0 {
 		return "该 Agent 正在处理上一条消息，完成后会自动开始。"
 	}
 	if runtime.MaxConcurrentTasks.Valid && runtimeActive >= int64(runtime.MaxConcurrentTasks.Int32) {
-		return fmt.Sprintf("该电脑同时最多运行 %d 个任务，当前名额已满，空出后会自动开始。", runtime.MaxConcurrentTasks.Int32)
+		return fmt.Sprintf("这台电脑同时最多处理 %d 条回复，当前名额已满，空出后会自动开始。", runtime.MaxConcurrentTasks.Int32)
 	}
 	if runtimeActive > 0 {
-		return "运行环境正在执行其他任务，空出并发名额后会自动开始。"
+		return "这台电脑正在处理其他回复，空出后会接着开始。"
 	}
-	return "等待运行环境接收任务"
+	return "等待电脑开始回复"
 }

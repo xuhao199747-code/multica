@@ -78,7 +78,7 @@ func (h *Handler) SweepStaleChatRoomTasksWithTimeouts(ctx context.Context, timeo
 		}
 		internal := service.IsInternalChatRoomKind(rt.Kind)
 		cutoff := staleBefore
-		cancelMessage := "群聊任务长时间无响应，已自动结束，请重试。"
+		cancelMessage := "这条回复长时间无响应，已自动结束，请重试。"
 		if rt.Kind == service.ChatRoomInternalKindRoute {
 			cutoff = routeBefore
 			cancelMessage = "群聊路由判断超时，已交给队长处理。"
@@ -135,7 +135,7 @@ func (h *Handler) SweepStaleChatRoomTasksWithTimeouts(ctx context.Context, timeo
 			agentName = agent.Name
 		}
 		h.postRoomSystemMessage(ctx, room, fmt.Sprintf(
-			"%s 的任务长时间无响应，已自动结束。请重试发送消息；如持续无响应，请检查该 Agent 所在电脑上的 Multica 是否正常运行。",
+			"%s 的回复长时间无响应，已自动结束。请重试发送消息；如持续无响应，请检查该 Agent 所在电脑上的 Multica 是否正常运行。",
 			agentName,
 		))
 		h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{

@@ -45,7 +45,19 @@ function formatRoomTime(dateStr: string, locale: string): string {
 }
 
 function roomPreview(content: string): string {
-  return content.replace(/\s+/g, " ").trim().slice(0, 120);
+  // Sidebar previews are one plain line: strip Markdown/code punctuation so a
+  // structured reply doesn't show raw **, | --- | or fences in the list.
+  return content
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/^\s*\|?\s*:?-{3,}.*$/gm, " ")
+    .replace(/^\s{0,3}#{1,6}\s+/gm, "")
+    .replace(/^\s*[-+*]\s+/gm, "")
+    .replace(/[`*_~|]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 120);
 }
 
 function RoomRowAction({

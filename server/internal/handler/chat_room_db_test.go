@@ -599,7 +599,7 @@ func TestChatRoomDB_GuardrailsAndApprovals(t *testing.T) {
 	if pausedOut.Status != "paused" || pausedOut.Approval.Kind != "assign" || pausedOut.Approval.Status != "pending" {
 		t.Fatalf("approval response = %+v", pausedOut)
 	}
-	if !strings.Contains(pausedOut.Approval.Summary, "已有正在运行的任务") {
+	if !strings.Contains(pausedOut.Approval.Summary, "正在回复中") {
 		t.Fatalf("expected per-agent reason, got %q", pausedOut.Approval.Summary)
 	}
 	// Approval card is visible in the room as message_kind=approval.
@@ -645,7 +645,7 @@ func TestChatRoomDB_GuardrailsAndApprovals(t *testing.T) {
 		Approval ChatRoomApprovalResponse `json:"approval"`
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &concurrencyOut)
-	if !strings.Contains(concurrencyOut.Approval.Summary, "同时运行的成员任务已达上限") {
+	if !strings.Contains(concurrencyOut.Approval.Summary, "同时回复的成员已达上限") {
 		t.Fatalf("expected room concurrency reason, got %q", concurrencyOut.Approval.Summary)
 	}
 	w = callChatRoomHandler(t, testHandler.ApproveChatRoomApproval, http.MethodPost,
@@ -1971,7 +1971,7 @@ func TestChatRoomDB_StopAllWritesSingleSystemMessage(t *testing.T) {
 	if out.Stopped != 5 {
 		t.Fatalf("stopped = %d, want 5", out.Stopped)
 	}
-	const notice = "已一键全停本轮所有任务。"
+	const notice = "已停止本轮所有进行中的回复。"
 	noticeCount := 0
 	for _, m := range roomMessages(t, fx.RoomID) {
 		if m.SenderType == "system" && m.Content == notice {

@@ -269,12 +269,14 @@ export function ChatRoomView({
   // live row disappears so the same answer is never shown twice.
   const liveTasks = useMemo(
     () =>
-      activeTasks.filter(
-        (task) =>
-          (task.state === "queued" || task.state === "running") &&
-          !(task.agent_task_id && persistedTaskIds.has(task.agent_task_id)) &&
-          !(task.result_message_id && persistedMessageIds.has(task.result_message_id)),
-      ),
+      activeTasks
+        .filter(
+          (task) =>
+            (task.state === "queued" || task.state === "running") &&
+            !(task.agent_task_id && persistedTaskIds.has(task.agent_task_id)) &&
+            !(task.result_message_id && persistedMessageIds.has(task.result_message_id)),
+        )
+        .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at)),
     [activeTasks, persistedTaskIds, persistedMessageIds],
   );
   const availableToAdd = agents.filter(

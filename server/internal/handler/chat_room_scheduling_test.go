@@ -332,7 +332,7 @@ func TestChatRoomDB_QueuedTaskWaitReasonExplainsLegacySerialRuntime(t *testing.T
 	}
 	// Without any active work we cannot claim the legacy runtime is serial;
 	// keep the copy neutral.
-	if detail.Tasks[0].WaitReason != "等待运行环境接收任务" {
+	if detail.Tasks[0].WaitReason != "等待电脑开始回复" {
 		t.Fatalf("idle queued task wait_reason = %q, want neutral waiting text", detail.Tasks[0].WaitReason)
 	}
 	// Once another task is actually running on that runtime, explain the
