@@ -106,3 +106,44 @@ type ChatRoomApproval struct {
 	CreatedAt  pgtype.Timestamptz `json:"created_at"`
 	ResolvedAt pgtype.Timestamptz `json:"resolved_at"`
 }
+
+type ChatRoomRoutine struct {
+	ID              pgtype.UUID        `json:"id"`
+	WorkspaceID     pgtype.UUID        `json:"workspace_id"`
+	RoomID          pgtype.UUID        `json:"room_id"`
+	Name            string             `json:"name"`
+	Instruction     string             `json:"instruction"`
+	ScheduleType    string             `json:"schedule_type"`
+	CronExpression  pgtype.Text        `json:"cron_expression"`
+	IntervalSeconds pgtype.Int4        `json:"interval_seconds"`
+	Timezone        string             `json:"timezone"`
+	TargetMode      string             `json:"target_mode"`
+	TargetAgentIDs  []byte             `json:"target_agent_ids"`
+	Status          string             `json:"status"`
+	MaxRuns         pgtype.Int4        `json:"max_runs"`
+	MaxRunsPerDay   pgtype.Int4        `json:"max_runs_per_day"`
+	MissedPolicy    string             `json:"missed_policy"`
+	NextRunAt       pgtype.Timestamptz `json:"next_run_at"`
+	LastRunAt       pgtype.Timestamptz `json:"last_run_at"`
+	RunCount        int64              `json:"run_count"`
+	CreatedByType   string             `json:"created_by_type"`
+	CreatedByID     pgtype.UUID        `json:"created_by_id"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+}
+
+type ChatRoomRoutineRun struct {
+	ID               pgtype.UUID        `json:"id"`
+	RoutineID        pgtype.UUID        `json:"routine_id"`
+	RoomID           pgtype.UUID        `json:"room_id"`
+	WorkspaceID      pgtype.UUID        `json:"workspace_id"`
+	PlannedAt        pgtype.Timestamptz `json:"planned_at"`
+	Status           string             `json:"status"`
+	TriggerMessageID pgtype.UUID        `json:"trigger_message_id"`
+	TaskCount        int32              `json:"task_count"`
+	Attempts         int32              `json:"attempts"`
+	Error            string             `json:"error"`
+	StartedAt        pgtype.Timestamptz `json:"started_at"`
+	FinishedAt       pgtype.Timestamptz `json:"finished_at"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+}

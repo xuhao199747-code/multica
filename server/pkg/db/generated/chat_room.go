@@ -208,6 +208,7 @@ func (q *Queries) DeleteChatRoomRows(ctx context.Context, roomID pgtype.UUID, ta
 	allowed := map[string]bool{
 		"chat_room_member": true, "chat_room_message": true, "chat_room_task": true,
 		"chat_room_memory": true, "chat_room_summary": true, "chat_room_approval": true,
+		"chat_room_routine": true, "chat_room_routine_run": true,
 	}
 	for _, table := range tables {
 		if !allowed[table] {

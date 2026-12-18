@@ -489,6 +489,10 @@ var concurrentIndexCleanups = map[string]string{
 	"839_chat_room_internal_task_dedupe_idx":                    "idx_chat_room_task_internal_active",
 	"843_chat_room_pinned_index":                                "idx_chat_room_pinned",
 	"846_chat_room_message_attachment_idx":                      "idx_chat_room_message_attachment_room",
+	"849_chat_room_message_content_trgm_idx":                    "idx_chat_room_message_content_trgm",
+	"850_chat_room_message_created_idx":                         "idx_chat_room_message_room_created_at",
+	"851_chat_room_message_sender_idx":                          "idx_chat_room_message_room_sender",
+	"852_chat_room_message_task_idx":                            "idx_chat_room_message_room_task",
 }
 
 // concurrentDownIndexCleanups covers every migration whose down direction

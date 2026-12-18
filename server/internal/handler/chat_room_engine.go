@@ -1533,6 +1533,23 @@ func (h *Handler) AgentRoomHistory(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Filtered search shares the same task-token room scope: a member can
+	// only query its own room's history, never another room or 1:1 chat.
+	if chatRoomQueryHasSearchFilters(r.URL.Query()) {
+		params, perr := h.parseChatRoomSearchParams(r.Context(), scope.Room, r.URL.Query())
+		if perr != nil {
+			writeError(w, http.StatusBadRequest, perr.Error())
+			return
+		}
+		results, _, payload, serr := h.searchChatRoomMessages(r.Context(), scope.Room, params)
+		if serr != nil {
+			writeError(w, http.StatusInternalServerError, "failed to search room history")
+			return
+		}
+		h.appendRoomHistorySearchContext(r.Context(), scope.Room, payload, results)
+		writeJSON(w, http.StatusOK, payload)
+		return
+	}
 	limit := 50
 	if raw := r.URL.Query().Get("limit"); raw != "" {
 		_, _ = fmtSscanInt(raw, &limit)

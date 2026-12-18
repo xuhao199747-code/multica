@@ -230,6 +230,9 @@ export type {
   ChatRoomTask,
   ChatRoomApproval,
   ChatRoomMessage,
+  ChatRoomMessageSearchResult,
+  ChatRoomRoutine,
+  ChatRoomRoutineRun,
   ChatRoomMemory,
   ChatRoomMemoriesPayload,
 } from "./chat-room";

@@ -6,6 +6,9 @@ import type {
   ChatRoomApproval,
   ChatRoomMemory,
   ChatRoomMessage,
+  ChatRoomMessageSearchResult,
+  ChatRoomRoutine,
+  ChatRoomRoutineRun,
   ChatRoomTask,
 } from "../types";
 
@@ -15,7 +18,23 @@ export const chatRoomKeys = {
   room: (wsId: string, roomId: string) => [...chatRoomKeys.all(wsId), "room", roomId] as const,
   messages: (wsId: string, roomId: string) => [...chatRoomKeys.all(wsId), "messages", roomId] as const,
   memories: (wsId: string, roomId: string) => [...chatRoomKeys.all(wsId), "memories", roomId] as const,
+  routines: (wsId: string, roomId: string) => [...chatRoomKeys.all(wsId), "routines", roomId] as const,
 };
+
+export function chatRoomRoutinesOptions(wsId: string, roomId: string | null) {
+  return queryOptions<{
+    routines: import("../types").ChatRoomRoutine[];
+    min_interval_seconds: number;
+    default_timezone: string;
+  }>({
+    queryKey: chatRoomKeys.routines(wsId, roomId ?? ""),
+    queryFn: async () => {
+      if (!roomId) return { routines: [], min_interval_seconds: 180, default_timezone: "UTC" };
+      return api.listChatRoomRoutines(roomId);
+    },
+    enabled: !!wsId && !!roomId,
+  });
+}
 
 export function chatRoomsOptions(wsId: string) {
   return queryOptions<ChatRoom[]>({
@@ -278,6 +297,37 @@ export function useChatRoomMemoryMutations(roomId: string) {
   return { create, update, remove, clear };
 }
 
+export function useChatRoomRoutineMutations(roomId: string) {
+  const qc = useQueryClient();
+  const wsId = useWorkspaceId();
+  const invalidate = () => {
+    if (wsId) qc.invalidateQueries({ queryKey: chatRoomKeys.routines(wsId, roomId) });
+  };
+  const create = useMutation({
+    mutationFn: (data: Parameters<typeof api.createChatRoomRoutine>[1]) =>
+      api.createChatRoomRoutine(roomId, data),
+    onSettled: invalidate,
+  });
+  const update = useMutation({
+    mutationFn: ({ routineId, data }: { routineId: string; data: Parameters<typeof api.updateChatRoomRoutine>[2] }) =>
+      api.updateChatRoomRoutine(roomId, routineId, data),
+    onSettled: invalidate,
+  });
+  const pause = useMutation({
+    mutationFn: (routineId: string) => api.pauseChatRoomRoutine(roomId, routineId),
+    onSettled: invalidate,
+  });
+  const resume = useMutation({
+    mutationFn: (routineId: string) => api.resumeChatRoomRoutine(roomId, routineId),
+    onSettled: invalidate,
+  });
+  const remove = useMutation({
+    mutationFn: (routineId: string) => api.deleteChatRoomRoutine(roomId, routineId),
+    onSettled: invalidate,
+  });
+  return { create, update, pause, resume, remove };
+}
+
 export function useMarkChatRoomRead(roomId: string) {
   const qc = useQueryClient();
   const wsId = useWorkspaceId();
@@ -304,4 +354,13 @@ export function useChatRoomTaskControls(roomId: string) {
   return { stop, stopAll, reassign, approve, reject };
 }
 
-export type { ChatRoom, ChatRoomApproval, ChatRoomMemory, ChatRoomMessage, ChatRoomTask };
+export type {
+  ChatRoom,
+  ChatRoomApproval,
+  ChatRoomMemory,
+  ChatRoomMessage,
+  ChatRoomMessageSearchResult,
+  ChatRoomRoutine,
+  ChatRoomRoutineRun,
+  ChatRoomTask,
+};

@@ -5037,6 +5037,131 @@ export class ApiClient {
     return this.fetch(`/api/chat/rooms/${id}/sync-squad`, { method: "POST" });
   }
 
+  async searchChatRoomMessages(
+    id: string,
+    params: {
+      q?: string;
+      sender?: string;
+      sender_type?: string;
+      sender_id?: string;
+      from?: string;
+      to?: string;
+      task_id?: string;
+      kind?: string;
+      before_sequence?: number;
+      after_sequence?: number;
+      limit?: number;
+    } = {},
+  ): Promise<{
+    results: import("../types").ChatRoomMessageSearchResult[];
+    has_more: boolean;
+    next_before_sequence?: number;
+    next_after_sequence?: number;
+  }> {
+    const q = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== undefined && value !== null && value !== "") q.set(key, String(value));
+    }
+    const suffix = q.toString() ? `?${q.toString()}` : "";
+    const raw = await this.fetch<{
+      results?: import("../types").ChatRoomMessageSearchResult[];
+      has_more?: boolean;
+      next_before_sequence?: number;
+      next_after_sequence?: number;
+    }>(`/api/chat/rooms/${id}/messages/search${suffix}`);
+    return {
+      results: raw?.results ?? [],
+      has_more: raw?.has_more === true,
+      next_before_sequence: raw?.next_before_sequence,
+      next_after_sequence: raw?.next_after_sequence,
+    };
+  }
+
+  async listChatRoomRoutines(id: string): Promise<{
+    routines: import("../types").ChatRoomRoutine[];
+    min_interval_seconds: number;
+    default_timezone: string;
+  }> {
+    const raw = await this.fetch<{
+      routines?: import("../types").ChatRoomRoutine[];
+      min_interval_seconds?: number;
+      default_timezone?: string;
+    }>(`/api/chat/rooms/${id}/routines`);
+    return {
+      routines: raw?.routines ?? [],
+      min_interval_seconds: raw?.min_interval_seconds ?? 180,
+      default_timezone: raw?.default_timezone ?? "UTC",
+    };
+  }
+
+  async createChatRoomRoutine(
+    id: string,
+    data: {
+      name?: string;
+      instruction: string;
+      schedule_type?: "cron" | "interval";
+      cron_expression?: string;
+      interval_seconds?: number;
+      timezone?: string;
+      target_mode?: "route" | "members";
+      target_agent_ids?: string[];
+      max_runs?: number;
+      max_runs_per_day?: number;
+      missed_policy?: "skip" | "catch_up";
+    },
+  ): Promise<import("../types").ChatRoomRoutine> {
+    return this.fetch(`/api/chat/rooms/${id}/routines`, {
+      method: "POST",
+      body: JSON.stringify(data),
+    });
+  }
+
+  async updateChatRoomRoutine(
+    id: string,
+    routineId: string,
+    data: Partial<{
+      name: string;
+      instruction: string;
+      schedule_type: "cron" | "interval";
+      cron_expression: string;
+      interval_seconds: number;
+      timezone: string;
+      target_mode: "route" | "members";
+      target_agent_ids: string[];
+      max_runs: number;
+      max_runs_per_day: number;
+      missed_policy: "skip" | "catch_up";
+    }>,
+  ): Promise<import("../types").ChatRoomRoutine> {
+    return this.fetch(`/api/chat/rooms/${id}/routines/${routineId}`, {
+      method: "PATCH",
+      body: JSON.stringify(data),
+    });
+  }
+
+  async pauseChatRoomRoutine(id: string, routineId: string): Promise<import("../types").ChatRoomRoutine> {
+    return this.fetch(`/api/chat/rooms/${id}/routines/${routineId}/pause`, { method: "POST" });
+  }
+
+  async resumeChatRoomRoutine(id: string, routineId: string): Promise<import("../types").ChatRoomRoutine> {
+    return this.fetch(`/api/chat/rooms/${id}/routines/${routineId}/resume`, { method: "POST" });
+  }
+
+  async deleteChatRoomRoutine(id: string, routineId: string): Promise<void> {
+    await this.fetch(`/api/chat/rooms/${id}/routines/${routineId}`, { method: "DELETE" });
+  }
+
+  async listChatRoomRoutineRuns(
+    id: string,
+    routineId: string,
+    limit = 20,
+  ): Promise<import("../types").ChatRoomRoutineRun[]> {
+    const raw = await this.fetch<{ runs?: import("../types").ChatRoomRoutineRun[] }>(
+      `/api/chat/rooms/${id}/routines/${routineId}/runs?limit=${limit}`,
+    );
+    return raw?.runs ?? [];
+  }
+
   async createChatSession(
     data: {
       agent_id: string;

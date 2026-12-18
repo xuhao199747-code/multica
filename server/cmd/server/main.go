@@ -927,6 +927,11 @@ func main() {
 	if err := schedulerMgr.Register(scheduler.AutopilotScheduleDispatchJob(pool, queries, autopilotSvc)); err != nil {
 		slog.Warn("scheduler: failed to register autopilot_schedule_dispatch job", "error", err)
 	}
+	// DAWE-85: room-level routines share the same durable scheduler lease,
+	// retry, and audit machinery. Delivery is backend-only.
+	if err := schedulerMgr.Register(scheduler.ChatRoomRoutineDispatchJob(pool, queries, h)); err != nil {
+		slog.Warn("scheduler: failed to register chat_room_routine_dispatch job", "error", err)
+	}
 	// Manifest-declared Plugin schedules share the same durable lease and retry
 	// machinery. The job is inert while plugins_v1 is disabled.
 	if err := schedulerMgr.Register(scheduler.PluginHookScheduleDispatchJob(queries, h.PluginService)); err != nil {
