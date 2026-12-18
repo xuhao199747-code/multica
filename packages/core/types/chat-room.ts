@@ -96,6 +96,51 @@ export interface ChatRoomMessage {
   created_at: string;
 }
 
+export interface ChatRoomMessageSearchResult extends ChatRoomMessage {
+  snippet?: string;
+  sender_name?: string;
+}
+
+export interface ChatRoomRoutine {
+  id: string;
+  workspace_id: string;
+  room_id: string;
+  name: string;
+  instruction: string;
+  schedule_type: "cron" | "interval" | string;
+  cron_expression?: string;
+  interval_seconds?: number;
+  timezone: string;
+  target_mode: "route" | "members" | string;
+  target_agent_ids: string[];
+  status: "active" | "paused" | string;
+  max_runs?: number;
+  max_runs_per_day?: number;
+  missed_policy: "skip" | "catch_up" | string;
+  next_run_at?: string;
+  last_run_at?: string;
+  run_count: number;
+  created_by_type: string;
+  created_by_id?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ChatRoomRoutineRun {
+  id: string;
+  routine_id: string;
+  room_id: string;
+  planned_at: string;
+  status: "succeeded" | "failed" | "skipped" | string;
+  trigger_message_id?: string;
+  task_count: number;
+  attempts: number;
+  error?: string;
+  started_at?: string;
+  finished_at?: string;
+  created_at: string;
+}
+
 export interface ChatRoomMemory {
   id: string;
   room_id: string;

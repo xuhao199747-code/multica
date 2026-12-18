@@ -49,6 +49,7 @@ func cleanupRoomRows(t *testing.T, roomID string) {
 			SELECT agent_task_id FROM chat_room_task WHERE room_id = $1 AND agent_task_id IS NOT NULL
 		)`, roomID)
 		for _, table := range []string{
+			"chat_room_routine_run", "chat_room_routine",
 			"chat_room_approval", "chat_room_summary", "chat_room_memory",
 			"chat_room_message", "chat_room_task", "chat_room_member",
 		} {

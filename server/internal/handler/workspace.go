@@ -1792,6 +1792,8 @@ func (h *Handler) deleteWorkspaceDataTimed(ctx context.Context, wsID pgtype.UUID
 						SELECT m.attachment_id FROM chat_room_message_attachment m
 						JOIN chat_room r ON r.id = m.room_id WHERE r.workspace_id = $1)`,
 					`DELETE FROM chat_room_message_attachment WHERE room_id IN (SELECT id FROM chat_room WHERE workspace_id = $1)`,
+					`DELETE FROM chat_room_routine_run WHERE room_id IN (SELECT id FROM chat_room WHERE workspace_id = $1)`,
+					`DELETE FROM chat_room_routine WHERE room_id IN (SELECT id FROM chat_room WHERE workspace_id = $1)`,
 					`DELETE FROM chat_room_approval WHERE room_id IN (SELECT id FROM chat_room WHERE workspace_id = $1)`,
 					`DELETE FROM chat_room_summary WHERE room_id IN (SELECT id FROM chat_room WHERE workspace_id = $1)`,
 					`DELETE FROM chat_room_memory WHERE room_id IN (SELECT id FROM chat_room WHERE workspace_id = $1)`,

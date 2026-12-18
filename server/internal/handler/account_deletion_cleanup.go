@@ -443,6 +443,8 @@ func (h *Handler) deleteAccountChatRooms(ctx context.Context, deletionID, userID
 		}
 	}
 	for _, stmt := range []string{
+		`DELETE FROM chat_room_routine_run WHERE room_id IN (SELECT id FROM chat_room WHERE creator_id = $1)`,
+		`DELETE FROM chat_room_routine WHERE room_id IN (SELECT id FROM chat_room WHERE creator_id = $1)`,
 		`DELETE FROM chat_room_approval WHERE room_id IN (SELECT id FROM chat_room WHERE creator_id = $1)`,
 		`DELETE FROM chat_room_summary WHERE room_id IN (SELECT id FROM chat_room WHERE creator_id = $1)`,
 		`DELETE FROM chat_room_memory WHERE room_id IN (SELECT id FROM chat_room WHERE creator_id = $1)`,

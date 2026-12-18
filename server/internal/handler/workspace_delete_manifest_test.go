@@ -61,6 +61,8 @@ var workspaceDeletionManifest = map[string]workspaceDeleteAction{
 	"chat_room_memory":                   workspaceDelete,
 	"chat_room_message":                  workspaceDelete,
 	"chat_room_message_attachment":       workspaceDelete,
+	"chat_room_routine":                  workspaceDelete,
+	"chat_room_routine_run":              workspaceDelete,
 	"chat_room_summary":                  workspaceDelete,
 	"chat_room_task":                     workspaceDelete,
 	"chat_submission_receipt":            workspaceDelete,
