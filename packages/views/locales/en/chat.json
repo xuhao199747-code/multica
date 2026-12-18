@@ -480,6 +480,8 @@
       "load_older_failed": "Failed to load older messages"
     },
     "composer": {
+      "mention_aria": "@mention picker",
+      "mention_empty": "No matching members",
       "input_aria": "Group chat message",
       "placeholder": "Message the group…",
       "send": "Send",

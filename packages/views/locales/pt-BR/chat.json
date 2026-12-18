@@ -480,6 +480,8 @@
       "load_older_failed": "Falha ao carregar mensagens mais antigas"
     },
     "composer": {
+      "mention_aria": "Seletor de menções @",
+      "mention_empty": "Nenhum membro correspondente",
       "input_aria": "Mensagem do chat em grupo",
       "placeholder": "Escreva para o grupo…",
       "send": "Enviar",

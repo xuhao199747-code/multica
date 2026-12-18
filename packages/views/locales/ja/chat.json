@@ -472,6 +472,8 @@
       "load_older_failed": "以前のメッセージを読み込めませんでした"
     },
     "composer": {
+      "mention_aria": "@メンション選択",
+      "mention_empty": "一致するメンバーがいません",
       "input_aria": "グループチャットのメッセージ",
       "placeholder": "グループにメッセージ…",
       "send": "送信",

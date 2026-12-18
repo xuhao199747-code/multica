@@ -513,26 +513,25 @@ describe("ChatRoomView", () => {
     await waitFor(() => expect(markRead).toHaveBeenCalledWith(12));
   });
 
-  it("keeps plain text input without mention UI and reuses the single-chat plus menu", async () => {
+  it("keeps plain text input, Shift+Enter newlines and the single-chat plus menu", async () => {
     renderRoom();
     await screen.findByText("产品小队");
 
-    // The old mention button and autocomplete picker are gone.
     expect(screen.queryByRole("button", { name: "成员" })).not.toBeInTheDocument();
     const textarea = screen.getByLabelText("群聊消息输入框") as HTMLTextAreaElement;
     expect(textarea).toHaveAttribute("placeholder", "在群里说点什么…");
 
-    fireEvent.change(textarea, { target: { value: "hello @" } });
+    fireEvent.change(textarea, { target: { value: "第一行" } });
+    fireEvent.keyDown(textarea, { key: "Enter", shiftKey: true });
+    expect(mocks.send).not.toHaveBeenCalled();
+    // Email-like @ is normal text, not a mention trigger.
+    fireEvent.change(textarea, { target: { value: "第一行\n第二行 test@example.com" } });
     expect(
       screen.queryByRole("listbox", { name: "@成员选择器" }),
     ).not.toBeInTheDocument();
-    // Arrow keys/Enter no longer rewrite the draft with a picked @name.
-    fireEvent.keyDown(textarea, { key: "ArrowDown" });
-    expect(textarea.value).toBe("hello @");
 
     // The bottom-left plus menu is the shared single-chat ChatAddMenu: it
-    // offers file/image upload and omits per-message project context because a
-    // group room's project is bound in room settings.
+    // offers file/image upload and project context.
     fireEvent.click(screen.getByRole("button", { name: "添加" }));
     expect(
       await screen.findByRole("menuitem", { name: "图片或文件" }),
@@ -542,16 +541,128 @@ describe("ChatRoomView", () => {
     ).toBeInTheDocument();
     fireEvent.keyDown(document, { key: "Escape" });
 
-    // Manually typed @member / @all text is sent verbatim for server routing.
-    fireEvent.change(textarea, { target: { value: "@成员乙 请看下接口 @all" } });
+    fireEvent.change(textarea, { target: { value: "普通消息" } });
     fireEvent.keyDown(textarea, { key: "Enter" });
     await waitFor(() =>
       expect(mocks.send).toHaveBeenCalledWith({
-        content: "@成员乙 请看下接口 @all",
+        content: "普通消息",
         replyToMessageId: undefined,
         attachmentIds: undefined,
       }),
     );
+  });
+
+  it("opens the @ picker with room members, filters by name and closes on Escape or outside click", async () => {
+    state.room = makeRoom({
+      members: [
+        { agent_id: "agent-2", name: "成员乙", role: "member" },
+        { agent_id: "agent-lead", name: "队长甲", role: "leader" },
+      ],
+    });
+    renderRoom();
+    await screen.findByText("产品小队");
+
+    const textarea = screen.getByLabelText("群聊消息输入框") as HTMLTextAreaElement;
+    expect(
+      screen.queryByRole("listbox", { name: "@成员选择器" }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.change(textarea, { target: { value: "请看 @" } });
+    const picker = screen.getByRole("listbox", { name: "@成员选择器" });
+    const options = within(picker).getAllByRole("option");
+    expect(options).toHaveLength(2);
+    // Leader is always listed first, followed by the remaining members.
+    expect(options[0]).toHaveTextContent("队长甲");
+    expect(options[0]).toHaveTextContent("队长");
+    expect(options[1]).toHaveTextContent("成员乙");
+    expect(options[1]).toHaveTextContent("成员");
+    expect(within(picker).getByTestId("avatar-agent-agent-lead")).toBeInTheDocument();
+    expect(within(picker).getByTestId("avatar-agent-agent-2")).toBeInTheDocument();
+    // Agents outside the room roster are not offered.
+    expect(within(picker).queryByText("成员丙")).not.toBeInTheDocument();
+
+    fireEvent.change(textarea, { target: { value: "请看 @成员" } });
+    expect(screen.getAllByRole("option")).toHaveLength(1);
+    expect(screen.getByRole("option", { name: /成员乙/ })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /队长甲/ })).not.toBeInTheDocument();
+
+    fireEvent.change(textarea, { target: { value: "请看 @不存在" } });
+    expect(screen.getByText("没有匹配的成员")).toBeInTheDocument();
+
+    fireEvent.keyDown(textarea, { key: "Escape" });
+    expect(
+      screen.queryByRole("listbox", { name: "@成员选择器" }),
+    ).not.toBeInTheDocument();
+    expect(textarea.value).toBe("请看 @不存在");
+
+    fireEvent.change(textarea, { target: { value: "请看 @队" } });
+    expect(screen.getByRole("listbox", { name: "@成员选择器" })).toBeInTheDocument();
+    fireEvent.mouseDown(document.body);
+    expect(
+      screen.queryByRole("listbox", { name: "@成员选择器" }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.change(textarea, { target: { value: "请看 @队长" } });
+    expect(screen.getByRole("listbox", { name: "@成员选择器" })).toBeInTheDocument();
+    fireEvent.touchStart(document.body);
+    expect(
+      screen.queryByRole("listbox", { name: "@成员选择器" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("selects a member with the arrow keys and Enter, then sends the canonical mention", async () => {
+    renderRoom();
+    await screen.findByText("产品小队");
+
+    const textarea = screen.getByLabelText("群聊消息输入框") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "请 @" } });
+    expect(screen.getByRole("option", { name: /队长甲/ })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    fireEvent.keyDown(textarea, { key: "ArrowDown" });
+    expect(screen.getByRole("option", { name: /成员乙/ })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    fireEvent.keyDown(textarea, { key: "ArrowUp" });
+    expect(screen.getByRole("option", { name: /队长甲/ })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    fireEvent.keyDown(textarea, { key: "ArrowDown" });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+
+    expect(textarea.value).toBe("请 [@成员乙](mention://agent/agent-2) ");
+    expect(
+      screen.queryByRole("listbox", { name: "@成员选择器" }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    await waitFor(() =>
+      expect(mocks.send).toHaveBeenCalledWith({
+        content: "请 [@成员乙](mention://agent/agent-2)",
+        replyToMessageId: undefined,
+        attachmentIds: undefined,
+      }),
+    );
+  });
+
+  it("selects a member by click/tap and closes the picker", async () => {
+    renderRoom();
+    await screen.findByText("产品小队");
+
+    const textarea = screen.getByLabelText("群聊消息输入框") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "你好 @成" } });
+
+    const option = screen.getByRole("option", { name: /成员乙/ });
+    fireEvent.click(option);
+
+    expect(textarea.value).toBe("你好 [@成员乙](mention://agent/agent-2) ");
+    expect(textarea).toHaveFocus();
+    expect(
+      screen.queryByRole("listbox", { name: "@成员选择器" }),
+    ).not.toBeInTheDocument();
   });
 
   it("switches and clears the group room's linked project from the plus menu", async () => {

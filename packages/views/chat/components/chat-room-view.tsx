@@ -103,8 +103,38 @@ import { SessionRenameInput } from "./session-rename-input";
 import { CHAT_COLUMN, CHAT_GUTTER } from "./chat-column";
 import { ChatAttachmentTray } from "./chat-attachment-tray";
 import { ChatAddMenu } from "./chat-add-menu";
+import { escapeMarkdownLabel } from "../../editor/utils/escape-markdown-label";
 
 const EMPTY_DRAFT_UPLOADS: DraftUpload[] = [];
+
+type MentionTrigger = {
+  start: number;
+  end: number;
+  query: string;
+};
+
+function hasMentionQueryStop(query: string): boolean {
+  return /[\s@()]/.test(query) || query.includes("[") || query.includes("]");
+}
+
+function isMentionEmailPrefix(prev: string): boolean {
+  return /[A-Za-z0-9_.%+-]/.test(prev) || prev === "[" || prev === "]";
+}
+
+// Finds an in-progress `@` mention ending at the caret. Requiring whitespace
+// or a non-ASCII boundary before `@` avoids opening on email addresses while
+// still supporting CJK text typed without spaces before the mention.
+function findMentionTrigger(value: string, caret: number): MentionTrigger | null {
+  const end = Math.max(0, Math.min(caret, value.length));
+  const before = value.slice(0, end);
+  const at = before.lastIndexOf("@");
+  if (at < 0) return null;
+  const query = before.slice(at + 1);
+  if (query && hasMentionQueryStop(query)) return null;
+  const prev = at > 0 ? before[at - 1]! : "";
+  if (prev && isMentionEmailPrefix(prev)) return null;
+  return { start: at, end, query };
+}
 const EMPTY_UPLOAD_CTX = {};
 const INERT_UPLOAD_GATE = {
   uploading: false,
@@ -237,6 +267,8 @@ export function ChatRoomView({
     },
   });
 
+  const [mentionTrigger, setMentionTrigger] = useState<MentionTrigger | null>(null);
+  const [mentionIndex, setMentionIndex] = useState(0);
   const [replyTo, setReplyTo] = useState<ChatRoomMessage | null>(null);
   const [olderMessages, setOlderMessages] = useState<ChatRoomMessage[]>([]);
   const previousLatestRef = useRef<ChatRoomMessage[]>([]);
@@ -287,7 +319,10 @@ export function ChatRoomView({
   const [addAgentId, setAddAgentId] = useState("");
   const listRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  const composerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const mentionCaretRef = useRef<number | null>(null);
+  const mentionOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const stickToBottomRef = useRef(true);
   const forceScrollRef = useRef(false);
   const lastProgrammaticScrollTopRef = useRef<number | null>(null);
@@ -322,12 +357,42 @@ export function ChatRoomView({
     setDialog("none");
     setEditingTitle(false);
     setConfirmAction(null);
+    setMentionTrigger(null);
+    setMentionIndex(0);
     setReplyTo(null);
     setOlderMessages([]);
     previousLatestRef.current = [];
     setOlderHasMore(null);
     setLoadingOlder(false);
   }, [roomId]);
+
+  useEffect(() => {
+    if (!mentionTrigger) return;
+    const onOutsidePointerDown = (event: Event) => {
+      if (composerRef.current && !composerRef.current.contains(event.target as Node)) {
+        setMentionTrigger(null);
+        setMentionIndex(0);
+      }
+    };
+    document.addEventListener("mousedown", onOutsidePointerDown);
+    document.addEventListener("touchstart", onOutsidePointerDown);
+    document.addEventListener("pointerdown", onOutsidePointerDown);
+    return () => {
+      document.removeEventListener("mousedown", onOutsidePointerDown);
+      document.removeEventListener("touchstart", onOutsidePointerDown);
+      document.removeEventListener("pointerdown", onOutsidePointerDown);
+    };
+  }, [mentionTrigger]);
+
+  useLayoutEffect(() => {
+    const caret = mentionCaretRef.current;
+    if (caret == null) return;
+    mentionCaretRef.current = null;
+    const el = textareaRef.current;
+    if (!el) return;
+    el.focus();
+    el.setSelectionRange(caret, caret);
+  }, [draft]);
 
   useLayoutEffect(() => {
     const anchor = olderScrollAnchorRef.current;
@@ -441,6 +506,51 @@ export function ChatRoomView({
   );
   const linkedProject = projects.find((p) => p.id === room?.project_id);
 
+  const mentionOptions = useMemo(() => {
+    const query = mentionTrigger?.query.trim().toLowerCase() ?? "";
+    const members = room?.members ?? [];
+    const ordered = [...members].sort((a, b) => {
+      const aLeader = a.role === "leader" || a.agent_id === room?.lead_agent_id ? 0 : 1;
+      const bLeader = b.role === "leader" || b.agent_id === room?.lead_agent_id ? 0 : 1;
+      return aLeader - bLeader;
+    });
+    return ordered
+      .filter((member) => !member.archived)
+      .map((member) => ({
+        agentId: member.agent_id,
+        name: (
+          member.name?.trim() ||
+          agentById.get(member.agent_id)?.name ||
+          member.agent_id.slice(0, 8)
+        ).trim(),
+        role:
+          member.role === "leader" || member.agent_id === room?.lead_agent_id
+            ? "leader"
+            : "member",
+      }))
+      .filter((member) => !query || member.name.toLowerCase().includes(query));
+  }, [agentById, mentionTrigger?.query, room?.lead_agent_id, room?.members]);
+  const activeMentionIndex =
+    mentionOptions.length === 0 ? 0 : Math.min(mentionIndex, mentionOptions.length - 1);
+
+  useEffect(() => {
+    if (!mentionTrigger) return;
+    mentionOptionRefs.current[activeMentionIndex]?.scrollIntoView?.({ block: "nearest" });
+  }, [activeMentionIndex, mentionOptions.length, mentionTrigger]);
+
+  const insertMention = (agentId: string, name: string) => {
+    const trigger = mentionTrigger;
+    if (!trigger) return;
+    const mention = `[@${escapeMarkdownLabel(name)}](mention://agent/${agentId})`;
+    const before = draft.slice(0, trigger.start);
+    const after = draft.slice(trigger.end);
+    const spacer = /^\s/.test(after) ? "" : " ";
+    mentionCaretRef.current = before.length + mention.length + spacer.length;
+    setInputDraft(draftKey, `${before}${mention}${spacer}${after}`);
+    setMentionTrigger(null);
+    setMentionIndex(0);
+  };
+
   const messageSenderName = (m: ChatRoomMessage) => {
     if (m.sender_type === "member") {
       return currentUserName?.trim() || t(($) => $.room.messages.you);
@@ -515,6 +625,8 @@ export function ChatRoomView({
     const repliedTo = replyTo;
     const previousUploads = draftUploads;
     forceScrollRef.current = true;
+    setMentionTrigger(null);
+    setMentionIndex(0);
     clearInputDraft(draftKey);
     try {
       await sendMessage.mutateAsync({
@@ -926,7 +1038,74 @@ export function ChatRoomView({
 
       <div className={cn(CHAT_GUTTER, "relative z-10 pb-3 pt-0")}>
         <div className={CHAT_COLUMN}>
-          <div className="relative">
+          <div
+            ref={composerRef}
+            className="relative"
+            onKeyDown={(e) => {
+              if (e.key === "Escape" && mentionTrigger) {
+                e.preventDefault();
+                e.stopPropagation();
+                setMentionTrigger(null);
+                setMentionIndex(0);
+              }
+            }}
+          >
+            {mentionTrigger && (
+              <div
+                role="listbox"
+                aria-label={t(($) => $.room.composer.mention_aria)}
+                className="absolute bottom-full left-0 z-20 mb-1 max-h-72 w-64 max-w-[calc(100%-1rem)] overflow-y-auto rounded-lg border border-surface-border bg-popover p-1 shadow-menu"
+              >
+                {mentionOptions.length === 0 ? (
+                  <div className="px-2 py-1.5 text-caption text-muted-foreground">
+                    {t(($) => $.room.composer.mention_empty)}
+                  </div>
+                ) : (
+                  mentionOptions.map((option, index) => {
+                    const selected = index === activeMentionIndex;
+                    return (
+                      <button
+                        key={option.agentId}
+                        ref={(el) => {
+                          mentionOptionRefs.current[index] = el;
+                        }}
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        className={cn(
+                          "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-body transition-colors hover:bg-accent",
+                          selected && "bg-accent",
+                        )}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onMouseEnter={() => setMentionIndex(index)}
+                        onClick={() => insertMention(option.agentId, option.name)}
+                      >
+                        <ActorAvatar
+                          actorType="agent"
+                          actorId={option.agentId}
+                          name={option.name}
+                          size="sm"
+                          profileLink={false}
+                        />
+                        <span className="min-w-0 flex-1 truncate">{option.name}</span>
+                        <span
+                          className={cn(
+                            "shrink-0 rounded-sm px-1.5 py-0.5 text-micro",
+                            option.role === "leader"
+                              ? "bg-brand/10 text-brand"
+                              : "bg-muted text-muted-foreground",
+                          )}
+                        >
+                          {option.role === "leader"
+                            ? t(($) => $.room.members.leader)
+                            : t(($) => $.room.members.member)}
+                        </span>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            )}
             <div
               {...dropZoneProps}
               className="relative rounded-lg border border-surface-border bg-surface transition-[border-color,box-shadow] focus-within:border-brand focus-within:ring-2 focus-within:ring-ring/20"
@@ -970,13 +1149,47 @@ export function ChatRoomView({
               <textarea
                 ref={textareaRef}
                 aria-label={t(($) => $.room.composer.input_aria)}
+                aria-expanded={mentionTrigger !== null}
                 className="min-h-16 w-full resize-none bg-transparent px-3 py-2 text-body outline-none placeholder:text-muted-foreground"
                 placeholder={t(($) => $.room.composer.placeholder)}
                 value={draft}
                 onPaste={attachPastedFiles}
-                onChange={(e) => setInputDraft(draftKey, e.target.value)}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setInputDraft(draftKey, next);
+                  const caret = e.target.selectionStart ?? next.length;
+                  setMentionTrigger(findMentionTrigger(next, caret));
+                  setMentionIndex(0);
+                }}
                 onKeyDown={(e) => {
                   if (isImeComposing(e)) return;
+                  if (mentionTrigger) {
+                    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                      if (mentionOptions.length > 0) {
+                        e.preventDefault();
+                        setMentionIndex((index) => {
+                          const current = Math.min(index, mentionOptions.length - 1);
+                          return (
+                            (current +
+                              (e.key === "ArrowDown" ? 1 : -1) +
+                              mentionOptions.length) %
+                            mentionOptions.length
+                          );
+                        });
+                      }
+                      return;
+                    }
+                    if (e.key === "Enter" && !e.shiftKey) {
+                      const option = mentionOptions[activeMentionIndex];
+                      if (option) {
+                        e.preventDefault();
+                        insertMention(option.agentId, option.name);
+                        return;
+                      }
+                      setMentionTrigger(null);
+                      setMentionIndex(0);
+                    }
+                  }
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
                     void handleSend();
