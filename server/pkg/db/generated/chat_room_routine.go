@@ -198,6 +198,14 @@ func (q *Queries) StartChatRoomRoutineRun(ctx context.Context, id, routineID, ro
 		RETURNING `+chatRoomRoutineRunColumns, id, routineID, roomID, workspaceID, plannedAt))
 }
 
+// SetChatRoomRoutineRunTriggerMessage persists the trigger message as soon as
+// it is created, so a retry of the same plan reuses it instead of posting a
+// duplicate routine message into the room.
+func (q *Queries) SetChatRoomRoutineRunTriggerMessage(ctx context.Context, id, triggerMessageID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, `UPDATE chat_room_routine_run SET trigger_message_id = $2 WHERE id = $1`, id, triggerMessageID)
+	return err
+}
+
 func (q *Queries) FinishChatRoomRoutineRun(ctx context.Context, id pgtype.UUID, status string, triggerMessageID pgtype.UUID, taskCount int, errText string) (ChatRoomRoutineRun, error) {
 	return scanChatRoomRoutineRun(q.db.QueryRow(ctx, `
 		UPDATE chat_room_routine_run SET

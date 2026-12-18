@@ -311,6 +311,7 @@ export function ChatRoomView({
   const [searchKind, setSearchKind] = useState("all");
   const [searchFrom, setSearchFrom] = useState("");
   const [searchTo, setSearchTo] = useState("");
+  const [searchTaskId, setSearchTaskId] = useState("");
   const [searchResults, setSearchResults] = useState<ChatRoomMessageSearchResult[]>([]);
   const [searchHasMore, setSearchHasMore] = useState(false);
   const [searchNextBefore, setSearchNextBefore] = useState<number | undefined>(undefined);
@@ -370,6 +371,7 @@ export function ChatRoomView({
     setSearchKind("all");
     setSearchFrom("");
     setSearchTo("");
+    setSearchTaskId("");
     setSearchResults([]);
     setSearchHasMore(false);
     setSearchNextBefore(undefined);
@@ -756,12 +758,19 @@ export function ChatRoomView({
     if (append && (!searchHasMore || !searchNextBefore)) return;
     setSearchLoading(true);
     try {
+      const fromIso = searchFrom
+        ? new Date(`${searchFrom}T00:00:00`).toISOString()
+        : undefined;
+      const toIso = searchTo
+        ? new Date(`${searchTo}T23:59:59.999`).toISOString()
+        : undefined;
       const res = await api.searchChatRoomMessages(roomId, {
         q: searchQ.trim() || undefined,
         sender: searchSender !== "all" ? searchSender : undefined,
         kind: searchKind !== "all" ? searchKind : undefined,
-        from: searchFrom || undefined,
-        to: searchTo || undefined,
+        task_id: searchTaskId.trim() || undefined,
+        from: fromIso,
+        to: toIso,
         limit: 30,
         before_sequence: append ? searchNextBefore : undefined,
       });
@@ -780,24 +789,28 @@ export function ChatRoomView({
     setDialog("none");
     if (!messages.some((m) => m.id === message.id)) {
       try {
-        const res = await api.listChatRoomMessages(roomId, {
-          before_sequence: message.sequence + 1,
-          limit: 100,
-        });
-        if (res.messages.length > 0) {
-          setOlderMessages((prev) => {
-            const byId = new Map(prev.map((m) => [m.id, m]));
-            for (const m of res.messages) byId.set(m.id, m);
-            if (!byId.has(message.id)) byId.set(message.id, message);
-            return [...byId.values()].sort((a, b) => a.sequence - b.sequence);
+        // Fill forward from the target all the way to the latest message so
+        // the loaded window stays contiguous (no gap between target and live
+        // window) and "load older" keeps working from the new oldest message.
+        let cursor = Math.max(0, message.sequence - 1);
+        const collected: ChatRoomMessage[] = [];
+        for (let page = 0; page < 25; page += 1) {
+          const res = await api.listChatRoomMessages(roomId, {
+            after_sequence: cursor,
+            limit: 200,
           });
-        } else {
-          setOlderMessages((prev) => {
-            const byId = new Map(prev.map((m) => [m.id, m]));
-            byId.set(message.id, message);
-            return [...byId.values()].sort((a, b) => a.sequence - b.sequence);
-          });
+          if (res.messages.length === 0) break;
+          collected.push(...res.messages);
+          const last = res.messages[res.messages.length - 1]!;
+          cursor = last.sequence;
+          if (!res.has_more) break;
         }
+        setOlderMessages((prev) => {
+          const byId = new Map(prev.map((m) => [m.id, m]));
+          for (const m of collected) byId.set(m.id, m);
+          if (!byId.has(message.id)) byId.set(message.id, message);
+          return [...byId.values()].sort((a, b) => a.sequence - b.sequence);
+        });
       } catch {
         // Still attempt to highlight an in-memory message below.
       }
@@ -853,10 +866,8 @@ export function ChatRoomView({
       timezone: routineTimezone.trim() || "UTC",
       target_mode: routineTargetMode,
       target_agent_ids: routineTargetMode === "members" ? routineAgents : [],
-      ...(routineMaxRuns.trim() ? { max_runs: Number(routineMaxRuns) } : {}),
-      ...(routineMaxRunsPerDay.trim()
-        ? { max_runs_per_day: Number(routineMaxRunsPerDay) }
-        : {}),
+      max_runs: routineMaxRuns.trim() ? Number(routineMaxRuns) : null,
+      max_runs_per_day: routineMaxRunsPerDay.trim() ? Number(routineMaxRunsPerDay) : null,
       missed_policy: routineMissedPolicy,
     };
     try {
@@ -1788,7 +1799,7 @@ export function ChatRoomView({
                 {searchLoading ? t(($) => $.room.search.searching) : t(($) => $.room.search.action)}
               </Button>
             </div>
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
               <select
                 aria-label={t(($) => $.room.search.sender_label)}
                 className={cn(roomSelectClassName, "w-full")}
@@ -1818,6 +1829,12 @@ export function ChatRoomView({
                 <option value="system">{t(($) => $.room.search.kind_system)}</option>
                 <option value="approval">{t(($) => $.room.search.kind_approval)}</option>
               </select>
+              <Input
+                aria-label={t(($) => $.room.search.task_label)}
+                placeholder={t(($) => $.room.search.task_placeholder)}
+                value={searchTaskId}
+                onChange={(e) => setSearchTaskId(e.target.value)}
+              />
               <Input
                 type="date"
                 aria-label={t(($) => $.room.search.from_label)}
@@ -2054,6 +2071,23 @@ export function ChatRoomView({
                     </span>
                   )}
                   <span>{t(($) => $.room.routines.run_count, { count: routine.run_count })}</span>
+                  {routine.max_runs ? (
+                    <span>
+                      {t(($) => $.room.routines.max_runs_summary, { count: routine.max_runs })}
+                    </span>
+                  ) : null}
+                  {routine.max_runs_per_day ? (
+                    <span>
+                      {t(($) => $.room.routines.max_per_day_summary, {
+                        count: routine.max_runs_per_day,
+                      })}
+                    </span>
+                  ) : null}
+                  <span>
+                    {routine.missed_policy === "catch_up"
+                      ? t(($) => $.room.routines.missed_summary_catch_up)
+                      : t(($) => $.room.routines.missed_summary_skip)}
+                  </span>
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   <Button variant="outline" size="sm" onClick={() => void handleToggleRoutine(routine)}>

@@ -256,6 +256,18 @@ func TestChatRoomRoutine_CRUDValidationAndManagement(t *testing.T) {
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "请汇报进展和阻塞") || !strings.Contains(w.Body.String(), "catch_up") {
 		t.Fatalf("update routine: %d %s", w.Code, w.Body.String())
 	}
+	// Clearing max_runs/max_runs_per_day with explicit null works, while an
+	// omitted field preserves the existing value.
+	w = callChatRoomHandler(t, testHandler.UpdateChatRoomRoutine, http.MethodPatch, "/api/chat/rooms/"+fx.RoomID+"/routines/"+routine.ID,
+		map[string]any{"name": "改名保留上限"}, map[string]string{"roomId": fx.RoomID, "routineId": routine.ID})
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"max_runs":5`) {
+		t.Fatalf("omitted limits should be preserved: %d %s", w.Code, w.Body.String())
+	}
+	w = callChatRoomHandler(t, testHandler.UpdateChatRoomRoutine, http.MethodPatch, "/api/chat/rooms/"+fx.RoomID+"/routines/"+routine.ID,
+		map[string]any{"max_runs": nil, "max_runs_per_day": nil}, map[string]string{"roomId": fx.RoomID, "routineId": routine.ID})
+	if w.Code != http.StatusOK || strings.Contains(w.Body.String(), `"max_runs"`) || strings.Contains(w.Body.String(), `"max_runs_per_day"`) {
+		t.Fatalf("explicit null should clear limits: %d %s", w.Code, w.Body.String())
+	}
 	// Pause / resume.
 	w = callChatRoomHandler(t, testHandler.PauseChatRoomRoutine, http.MethodPost, "/api/chat/rooms/"+fx.RoomID+"/routines/"+routine.ID+"/pause", nil, map[string]string{"roomId": fx.RoomID, "routineId": routine.ID})
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"paused"`) {
@@ -390,7 +402,8 @@ func TestChatRoomRoutine_DispatchDeliveryLimitsAndNestingGuard(t *testing.T) {
 		t.Fatalf("catch_up run = %+v err=%v", catchRun, err)
 	}
 
-	// max_runs auto-pauses after reaching the cap.
+	// max_runs auto-pauses immediately after the final successful run, without
+	// waiting for (or producing) an extra skipped occurrence.
 	limited, code, body := createRoutineViaHandler(t, fx.RoomID, map[string]any{
 		"instruction": "只跑一次", "schedule_type": "interval", "interval_seconds": 180, "max_runs": 1,
 	})
@@ -402,23 +415,16 @@ func TestChatRoomRoutine_DispatchDeliveryLimitsAndNestingGuard(t *testing.T) {
 	if _, err := testHandler.DispatchChatRoomRoutineForPlan(ctx, storedLimited, storedLimited.NextRunAt.Time, 1); err != nil {
 		t.Fatalf("first limited run: %v", err)
 	}
-	reloaded, _ := testHandler.Queries.GetChatRoomRoutine(ctx, parseUUID(limited.ID))
-	now = reloaded.NextRunAt.Time.Add(time.Second)
-	secondRun, err := testHandler.DispatchChatRoomRoutineForPlan(ctx, reloaded, reloaded.NextRunAt.Time, 1)
-	if err != nil {
-		t.Fatalf("second limited run: %v", err)
-	}
-	if secondRun.Status != "skipped" || !strings.Contains(secondRun.Error, "max_runs") {
-		t.Fatalf("limited second run = %+v", secondRun)
-	}
 	paused, _ := testHandler.Queries.GetChatRoomRoutine(ctx, parseUUID(limited.ID))
-	if paused.Status != "paused" {
-		t.Fatalf("limited routine status = %q, want paused", paused.Status)
+	if paused.Status != "paused" || paused.NextRunAt.Valid {
+		t.Fatalf("limited routine should pause immediately with no next_run_at: %+v", paused)
 	}
-
+	if paused.RunCount != 1 {
+		t.Fatalf("limited routine run_count = %d, want 1", paused.RunCount)
+	}
 }
 
-func TestChatRoomRoutine_TargetMembersAndRetryDoesNotDuplicateMessage(t *testing.T) {
+func TestChatRoomRoutine_TargetMembersOnly(t *testing.T) {
 	requireDB(t)
 	fx := newChatRoomTestFixture(t, "", 1)
 	ctx := context.Background()
@@ -507,5 +513,168 @@ func TestChatRoomRoutine_Legacy013RoomWorks(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("legacy room did not publish routine reply: %+v", roomMessages(t, fx.RoomID))
+	}
+}
+
+func TestChatRoomRoutine_RetryReusesMessageAndNoFallbackInMembersMode(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 1)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	prevNow := chatRoomRoutineNow
+	chatRoomRoutineNow = func() time.Time { return now }
+	t.Cleanup(func() { chatRoomRoutineNow = prevNow })
+
+	routine, code, body := createRoutineViaHandler(t, fx.RoomID, map[string]any{
+		"name": "重试测试", "instruction": "只发给指定成员",
+		"schedule_type": "interval", "interval_seconds": 180,
+		"target_mode": "members", "target_agent_ids": []string{fx.Members[1]},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create routine: %d %s", code, body)
+	}
+	stored, _ := testHandler.Queries.GetChatRoomRoutine(ctx, parseUUID(routine.ID))
+	plannedAt := stored.NextRunAt.Time
+	now = plannedAt
+
+	// Make the selected member unavailable: members mode must fail rather than
+	// fall back to route/leader or another member.
+	if _, err := testPool.Exec(ctx, `UPDATE agent SET archived_at = now() WHERE id = $1`, parseUUID(fx.Members[1])); err != nil {
+		t.Fatalf("archive target agent: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(ctx, `UPDATE agent SET archived_at = NULL WHERE id = $1`, parseUUID(fx.Members[1]))
+	})
+	run1, err := testHandler.DispatchChatRoomRoutineForPlan(ctx, stored, plannedAt, 1)
+	if err == nil {
+		t.Fatalf("expected first attempt to fail when selected member unavailable, got run %+v", run1)
+	}
+	if run1.Status != "failed" || !run1.TriggerMessageID.Valid {
+		t.Fatalf("failed attempt should persist trigger_message_id: %+v", run1)
+	}
+	countRoutineMessages := func() int {
+		var n int
+		if err := testPool.QueryRow(ctx, `SELECT count(*)::int FROM chat_room_message WHERE room_id = $1 AND message_kind = 'routine'`, fx.RoomID).Scan(&n); err != nil {
+			t.Fatalf("count routine messages: %v", err)
+		}
+		return n
+	}
+	countTasksForTrigger := func() int {
+		var n int
+		if err := testPool.QueryRow(ctx, `SELECT count(*)::int FROM chat_room_task WHERE room_id = $1 AND trigger_message_id = $2`, fx.RoomID, run1.TriggerMessageID).Scan(&n); err != nil {
+			t.Fatalf("count tasks: %v", err)
+		}
+		return n
+	}
+	if got := countRoutineMessages(); got != 1 {
+		t.Fatalf("after failed attempt routine messages = %d, want 1", got)
+	}
+	if got := countTasksForTrigger(); got != 0 {
+		t.Fatalf("members-mode failure fell back to other targets: tasks=%d", got)
+	}
+
+	// Retry of the same plan reuses the persisted trigger message.
+	runRetry, err := testHandler.DispatchChatRoomRoutineForPlan(ctx, stored, plannedAt, 2)
+	if err == nil {
+		t.Fatalf("expected retry to still fail while member unavailable, got %+v", runRetry)
+	}
+	if got := countRoutineMessages(); got != 1 {
+		t.Fatalf("failed retry duplicated routine message: count=%d", got)
+	}
+
+	// Member becomes available: next retry succeeds and does not duplicate
+	// message or task.
+	if _, err := testPool.Exec(ctx, `UPDATE agent SET archived_at = NULL WHERE id = $1`, parseUUID(fx.Members[1])); err != nil {
+		t.Fatalf("restore target agent: %v", err)
+	}
+	runOK, err := testHandler.DispatchChatRoomRoutineForPlan(ctx, stored, plannedAt, 3)
+	if err != nil {
+		t.Fatalf("retry after restore: %v", err)
+	}
+	if runOK.Status != "succeeded" || runOK.TriggerMessageID != run1.TriggerMessageID {
+		t.Fatalf("retry success should reuse trigger message: %+v", runOK)
+	}
+	if got := countRoutineMessages(); got != 1 {
+		t.Fatalf("successful retry duplicated routine message: count=%d", got)
+	}
+	if got := countTasksForTrigger(); got != 1 {
+		t.Fatalf("successful retry tasks = %d, want 1", got)
+	}
+}
+
+func TestChatRoomRoutine_FinalFailureAdvancesAndArchivedRoomResumes(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 1)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	prevNow := chatRoomRoutineNow
+	chatRoomRoutineNow = func() time.Time { return now }
+	t.Cleanup(func() { chatRoomRoutineNow = prevNow })
+
+	// Final attempt failure advances next_run_at so the scheduler is not wedged.
+	routine, code, body := createRoutineViaHandler(t, fx.RoomID, map[string]any{
+		"instruction": "最终失败推进计划", "schedule_type": "interval", "interval_seconds": 180,
+		"target_mode": "members", "target_agent_ids": []string{fx.Members[1]},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create routine: %d %s", code, body)
+	}
+	stored, _ := testHandler.Queries.GetChatRoomRoutine(ctx, parseUUID(routine.ID))
+	plannedAt := stored.NextRunAt.Time
+	now = plannedAt
+	if _, err := testPool.Exec(ctx, `UPDATE agent SET archived_at = now() WHERE id = $1`, parseUUID(fx.Members[1])); err != nil {
+		t.Fatalf("archive target agent: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(ctx, `UPDATE agent SET archived_at = NULL WHERE id = $1`, parseUUID(fx.Members[1]))
+	})
+	finalRun, err := testHandler.DispatchChatRoomRoutineForPlan(ctx, stored, plannedAt, chatRoomRoutineMaxAttempts)
+	if err != nil {
+		t.Fatalf("final attempt should return nil error after recording failure: %v", err)
+	}
+	if finalRun.Status != "failed" {
+		t.Fatalf("final run status = %q, want failed", finalRun.Status)
+	}
+	afterFail, _ := testHandler.Queries.GetChatRoomRoutine(ctx, parseUUID(routine.ID))
+	if !afterFail.NextRunAt.Valid || !afterFail.NextRunAt.Time.After(plannedAt) {
+		t.Fatalf("final failure did not advance next_run_at: %+v", afterFail)
+	}
+	if afterFail.Status != "active" {
+		t.Fatalf("routine status after final failure = %q, want active", afterFail.Status)
+	}
+
+	// Archiving a room skips and advances the plan; unarchiving lets the next
+	// occurrence fire instead of staying stuck on the consumed plan time.
+	archiveRoutine, code, body := createRoutineViaHandler(t, fx.RoomID, map[string]any{
+		"instruction": "归档群恢复", "schedule_type": "interval", "interval_seconds": 180,
+		"target_mode": "members", "target_agent_ids": []string{fx.LeadID},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create archive routine: %d %s", code, body)
+	}
+	storedArchive, _ := testHandler.Queries.GetChatRoomRoutine(ctx, parseUUID(archiveRoutine.ID))
+	archivePlan := storedArchive.NextRunAt.Time
+	now = archivePlan
+	if _, err := testPool.Exec(ctx, `UPDATE chat_room SET status = 'archived' WHERE id = $1`, parseUUID(fx.RoomID)); err != nil {
+		t.Fatalf("archive room: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(ctx, `UPDATE chat_room SET status = 'active' WHERE id = $1`, parseUUID(fx.RoomID))
+	})
+	skipped, err := testHandler.DispatchChatRoomRoutineForPlan(ctx, storedArchive, archivePlan, 1)
+	if err != nil || skipped.Status != "skipped" || skipped.Error != "room_inactive" {
+		t.Fatalf("archived room dispatch = %+v err=%v", skipped, err)
+	}
+	afterArchive, _ := testHandler.Queries.GetChatRoomRoutine(ctx, parseUUID(archiveRoutine.ID))
+	if !afterArchive.NextRunAt.Valid || !afterArchive.NextRunAt.Time.After(archivePlan) || afterArchive.Status != "active" {
+		t.Fatalf("archived skip did not advance routine: %+v", afterArchive)
+	}
+	if _, err := testPool.Exec(ctx, `UPDATE chat_room SET status = 'active' WHERE id = $1`, parseUUID(fx.RoomID)); err != nil {
+		t.Fatalf("unarchive room: %v", err)
+	}
+	now = afterArchive.NextRunAt.Time
+	resumed, err := testHandler.DispatchChatRoomRoutineForPlan(ctx, afterArchive, afterArchive.NextRunAt.Time, 1)
+	if err != nil || resumed.Status != "succeeded" {
+		t.Fatalf("resumed dispatch after unarchive = %+v err=%v", resumed, err)
 	}
 }

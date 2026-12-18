@@ -516,7 +516,9 @@
       "to_label": "To date",
       "empty": "No matching messages in this group chat.",
       "load_more": "Load more results",
-      "failed": "Search failed"
+      "failed": "Search failed",
+      "task_label": "Task id",
+      "task_placeholder": "Filter by task id"
     },
     "routines": {
       "title": "Scheduled routines",
@@ -569,7 +571,11 @@
       "delete_success": "Routine deleted",
       "delete_failed": "Failed to delete routine",
       "toggle_failed": "Failed to update routine status",
-      "runs_failed": "Failed to load routine runs"
+      "runs_failed": "Failed to load routine runs",
+      "max_runs_summary": "Max {{count}} runs",
+      "max_per_day_summary": "Max {{count}}/day",
+      "missed_summary_skip": "Missed: skip",
+      "missed_summary_catch_up": "Missed: catch up once"
     }
   },
   "model_picker": {

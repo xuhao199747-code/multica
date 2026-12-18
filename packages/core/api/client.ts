@@ -5105,8 +5105,8 @@ export class ApiClient {
       timezone?: string;
       target_mode?: "route" | "members";
       target_agent_ids?: string[];
-      max_runs?: number;
-      max_runs_per_day?: number;
+      max_runs?: number | null;
+      max_runs_per_day?: number | null;
       missed_policy?: "skip" | "catch_up";
     },
   ): Promise<import("../types").ChatRoomRoutine> {
@@ -5128,8 +5128,8 @@ export class ApiClient {
       timezone: string;
       target_mode: "route" | "members";
       target_agent_ids: string[];
-      max_runs: number;
-      max_runs_per_day: number;
+      max_runs: number | null;
+      max_runs_per_day: number | null;
       missed_policy: "skip" | "catch_up";
     }>,
   ): Promise<import("../types").ChatRoomRoutine> {

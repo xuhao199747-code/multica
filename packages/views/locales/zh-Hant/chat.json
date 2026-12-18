@@ -516,7 +516,9 @@
       "to_label": "结束日期",
       "empty": "本群没有匹配的消息。",
       "load_more": "加载更多结果",
-      "failed": "搜索失败"
+      "failed": "搜索失败",
+      "task_label": "任务 ID",
+      "task_placeholder": "按任务 ID 筛选"
     },
     "routines": {
       "title": "群定时任务",
@@ -569,7 +571,11 @@
       "delete_success": "定时任务已删除",
       "delete_failed": "删除定时任务失败",
       "toggle_failed": "更新定时任务状态失败",
-      "runs_failed": "加载运行记录失败"
+      "runs_failed": "加载运行记录失败",
+      "max_runs_summary": "最多 {{count}} 次",
+      "max_per_day_summary": "每天最多 {{count}} 次",
+      "missed_summary_skip": "错过：跳过",
+      "missed_summary_catch_up": "错过：补跑一次"
     }
   },
   "model_picker": {

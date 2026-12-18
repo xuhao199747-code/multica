@@ -9,6 +9,7 @@ import type {
   Agent,
   ChatRoom,
   ChatRoomMessage,
+  ChatRoomRoutine,
   Project,
   TaskMessagePayload,
 } from "@multica/core/types";
@@ -58,6 +59,7 @@ const state = vi.hoisted(() => ({
   limit: 32,
   maxChars: 500,
   nextSequence: 10,
+  routines: [] as ChatRoomRoutine[],
 }));
 
 const listTaskMessages = vi.hoisted(() => vi.fn(async () => [] as TaskMessagePayload[]));
@@ -129,7 +131,11 @@ vi.mock("@multica/core/chat/rooms", () => ({
   }),
   chatRoomRoutinesOptions: () => ({
     queryKey: ["test-routines"],
-    queryFn: async () => ({ routines: [], min_interval_seconds: 180, default_timezone: "UTC" }),
+    queryFn: async () => ({
+      routines: state.routines,
+      min_interval_seconds: 180,
+      default_timezone: "UTC",
+    }),
   }),
   chatRoomMemoriesOptions: () => ({
     queryKey: ["test-memories"],
@@ -344,6 +350,7 @@ beforeEach(() => {
   state.limit = 32;
   state.maxChars = 500;
   state.nextSequence = 10;
+  state.routines = [];
   copyTextMock.mockResolvedValue(true);
   uploadFileMock.mockResolvedValue({
     id: "att-1",
@@ -1370,11 +1377,18 @@ describe("ChatRoomView", () => {
     await screen.findByText("我们决定下周一上线");
     fireEvent.click(screen.getByRole("button", { name: "搜索聊天记录" }));
     fireEvent.change(screen.getByTestId("room-search-input"), { target: { value: "上线" } });
+    fireEvent.change(screen.getByLabelText("任务 ID"), { target: { value: "task-9" } });
+    fireEvent.change(screen.getByLabelText("开始日期"), { target: { value: "2026-12-16" } });
     fireEvent.click(screen.getByRole("button", { name: "搜索" }));
     const result = await screen.findByTestId(`room-search-result-${target.id}`);
     expect(searchMessagesMock).toHaveBeenCalledWith(
       "room-1",
-      expect.objectContaining({ q: "上线", limit: 30 }),
+      expect.objectContaining({
+        q: "上线",
+        task_id: "task-9",
+        from: new Date("2026-12-16T00:00:00").toISOString(),
+        limit: 30,
+      }),
     );
     expect(within(result).getByText("上线")).toBeInTheDocument();
     fireEvent.click(result);
@@ -1401,6 +1415,87 @@ describe("ChatRoomView", () => {
           timezone: "UTC",
           target_mode: "route",
           missed_policy: "skip",
+        }),
+      ),
+    );
+  });
+
+  it("fills forward from an old search hit to the latest message without a gap", async () => {
+    const all = makeMessages(300);
+    state.messages = all.slice(140); // live window: m141..m300
+    const target = all[4]!; // m5, far outside the live window
+    searchMessagesMock.mockResolvedValue({
+      results: [{ ...target, snippet: "早期消息" }],
+      has_more: false,
+    });
+    listOlderMessagesMock.mockImplementation(
+      async (_id: string, params: { after_sequence?: number }) => {
+        if (params.after_sequence === 4) {
+          return { messages: all.slice(4, 204), next_sequence: 300, has_more: true };
+        }
+        if (params.after_sequence === 204) {
+          return { messages: all.slice(204, 300), next_sequence: 300, has_more: false };
+        }
+        return { messages: [], next_sequence: 300, has_more: false };
+      },
+    );
+    renderRoom();
+    await screen.findByTestId("room-message-m141");
+    fireEvent.click(screen.getByRole("button", { name: "搜索聊天记录" }));
+    fireEvent.click(screen.getByRole("button", { name: "搜索" }));
+    const result = await screen.findByTestId("room-search-result-m5");
+    fireEvent.click(result);
+    await waitFor(() => expect(screen.getByTestId("room-message-m5")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByTestId("room-message-m300")).toBeInTheDocument());
+    expect(listOlderMessagesMock).toHaveBeenCalledWith(
+      "room-1",
+      expect.objectContaining({ after_sequence: 4, limit: 200 }),
+    );
+    expect(listOlderMessagesMock).toHaveBeenCalledWith(
+      "room-1",
+      expect.objectContaining({ after_sequence: 204, limit: 200 }),
+    );
+  });
+
+  it("shows routine limits/missed policy and can clear limits on edit", async () => {
+    state.routines = [
+      {
+        id: "routine-1",
+        workspace_id: "ws-1",
+        room_id: "room-1",
+        name: "日报提醒",
+        instruction: "写日报",
+        schedule_type: "interval",
+        interval_seconds: 300,
+        timezone: "UTC",
+        target_mode: "route",
+        target_agent_ids: [],
+        status: "active",
+        max_runs: 5,
+        max_runs_per_day: 2,
+        missed_policy: "catch_up",
+        run_count: 1,
+        created_by_type: "member",
+        created_at: NOW,
+        updated_at: NOW,
+      },
+    ];
+    renderRoom();
+    await screen.findByText("产品小队");
+    openRoomMenu();
+    clickMenuItem("群定时任务");
+    await screen.findByText("日报提醒");
+    expect(screen.getByText("最多 5 次")).toBeInTheDocument();
+    expect(screen.getByText("每天最多 2 次")).toBeInTheDocument();
+    expect(screen.getByText("错过：补跑一次")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /编辑/ }));
+    fireEvent.change(screen.getByLabelText("总次数上限"), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存定时任务" }));
+    await waitFor(() =>
+      expect(mocks.updateRoutine).toHaveBeenCalledWith(
+        expect.objectContaining({
+          routineId: "routine-1",
+          data: expect.objectContaining({ max_runs: null }),
         }),
       ),
     );

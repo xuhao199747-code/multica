@@ -28,6 +28,8 @@ const (
 	chatRoomRoutineMaxInstructionLen  = 4000
 	chatRoomRoutineMaxNameLen         = 120
 	chatRoomRoutineDefaultTimezone    = "UTC"
+	// Keep in sync with scheduler.ChatRoomRoutineDispatchJob MaxAttempts.
+	chatRoomRoutineMaxAttempts = 3
 )
 
 var (
@@ -135,18 +137,39 @@ func chatRoomRoutineRunToResponse(r db.ChatRoomRoutineRun) ChatRoomRoutineRunRes
 	}
 }
 
+// routineNullableInt distinguishes "omitted" from an explicit JSON null so
+// update can clear max_runs / max_runs_per_day after they were set.
+type routineNullableInt struct {
+	Set   bool
+	Value *int
+}
+
+func (n *routineNullableInt) UnmarshalJSON(data []byte) error {
+	n.Set = true
+	if strings.TrimSpace(string(data)) == "null" {
+		n.Value = nil
+		return nil
+	}
+	var v int
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	n.Value = &v
+	return nil
+}
+
 type chatRoomRoutineRequest struct {
-	Name            *string   `json:"name"`
-	Instruction     *string   `json:"instruction"`
-	ScheduleType    *string   `json:"schedule_type"`
-	CronExpression  *string   `json:"cron_expression"`
-	IntervalSeconds *int      `json:"interval_seconds"`
-	Timezone        *string   `json:"timezone"`
-	TargetMode      *string   `json:"target_mode"`
-	TargetAgentIDs  *[]string `json:"target_agent_ids"`
-	MaxRuns         *int      `json:"max_runs"`
-	MaxRunsPerDay   *int      `json:"max_runs_per_day"`
-	MissedPolicy    *string   `json:"missed_policy"`
+	Name            *string            `json:"name"`
+	Instruction     *string            `json:"instruction"`
+	ScheduleType    *string            `json:"schedule_type"`
+	CronExpression  *string            `json:"cron_expression"`
+	IntervalSeconds *int               `json:"interval_seconds"`
+	Timezone        *string            `json:"timezone"`
+	TargetMode      *string            `json:"target_mode"`
+	TargetAgentIDs  *[]string          `json:"target_agent_ids"`
+	MaxRuns         routineNullableInt `json:"max_runs"`
+	MaxRunsPerDay   routineNullableInt `json:"max_runs_per_day"`
+	MissedPolicy    *string            `json:"missed_policy"`
 }
 
 type validatedChatRoomRoutine struct {
@@ -353,8 +376,8 @@ func (h *Handler) validateChatRoomRoutine(ctx context.Context, room db.ChatRoom,
 		return out, errors.New("invalid missed_policy")
 	}
 	maxRuns := oldMaxRuns
-	if req.MaxRuns != nil {
-		maxRuns = req.MaxRuns
+	if req.MaxRuns.Set {
+		maxRuns = req.MaxRuns.Value
 	}
 	if maxRuns != nil {
 		if *maxRuns <= 0 {
@@ -363,8 +386,8 @@ func (h *Handler) validateChatRoomRoutine(ctx context.Context, room db.ChatRoom,
 		out.MaxRuns = pgtype.Int4{Int32: int32(*maxRuns), Valid: true}
 	}
 	maxPerDay := oldMaxRunsPerDay
-	if req.MaxRunsPerDay != nil {
-		maxPerDay = req.MaxRunsPerDay
+	if req.MaxRunsPerDay.Set {
+		maxPerDay = req.MaxRunsPerDay.Value
 	}
 	if maxPerDay != nil {
 		if *maxPerDay <= 0 {
@@ -856,6 +879,14 @@ func (h *Handler) advanceRoutineAfterRun(ctx context.Context, room db.ChatRoom, 
 	return h.Queries.AdvanceChatRoomRoutine(ctx, routine.ID, pgtype.Timestamptz{Time: next, Valid: true}, pgtype.Timestamptz{Time: now, Valid: true}, increment)
 }
 
+func (h *Handler) pauseRoutineIfMaxRunsReached(ctx context.Context, room db.ChatRoom, routine db.ChatRoomRoutine) {
+	if routine.MaxRuns.Valid && routine.RunCount >= int64(routine.MaxRuns.Int32) {
+		if _, err := h.Queries.SetChatRoomRoutineStatus(ctx, routine.ID, room.ID, "paused", pgtype.Timestamptz{}); err != nil {
+			slog.Warn("chat room routine: pause after max_runs failed", "routine_id", uuidToString(routine.ID), "error", err)
+		}
+	}
+}
+
 // DispatchChatRoomRoutineForPlan is called by the DB-backed scheduler for one
 // (routine, planned_at) occurrence. It is idempotent per plan via the run row
 // and the routine's next_run_at; delivery is backend-only so 0.13.0 daemons
@@ -869,6 +900,9 @@ func (h *Handler) DispatchChatRoomRoutineForPlan(ctx context.Context, routineArg
 	if err != nil {
 		return db.ChatRoomRoutineRun{}, err
 	}
+	if attempt < 1 {
+		attempt = 1
+	}
 	now := chatRoomRoutineNow()
 	planTS := pgtype.Timestamptz{Time: plannedAt.UTC(), Valid: true}
 	run, err := h.Queries.StartChatRoomRoutineRun(ctx, dbid.NewV7(), routine.ID, room.ID, room.WorkspaceID, planTS)
@@ -880,10 +914,33 @@ func (h *Handler) DispatchChatRoomRoutineForPlan(ctx context.Context, routineArg
 		if finished.ID.Valid {
 			run = finished
 		}
+		if attempt >= chatRoomRoutineMaxAttempts {
+			// Final attempt: advance past this plan so the scheduler can move
+			// on to the next occurrence instead of wedging on a FAILED row
+			// that can no longer be claimed. The failure stays visible in
+			// chat_room_routine_run.
+			if _, aerr := h.advanceRoutineAfterRun(ctx, room, routine, now, now, false); aerr != nil {
+				slog.Warn("chat room routine: advance after final failure failed",
+					"routine_id", uuidToString(routine.ID), "planned_at", plannedAt.UTC(), "error", aerr)
+			}
+			return run, nil
+		}
 		return run, err
 	}
 	if room.Status != "active" || routine.Status != "active" {
-		return h.Queries.FinishChatRoomRoutineRun(ctx, run.ID, "skipped", pgtype.UUID{}, 0, "room_or_routine_inactive")
+		reason := "routine_inactive"
+		if room.Status != "active" {
+			reason = "room_inactive"
+			// Advance past the missed slot so an unarchived room resumes on
+			// its next occurrence instead of sticking on a consumed plan time.
+			if routine.Status == "active" {
+				if _, aerr := h.advanceRoutineAfterRun(ctx, room, routine, now, now, false); aerr != nil {
+					slog.Warn("chat room routine: advance after inactive room failed",
+						"routine_id", uuidToString(routine.ID), "error", aerr)
+				}
+			}
+		}
+		return h.Queries.FinishChatRoomRoutineRun(ctx, run.ID, "skipped", pgtype.UUID{}, 0, reason)
 	}
 	if routine.MaxRuns.Valid && routine.RunCount >= int64(routine.MaxRuns.Int32) {
 		_, _ = h.Queries.SetChatRoomRoutineStatus(ctx, routine.ID, room.ID, "paused", pgtype.Timestamptz{})
@@ -945,6 +1002,12 @@ func (h *Handler) DispatchChatRoomRoutineForPlan(ctx context.Context, routineArg
 		if serr != nil {
 			return fail(serr)
 		}
+		// Persist immediately so a retry of this same plan loads the existing
+		// message rather than posting a duplicate routine message.
+		if perr := h.Queries.SetChatRoomRoutineRunTriggerMessage(ctx, run.ID, msg.ID); perr != nil {
+			return fail(perr)
+		}
+		run.TriggerMessageID = msg.ID
 		h.publishChatRoom(protocol.EventChatRoomMessage, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
 			"room_id": uuidToString(room.ID), "message": chatRoomMessageToResponse(msg),
 		})
@@ -952,13 +1015,19 @@ func (h *Handler) DispatchChatRoomRoutineForPlan(ctx context.Context, routineArg
 
 	// If a prior attempt already created tasks for this trigger, don't duplicate.
 	if tasks, terr := h.Queries.ListChatRoomTasks(ctx, room.ID, 100); terr == nil {
+		existingCount := 0
 		for _, t := range tasks {
 			if t.TriggerMessageID.Valid && uuidToString(t.TriggerMessageID) == uuidToString(msg.ID) {
-				if _, aerr := h.advanceRoutineAfterRun(ctx, room, routine, plannedAt.UTC(), now, true); aerr != nil {
-					return fail(aerr)
-				}
-				return h.Queries.FinishChatRoomRoutineRun(ctx, run.ID, "succeeded", msg.ID, int(run.TaskCount), "")
+				existingCount++
 			}
+		}
+		if existingCount > 0 {
+			updated, aerr := h.advanceRoutineAfterRun(ctx, room, routine, plannedAt.UTC(), now, true)
+			if aerr != nil {
+				return fail(aerr)
+			}
+			h.pauseRoutineIfMaxRunsReached(ctx, room, updated)
+			return h.Queries.FinishChatRoomRoutineRun(ctx, run.ID, "succeeded", msg.ID, existingCount, "")
 		}
 	}
 
@@ -973,6 +1042,11 @@ func (h *Handler) DispatchChatRoomRoutineForPlan(ctx context.Context, routineArg
 			if info, ok := roomMemberInfoByID(infos, id); ok {
 				targets = append(targets, info)
 			}
+		}
+		if len(targets) == 0 {
+			// Members mode must stay targeted: never fall back to route/leader
+			// or broadcast to other members when the selected ones are gone.
+			return fail(errors.New("no selected routine member available"))
 		}
 	}
 	if len(targets) == 0 {
@@ -1010,9 +1084,11 @@ func (h *Handler) DispatchChatRoomRoutineForPlan(ctx context.Context, routineArg
 	if len(created) == 0 {
 		return fail(errors.New("failed to enqueue routine targets"))
 	}
-	if _, aerr := h.advanceRoutineAfterRun(ctx, room, routine, plannedAt.UTC(), now, true); aerr != nil {
+	updated, aerr := h.advanceRoutineAfterRun(ctx, room, routine, plannedAt.UTC(), now, true)
+	if aerr != nil {
 		return fail(aerr)
 	}
+	h.pauseRoutineIfMaxRunsReached(ctx, room, updated)
 	h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
 		"room_id": uuidToString(room.ID),
 	})

@@ -35,12 +35,6 @@ CREATE TABLE IF NOT EXISTS chat_room_routine (
     )
 );
 
-CREATE INDEX IF NOT EXISTS idx_chat_room_routine_room
-    ON chat_room_routine (room_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_chat_room_routine_schedulable
-    ON chat_room_routine (status, next_run_at)
-    WHERE status = 'active' AND next_run_at IS NOT NULL;
-
 CREATE TABLE IF NOT EXISTS chat_room_routine_run (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     routine_id UUID NOT NULL,
@@ -58,6 +52,3 @@ CREATE TABLE IF NOT EXISTS chat_room_routine_run (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (routine_id, planned_at)
 );
-
-CREATE INDEX IF NOT EXISTS idx_chat_room_routine_run_routine
-    ON chat_room_routine_run (routine_id, planned_at DESC);
