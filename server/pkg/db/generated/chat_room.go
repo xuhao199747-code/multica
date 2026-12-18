@@ -370,6 +370,19 @@ func (q *Queries) ListChatRoomMessagesAfter(ctx context.Context, roomID pgtype.U
 	return scanChatRoomMessages(rows)
 }
 
+// ListVisibleChatRoomMessagesAfter returns non-system messages after a cursor
+// in ascending sequence order. It backs the bounded memory-review window.
+func (q *Queries) ListVisibleChatRoomMessagesAfter(ctx context.Context, roomID pgtype.UUID, afterSequence int64, limit int) ([]ChatRoomMessage, error) {
+	rows, err := q.db.Query(ctx, `
+		SELECT `+chatRoomMessageColumns+` FROM chat_room_message
+		WHERE room_id = $1 AND sequence > $2 AND sender_type <> 'system' AND `+chatRoomVisibleMessageFilter+`
+		ORDER BY sequence ASC LIMIT $3`, roomID, afterSequence, limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanChatRoomMessages(rows)
+}
+
 func (q *Queries) ListChatRoomMessagesRecent(ctx context.Context, roomID pgtype.UUID, limit int) ([]ChatRoomMessage, error) {
 	rows, err := q.db.Query(ctx, `
 		SELECT `+chatRoomMessageColumns+` FROM (

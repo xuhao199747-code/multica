@@ -258,7 +258,7 @@ func roomTaskByID(t *testing.T, taskID string) db.ChatRoomTask {
 func makeRoomQuiet(t *testing.T, roomID string) {
 	t.Helper()
 	ctx := context.Background()
-	past := time.Now().Add(-2 * ChatRoomInternalQuietPeriod)
+	past := time.Now().Add(-(ChatRoomMemoryReviewQuietPeriod + time.Minute))
 	for _, q := range []string{
 		`UPDATE chat_room SET updated_at = $2 WHERE id = $1`,
 		`UPDATE chat_room_message SET created_at = $2 WHERE room_id = $1`,

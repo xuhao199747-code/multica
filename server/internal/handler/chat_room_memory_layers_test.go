@@ -44,23 +44,18 @@ func TestComputeChatRoomMemoryLayerTargetsBudgetAndManualProtection(t *testing.T
 	if targets[uuidToString(manualUnprotected.ID)] != chatRoomMemoryLayerEssential {
 		t.Fatal("origin=manual memory must always target essential")
 	}
-	// Each 1000-Chinese-char memory serializes to ~3003 bytes; manual rows take
-	// ~63 bytes, so only the two newest automatic memories fit in 8000 bytes.
-	if targets[uuidToString(autoNew.ID)] != chatRoomMemoryLayerEssential {
-		t.Fatalf("newest automatic memory layer = %q, want essential", targets[uuidToString(autoNew.ID)])
-	}
-	if targets[uuidToString(autoMid.ID)] != chatRoomMemoryLayerEssential {
-		t.Fatalf("second-newest automatic memory layer = %q, want essential", targets[uuidToString(autoMid.ID)])
-	}
-	if targets[uuidToString(autoOld.ID)] != chatRoomMemoryLayerSearchable {
-		t.Fatalf("oldest over-budget automatic memory layer = %q, want searchable", targets[uuidToString(autoOld.ID)])
+	// DAWE-92: every automatic memory is searchable regardless of size or age.
+	for _, m := range []db.ChatRoomMemory{autoOld, autoMid, autoNew} {
+		if targets[uuidToString(m.ID)] != chatRoomMemoryLayerSearchable {
+			t.Fatalf("automatic memory %s layer = %q, want searchable", uuidToString(m.ID), targets[uuidToString(m.ID)])
+		}
 	}
 	if got := chatRoomEssentialMemoryBudgetBytes; got != 8000 {
 		t.Fatalf("essential byte budget = %d, want 8000", got)
 	}
 
-	// Manual memories alone exceeding the budget stay essential and push every
-	// automatic memory to searchable without touching content.
+	// Manual memories alone exceeding the budget stay essential; automatic
+	// memories stay searchable without touching content.
 	hugeManual := mk("00000000-0000-0000-0000-000000000006", strings.Repeat("人", 3000), "manual", true, now)
 	targets = computeChatRoomMemoryLayerTargets([]db.ChatRoomMemory{hugeManual, autoNew, autoMid, autoOld})
 	if targets[uuidToString(hugeManual.ID)] != chatRoomMemoryLayerEssential {
@@ -68,7 +63,7 @@ func TestComputeChatRoomMemoryLayerTargetsBudgetAndManualProtection(t *testing.T
 	}
 	for _, m := range []db.ChatRoomMemory{autoNew, autoMid, autoOld} {
 		if targets[uuidToString(m.ID)] != chatRoomMemoryLayerSearchable {
-			t.Fatalf("automatic memory %s should be searchable when manual budget already exceeds limit", uuidToString(m.ID))
+			t.Fatalf("automatic memory %s should be searchable", uuidToString(m.ID))
 		}
 	}
 	if autoNew.Text != bigA || autoNew.Layer != chatRoomMemoryLayerEssential {
@@ -125,15 +120,11 @@ func TestChatRoomDB_MemoryLayersReclassifyProtectionAndAPI(t *testing.T) {
 	if layers[uuidToString(manual.ID)] != chatRoomMemoryLayerEssential {
 		t.Fatal("reclassify target for manual memory is not essential")
 	}
-	// One 1501-rune memory is >3000 bytes; budget 8000 allows two automatic
-	// memories alongside manual, so the newest two stay essential and the older
-	// three become searchable.
+	// DAWE-92: all automatic memories are searchable; only human-owned rows
+	// stay essential.
 	essentialAutos, searchableAutos := 0, 0
 	for i, m := range autos {
 		want := chatRoomMemoryLayerSearchable
-		if i >= len(autos)-2 {
-			want = chatRoomMemoryLayerEssential
-		}
 		got := layers[uuidToString(m.ID)]
 		if got != want {
 			t.Fatalf("automatic memory %d layer target = %q, want %q", i, got, want)
@@ -151,8 +142,8 @@ func TestChatRoomDB_MemoryLayersReclassifyProtectionAndAPI(t *testing.T) {
 			searchableAutos++
 		}
 	}
-	if essentialAutos != 2 || searchableAutos != 3 {
-		t.Fatalf("automatic layer split = %d essential / %d searchable, want 2/3", essentialAutos, searchableAutos)
+	if essentialAutos != 0 || searchableAutos != 5 {
+		t.Fatalf("automatic layer split = %d essential / %d searchable, want 0/5", essentialAutos, searchableAutos)
 	}
 	// Direct query guard: automatic layer/content updates cannot touch manual.
 	if ok, err := testHandler.Queries.UpdateChatRoomMemoryLayerAutomatic(ctx, manual.ID, roomUUID, chatRoomMemoryLayerSearchable); err != nil || ok {
@@ -186,7 +177,7 @@ func TestChatRoomDB_MemoryLayersReclassifyProtectionAndAPI(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode memories response: %v", err)
 	}
-	if resp.EssentialBudget != 8000 || resp.EssentialCount != 3 || resp.SearchableCount != 3 || resp.Limit != 32 || resp.MaxChars != 500 {
+	if resp.EssentialBudget != 8000 || resp.EssentialCount != 1 || resp.SearchableCount != 5 || resp.Limit != 32 || resp.MaxChars != 500 {
 		t.Fatalf("memories response metadata = %+v", resp)
 	}
 	if resp.EssentialUsed <= 0 || resp.EssentialUsed > resp.EssentialBudget {
@@ -196,8 +187,8 @@ func TestChatRoomDB_MemoryLayersReclassifyProtectionAndAPI(t *testing.T) {
 	for _, m := range resp.Memories {
 		seenLayers[m.Layer]++
 	}
-	if seenLayers[chatRoomMemoryLayerEssential] != 3 || seenLayers[chatRoomMemoryLayerSearchable] != 3 {
-		t.Fatalf("API memory layers = %+v, want 3 essential / 3 searchable", seenLayers)
+	if seenLayers[chatRoomMemoryLayerEssential] != 1 || seenLayers[chatRoomMemoryLayerSearchable] != 5 {
+		t.Fatalf("API memory layers = %+v, want 1 essential / 5 searchable", seenLayers)
 	}
 }
 
@@ -230,7 +221,7 @@ func TestChatRoomDB_PromptInjectsEssentialAndRelevantSearchableOnly(t *testing.T
 			text, origin, layer string
 		}{
 			{"大王偏好中文回答", "manual", chatRoomMemoryLayerEssential},
-			{"项目使用 Go 语言开发", "automatic", chatRoomMemoryLayerEssential},
+			{"项目使用 Go 语言开发", "manual", chatRoomMemoryLayerEssential},
 			{"品牌海报配色以蓝白为主", "automatic", chatRoomMemoryLayerSearchable},
 			{"用户访谈每周三进行", "automatic", chatRoomMemoryLayerSearchable},
 			{"财务报表每月五号汇总", "automatic", chatRoomMemoryLayerSearchable},
@@ -342,6 +333,8 @@ func TestSelectChatRoomMemoriesForPromptEnforcesSearchableLimits(t *testing.T) {
 		}
 	}
 	essential := mem("00000000-0000-0000-0000-000000000010", "常驻规则：回答简洁", chatRoomMemoryLayerEssential, now)
+	essential.Origin = "manual"
+	essential.Protected = true
 	hugeRelevant := mem("00000000-0000-0000-0000-000000000011", strings.Repeat("海", 800), chatRoomMemoryLayerSearchable, now.Add(4*time.Second))
 	rel1 := mem("00000000-0000-0000-0000-000000000012", "海报配色采用蓝白主色", chatRoomMemoryLayerSearchable, now.Add(3*time.Second))
 	rel2 := mem("00000000-0000-0000-0000-000000000013", "海报标题使用粗体排版", chatRoomMemoryLayerSearchable, now.Add(2*time.Second))

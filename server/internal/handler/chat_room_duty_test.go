@@ -410,7 +410,9 @@ func TestChatRoomDuty_MaintenanceFailureBacksOff(t *testing.T) {
 	ctx := context.Background()
 	fx, dutyAgentID, _ := setupDutyRouteRoom(t)
 	resetChatRoomMaintenanceState(fx.RoomID)
-	seedRoomMessage(t, fx.RoomID, "测试退避的一条消息")
+	for i := 1; i <= ChatRoomMemoryReviewMinMessages; i++ {
+		seedRoomMessage(t, fx.RoomID, fmt.Sprintf("测试退避的消息 %d", i))
+	}
 	makeRoomQuiet(t, fx.RoomID)
 	roomUUID := parseUUID(fx.RoomID)
 
@@ -554,7 +556,9 @@ func TestChatRoomDuty_MaintenanceBackoffWithCompletedHistoryDB(t *testing.T) {
 	ctx := context.Background()
 	fx, dutyAgentID, _ := setupDutyRouteRoom(t)
 	roomUUID := parseUUID(fx.RoomID)
-	seedRoomMessage(t, fx.RoomID, "历史成功之后再次失败仍应退避")
+	for i := 1; i <= ChatRoomMemoryReviewMinMessages; i++ {
+		seedRoomMessage(t, fx.RoomID, fmt.Sprintf("历史成功之后再次失败仍应退避 %d", i))
+	}
 	makeRoomQuiet(t, fx.RoomID)
 
 	completed, err := testHandler.Queries.CreateChatRoomTask(ctx, db.CreateChatRoomTaskParams{

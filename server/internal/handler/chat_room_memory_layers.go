@@ -15,11 +15,10 @@ const (
 	chatRoomMemoryLayerEssential  = "essential"
 	chatRoomMemoryLayerSearchable = "searchable"
 
-	// chatRoomEssentialMemoryBudgetBytes caps the serialized line budget of
-	// always-injected (essential) room memories. It mirrors OpenBot's ~8KB
-	// essential budget; each line is serialized as "- <text>\n" in UTF-8, so
-	// Chinese text costs ~3 bytes per character. Manual/protected memories are
-	// always essential even if they alone exceed this budget.
+	// chatRoomEssentialMemoryBudgetBytes is the legacy serialized line budget
+	// kept for API compatibility/observability. Since DAWE-92 automatic
+	// memories are always searchable, so only human manual/protected memories
+	// are essential and they are never downgraded by this budget.
 	chatRoomEssentialMemoryBudgetBytes = 8000
 
 	// Searchable memories are injected only when deterministically relevant to
@@ -48,46 +47,19 @@ func chatRoomMemoryLineBytes(text string) int {
 
 // computeChatRoomMemoryLayerTargets deterministically assigns layers without
 // any extra model call:
-//   - manual/protected memories are always essential and consume budget first;
-//   - automatic memories fill the remaining essential byte budget newest-first
-//     (updated_at, then created_at, then id), and the rest become searchable.
+//   - manual/protected memories are always essential (human-authored facts are
+//     injected on every reply);
+//   - automatic memories are always searchable (injected only when relevant),
+//     so temporary or model-generated content never pollutes every reply.
 func computeChatRoomMemoryLayerTargets(memories []db.ChatRoomMemory) map[string]string {
 	targets := make(map[string]string, len(memories))
-	used := 0
-	type autoCandidate struct {
-		memory db.ChatRoomMemory
-		bytes  int
-	}
-	automatic := make([]autoCandidate, 0, len(memories))
 	for _, m := range memories {
 		id := uuidToString(m.ID)
 		if m.Origin == "manual" || m.Protected {
 			targets[id] = chatRoomMemoryLayerEssential
-			used += chatRoomMemoryLineBytes(m.Text)
 			continue
 		}
-		automatic = append(automatic, autoCandidate{memory: m, bytes: chatRoomMemoryLineBytes(m.Text)})
-	}
-	sort.SliceStable(automatic, func(i, j int) bool {
-		a, b := automatic[i].memory, automatic[j].memory
-		at, bt := memorySortTime(a.UpdatedAt, a.CreatedAt), memorySortTime(b.UpdatedAt, b.CreatedAt)
-		if !at.Equal(bt) {
-			return at.After(bt)
-		}
-		ac, bc := memorySortTime(a.CreatedAt, a.UpdatedAt), memorySortTime(b.CreatedAt, b.UpdatedAt)
-		if !ac.Equal(bc) {
-			return ac.After(bc)
-		}
-		return uuidToString(a.ID) > uuidToString(b.ID)
-	})
-	for _, cand := range automatic {
-		id := uuidToString(cand.memory.ID)
-		if used+cand.bytes <= chatRoomEssentialMemoryBudgetBytes {
-			targets[id] = chatRoomMemoryLayerEssential
-			used += cand.bytes
-		} else {
-			targets[id] = chatRoomMemoryLayerSearchable
-		}
+		targets[id] = chatRoomMemoryLayerSearchable
 	}
 	return targets
 }
@@ -113,7 +85,8 @@ func chatRoomEssentialMemoryUsageBytes(memories []db.ChatRoomMemory) int {
 }
 
 // reclassifyChatRoomMemoryLayers enforces the deterministic layer rule on the
-// stored rows. It only changes layer metadata on automatic memories (and
+// stored rows: manual/protected rows are essential and automatic rows are
+// searchable. It only changes layer metadata on automatic memories (and
 // repairs any non-essential manual/protected row), never memory content.
 func (h *Handler) reclassifyChatRoomMemoryLayers(ctx context.Context, roomID pgtype.UUID) (map[string]string, int, error) {
 	memories, err := h.Queries.ListChatRoomMemories(ctx, roomID)
