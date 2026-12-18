@@ -90,6 +90,10 @@ func (h *Handler) SweepStaleChatRoomRouteTasks(ctx context.Context, routeTimeout
 			"room_id", uuidToString(room.ID), "room_task_id", uuidToString(updated.ID),
 			"age", time.Since(updated.CreatedAt.Time).Round(time.Millisecond))
 		if claimed, cerr := h.Queries.ClaimChatRoomTaskTerminal(ctx, updated.ID); cerr == nil && claimed {
+			h.mergeRoomRouteTaskMetadata(ctx, updated, map[string]any{
+				"route_source":          "duty_route",
+				"route_fallback_reason": "timeout",
+			})
 			h.applyRoomRouteFallback(ctx, room, updated)
 		}
 	}
@@ -181,6 +185,10 @@ func (h *Handler) SweepStaleChatRoomTasksWithTimeouts(ctx context.Context, timeo
 			// A timed-out routing decision must never leave the user without a
 			// reply: fall back to the leader (idempotent per trigger message).
 			if claimed, cerr := h.Queries.ClaimChatRoomTaskTerminal(ctx, updated.ID); cerr == nil && claimed {
+				h.mergeRoomRouteTaskMetadata(ctx, updated, map[string]any{
+					"route_source":          "duty_route",
+					"route_fallback_reason": "timeout",
+				})
 				h.applyRoomRouteFallback(ctx, room, updated)
 			}
 			continue

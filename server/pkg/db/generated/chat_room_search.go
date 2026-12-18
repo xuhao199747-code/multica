@@ -40,7 +40,7 @@ func (q *Queries) SearchChatRoomMessages(ctx context.Context, arg SearchChatRoom
 	if limit < 1 || limit > 200 {
 		limit = 50
 	}
-	where := []string{"room_id = $1"}
+	where := []string{"room_id = $1", chatRoomVisibleMessageFilter}
 	args := []any{arg.RoomID}
 	add := func(clause string, v any) {
 		args = append(args, v)

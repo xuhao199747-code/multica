@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -65,101 +66,107 @@ func roomTaskByKind(t *testing.T, roomID, kind string) db.ChatRoomTask {
 	return roomTaskByID(t, id)
 }
 
-func TestChatRoomDB_GreetingOpeningWakesAllBrieflyOnce(t *testing.T) {
+func TestChatRoomDB_GreetingWithoutDutyFallsBackToLeader(t *testing.T) {
 	requireDB(t)
 	fx := newChatRoomTestFixture(t, "", 2)
-	a1 := fx.Members[1]
 
+	// Greetings are no longer a hard broadcast rule. Without an available duty
+	// agent the message falls back to the leader so nobody is left waiting.
 	_, tasks := sendRoomMessage(t, fx.RoomID, "大家好")
-	if len(tasks) != 3 {
-		t.Fatalf("greeting opening created %d tasks, want all 3 members", len(tasks))
-	}
-	owners := map[string]bool{}
-	for _, task := range tasks {
-		owners[task.OwnerAgentID] = true
-		if !strings.Contains(task.ExpectedResult, "打招呼") || !strings.Contains(task.ExpectedResult, "1–2 句") {
-			t.Fatalf("greeting task expected_result = %q, want brief greeting guidance", task.ExpectedResult)
-		}
-		var meta struct {
-			RouteMode string `json:"route_mode"`
-		}
-		if err := json.Unmarshal([]byte(taskMetadataJSON(t, task.ID)), &meta); err != nil || meta.RouteMode != "greeting" {
-			t.Fatalf("greeting task metadata missing greeting mode: %s (err=%v)", taskMetadataJSON(t, task.ID), err)
-		}
-	}
-	for _, id := range fx.Members {
-		if !owners[id] {
-			t.Fatalf("greeting missed member %s: owners=%+v", id, owners)
-		}
-	}
-	// A second greeting before any reply must not broadcast again.
-	_, tasks = sendRoomMessage(t, fx.RoomID, "嗨")
 	if len(tasks) != 1 || tasks[0].OwnerAgentID != fx.LeadID {
-		t.Fatalf("repeated greeting tasks = %+v, want only leader fallback", tasks)
+		t.Fatalf("greeting fallback tasks = %+v, want only leader %s", tasks, fx.LeadID)
 	}
-	// Complete one greeting reply: auto-routed member replies do not wake the
-	// leader for a forced summary.
-	runtimeID := handlerTestRuntimeID(t)
-	claimedIDs := map[string]bool{}
-	for i := 0; i < 3; i++ {
-		claim := claimNextRoomTask(t, runtimeID)
-		claimedIDs[claim.ChatRoom.RoomTaskID] = true
-		startRoomAgentTask(t, claim.ID)
-		completeRoomAgentTask(t, claim.ID, "大家好，我是成员"+a1[:4], "")
+	var meta struct {
+		RouteMode string `json:"route_mode"`
 	}
-	if got := roomTaskCountByKind(t, fx.RoomID, "summary"); got != 0 {
-		t.Fatalf("auto-routed greeting created %d forced leader summaries, want 0", got)
+	if err := json.Unmarshal([]byte(taskMetadataJSON(t, tasks[0].ID)), &meta); err != nil || meta.RouteMode != "leader_fallback" {
+		t.Fatalf("greeting fallback metadata = %s (err=%v), want leader_fallback", taskMetadataJSON(t, tasks[0].ID), err)
+	}
+	if got := roomTaskCountByKind(t, fx.RoomID, service.ChatRoomInternalKindRoute); got != 0 {
+		t.Fatalf("no-duty greeting created %d hidden route tasks, want 0", got)
 	}
 }
 
-// TestChatRoomDB_CasualGreetingsRouteToLeaderNotIdle replays the DAWE-87
-// incident: after the room already has a visible agent reply, casual pings like
-// 「雷猴」「在吗」「有人吗」 used to fall through to the routing model, which
-// answered idle and dropped the message. They must deterministically produce a
-// visible leader reply without even calling the model.
-func TestChatRoomDB_CasualGreetingsRouteToLeaderNotIdle(t *testing.T) {
+// TestChatRoomDB_CasualGreetingsAndEmojiUseDutyModelNotSilentDrop replaces the
+// DAWE-87 incident: casual pings and pure emoji must never be silently dropped.
+// They now go through the hidden duty routing turn; the model may answer as
+// leader (or pick a member), and there is still no server-side LLM call.
+func TestChatRoomDB_CasualGreetingsAndEmojiUseDutyModelNotSilentDrop(t *testing.T) {
 	requireDB(t)
+	fx, _, dutyRuntimeID := setupDutyRouteRoom(t)
 	runtimeID := handlerTestRuntimeID(t)
-	fx := newChatRoomTestFixture(t, "", 2)
-	a1 := fx.Members[1]
-
-	// Seed an actual visible agent reply so the opening-greeting branch is not
-	// the one handling these messages.
-	_, setupTasks := sendRoomMessage(t, fx.RoomID, "@"+fx.Names[a1]+" 打个招呼")
-	if len(setupTasks) != 1 || setupTasks[0].OwnerAgentID != a1 {
-		t.Fatalf("setup tasks = %+v, want only %s", setupTasks, a1)
-	}
-	claim := claimNextRoomTask(t, runtimeID)
-	startRoomAgentTask(t, claim.ID)
-	completeRoomAgentTask(t, claim.ID, "大家好，我在。", "")
-	resetChatRoomMaintenanceState(fx.RoomID)
 
 	calls := withRoomLLMCalls(t, func(_ int, _, _ string) (int, string) {
-		return http.StatusOK, `{"action":"idle","agents":[]}`
+		t.Error("unexpected server-side LLM call for group chat routing")
+		return http.StatusOK, `{"action":"idle"}`
 	})
-	for _, content := range []string{"雷猴", "在吗", "有人吗"} {
-		_, tasks := sendRoomMessage(t, fx.RoomID, content)
-		if len(tasks) != 1 || tasks[0].OwnerAgentID != fx.LeadID {
-			t.Fatalf("%q tasks = %+v, want a single visible leader reply", content, tasks)
+	for _, content := range []string{"雷猴", "在吗", "有人吗", "👋"} {
+		msg, tasks := sendRoomMessage(t, fx.RoomID, content)
+		if len(tasks) != 0 {
+			t.Fatalf("%q returned visible tasks before duty decision: %+v", content, tasks)
 		}
-		if !strings.Contains(tasks[0].ExpectedResult, "接一句") {
-			t.Fatalf("%q expected_result = %q, want natural casual reply guidance", content, tasks[0].ExpectedResult)
+		if got := roomTaskCountByKind(t, fx.RoomID, service.ChatRoomInternalKindRoute); got == 0 {
+			t.Fatalf("%q did not create a hidden route task", content)
 		}
-		var meta struct {
-			RouteMode string `json:"route_mode"`
+		claim := claimNextRoomTask(t, dutyRuntimeID)
+		if claim.ChatRoom == nil || claim.ChatRoom.InternalKind != service.ChatRoomInternalKindRoute {
+			t.Fatalf("%q duty claim = %+v, want route", content, claim)
 		}
-		if err := json.Unmarshal([]byte(taskMetadataJSON(t, tasks[0].ID)), &meta); err != nil || meta.RouteMode != "greeting_reply" {
-			t.Fatalf("%q metadata = %s (err=%v), want greeting_reply", content, taskMetadataJSON(t, tasks[0].ID), err)
+		startRoomAgentTask(t, claim.ID)
+		completeRoomAgentTask(t, claim.ID, `{"action":"leader"}`, "")
+		var owner string
+		var metadata string
+		if err := testPool.QueryRow(context.Background(), `
+			SELECT owner_agent_id::text, metadata::text FROM chat_room_task
+			WHERE room_id = $1 AND kind = 'root' AND trigger_message_id = $2
+			ORDER BY created_at DESC LIMIT 1`, fx.RoomID, msg.ID).Scan(&owner, &metadata); err != nil {
+			t.Fatalf("%q leader fallback task missing: %v", content, err)
 		}
+		if owner != fx.LeadID {
+			t.Fatalf("%q routed owner = %s, want leader %s", content, owner, fx.LeadID)
+		}
+		var taskMeta map[string]any
+		if err := json.Unmarshal([]byte(metadata), &taskMeta); err != nil || taskMeta["route_mode"] != "route_leader" {
+			t.Fatalf("%q task metadata = %s, want route_leader", content, metadata)
+		}
+		// Consume the visible leader reply so the room stays clean for the next case.
+		leadClaim := claimNextRoomTask(t, runtimeID)
+		startRoomAgentTask(t, leadClaim.ID)
+		completeRoomAgentTask(t, leadClaim.ID, "在的，你说。", "")
 	}
 	if got := len(*calls); got != 0 {
-		t.Fatalf("casual greetings called the routing model %d times, want 0", got)
+		t.Fatalf("duty routing made %d server LLM calls, want 0", got)
 	}
+}
 
-	// Pure emoji still skips without a task.
-	_, emojiTasks := sendRoomMessage(t, fx.RoomID, "👋")
-	if len(emojiTasks) != 0 {
-		t.Fatalf("pure emoji tasks = %+v, want 0", emojiTasks)
+func roomRootTasksByTrigger(t *testing.T, roomID, triggerMessageID string) []db.ChatRoomTask {
+	t.Helper()
+	rows, err := testPool.Query(context.Background(), `
+		SELECT id::text FROM chat_room_task
+		WHERE room_id = $1 AND kind = 'root' AND trigger_message_id = $2
+		ORDER BY created_at ASC`, roomID, triggerMessageID)
+	if err != nil {
+		t.Fatalf("query root tasks: %v", err)
+	}
+	defer rows.Close()
+	var out []db.ChatRoomTask
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			t.Fatalf("scan root task: %v", err)
+		}
+		out = append(out, roomTaskByID(t, id))
+	}
+	return out
+}
+
+func assertNoRouteHintMessages(t *testing.T, roomID string) {
+	t.Helper()
+	msgs := roomMessages(t, roomID)
+	for _, m := range msgs {
+		if m.SenderType == "system" && strings.Contains(m.Content, "这题交给") {
+			t.Fatalf("visible route hint leaked into room messages: %+v", m)
+		}
 	}
 }
 
@@ -172,43 +179,90 @@ func taskMetadataJSON(t *testing.T, roomTaskID string) string {
 	return meta
 }
 
-func TestChatRoomDB_DeterministicRoleRoutingSingleAndMulti(t *testing.T) {
+func TestChatRoomDB_DutyModelRoutesKeywordMessagesAndMultiSelects(t *testing.T) {
 	requireDB(t)
-	fx := newChatRoomTestFixture(t, "", 2)
+	fx, _, dutyRuntimeID := setupDutyRouteRoom(t)
 	a1, a2 := fx.Members[1], fx.Members[2]
-	setRoomAgentProfile(t, a1, "负责研发和代码，排查报错", "")
+	setRoomAgentProfile(t, a1, "负责代码研发和报错排查，直接动手改代码", "")
 	setRoomAgentProfile(t, a2, "负责视觉设计、海报和界面配色", "")
 
-	// Single domain -> the matching member answers directly, not the leader.
-	_, tasks := sendRoomMessage(t, fx.RoomID, "帮我看看这段代码的报错")
-	if len(tasks) != 1 || tasks[0].OwnerAgentID != a1 {
-		t.Fatalf("single-domain routing tasks = %+v, want only dev member %s", tasks, a1)
+	// 1) Keyword-looking message does NOT route deterministically; it creates a
+	// hidden duty route task and the model picks the hands-on dev member.
+	msg, tasks := sendRoomMessage(t, fx.RoomID, "改一下代码吧")
+	if len(tasks) != 0 {
+		t.Fatalf("keyword message must wait for duty model, got visible tasks %+v", tasks)
 	}
-	msgs := roomMessages(t, fx.RoomID)
-	foundHint := false
-	for _, m := range msgs {
-		if m.SenderType == "system" && strings.Contains(m.Content, "这题交给") && strings.Contains(m.Content, fx.Names[a1]) {
-			foundHint = true
+	route := roomTaskByKind(t, fx.RoomID, service.ChatRoomInternalKindRoute)
+	for _, want := range []string{
+		"按职责匹配而不是按字面关键词",
+		"验收/审核角色不能抢",
+		"不要输出 all、idle",
+		"1–4 个相关成员",
+	} {
+		if !strings.Contains(route.Instruction, want) {
+			t.Fatalf("route prompt missing %q:\n%s", want, route.Instruction)
 		}
 	}
-	if !foundHint {
-		t.Fatalf("visible route hint missing for deterministic routing: %+v", msgs)
+	claim := claimNextRoomTask(t, dutyRuntimeID)
+	if claim.ChatRoom == nil || claim.ChatRoom.InternalKind != service.ChatRoomInternalKindRoute {
+		t.Fatalf("duty claim = %+v, want route", claim)
 	}
-	if got := roomTaskCountByKind(t, fx.RoomID, "route"); got != 0 {
-		t.Fatalf("deterministic routing created %d hidden route tasks, want 0", got)
-	}
+	startRoomAgentTask(t, claim.ID)
+	completeRoomAgentTask(t, claim.ID, fmt.Sprintf(`{"action":"reply","agents":[%q]}`, fx.Names[a1]), "")
 
-	// Cross domain -> both relevant members answer independently.
-	_, tasks = sendRoomMessage(t, fx.RoomID, "帮我改代码，再做一张海报")
-	if len(tasks) != 2 {
-		t.Fatalf("cross-domain routing tasks = %d, want 2: %+v", len(tasks), tasks)
+	rootTasks := roomRootTasksByTrigger(t, fx.RoomID, msg.ID)
+	if len(rootTasks) != 1 || uuidToString(rootTasks[0].OwnerAgentID) != a1 {
+		t.Fatalf("single selection root tasks = %+v, want only dev %s", rootTasks, a1)
 	}
+	var rootMeta map[string]any
+	if err := json.Unmarshal(rootTasks[0].Metadata, &rootMeta); err != nil ||
+		rootMeta["route_mode"] != "route_auto" || rootMeta["route_source"] != "duty_route" {
+		t.Fatalf("routed task metadata = %s, want route_auto/duty_route", rootTasks[0].Metadata)
+	}
+	var routeMeta struct {
+		RouteSource   string   `json:"route_source"`
+		RouteFallback string   `json:"route_fallback_reason"`
+		RouteTargets  []string `json:"route_target_ids"`
+	}
+	completedRoute := roomTaskByID(t, uuidToString(route.ID))
+	if err := json.Unmarshal(completedRoute.Metadata, &routeMeta); err != nil || routeMeta.RouteSource != "duty_route" ||
+		routeMeta.RouteFallback != "" || len(routeMeta.RouteTargets) != 1 || routeMeta.RouteTargets[0] != a1 {
+		t.Fatalf("route task metadata = %s (err=%v)", completedRoute.Metadata, err)
+	}
+	assertNoRouteHintMessages(t, fx.RoomID)
+
+	// 2) Multi-select 2 members dispatches both as visible tasks.
+	msg2, tasks := sendRoomMessage(t, fx.RoomID, "帮我改代码，再做一张海报")
+	if len(tasks) != 0 {
+		t.Fatalf("multi-select message must wait for duty model, got visible tasks %+v", tasks)
+	}
+	claim = claimNextRoomTask(t, dutyRuntimeID)
+	startRoomAgentTask(t, claim.ID)
+	completeRoomAgentTask(t, claim.ID, fmt.Sprintf(`{"action":"reply","agents":[%q,%q]}`, fx.Names[a1], fx.Names[a2]), "")
+	rootTasks = roomRootTasksByTrigger(t, fx.RoomID, msg2.ID)
 	owners := map[string]bool{}
-	for _, task := range tasks {
-		owners[task.OwnerAgentID] = true
+	for _, task := range rootTasks {
+		owners[uuidToString(task.OwnerAgentID)] = true
 	}
-	if !owners[a1] || !owners[a2] || owners[fx.LeadID] {
-		t.Fatalf("cross-domain owners = %+v, want dev+design without leader", owners)
+	if len(rootTasks) != 2 || !owners[a1] || !owners[a2] || owners[fx.LeadID] {
+		t.Fatalf("multi-select root tasks = %+v, want dev+design without leader", rootTasks)
+	}
+	assertNoRouteHintMessages(t, fx.RoomID)
+
+	// 3) With no duty agent the same keyword message goes to the leader, never
+	// to a keyword-matched member.
+	if err := testHandler.Queries.SetWorkspaceChatRoomDutyAgent(context.Background(), parseUUID(testWorkspaceID), "", false); err != nil {
+		t.Fatalf("clear duty agent: %v", err)
+	}
+	fx3 := newChatRoomTestFixture(t, "", 2)
+	setRoomAgentProfile(t, fx3.Members[1], "负责代码研发和报错排查", "")
+	setRoomAgentProfile(t, fx3.Members[2], "负责视觉设计、海报和界面配色", "")
+	_, fallbackTasks := sendRoomMessage(t, fx3.RoomID, "帮我看看这段代码的报错")
+	if len(fallbackTasks) != 1 || fallbackTasks[0].OwnerAgentID != fx3.LeadID {
+		t.Fatalf("no-duty keyword fallback tasks = %+v, want only leader %s", fallbackTasks, fx3.LeadID)
+	}
+	if got := roomTaskCountByKind(t, fx3.RoomID, service.ChatRoomInternalKindRoute); got != 0 {
+		t.Fatalf("no-duty keyword fallback created %d hidden route tasks, want 0", got)
 	}
 }
 
@@ -448,36 +502,6 @@ func TestChatRoomDB_ExplicitMultipleMentionsRouteToEach(t *testing.T) {
 	}
 }
 
-func TestChatRoomDB_LeaderKeywordDoesNotCompeteWithMatchingMember(t *testing.T) {
-	requireDB(t)
-	fx := newChatRoomTestFixture(t, "", 2)
-	a1, a2 := fx.Members[1], fx.Members[2]
-	// Both the leader description and the dev member description carry the
-	// same keywords; only the non-leader member may be selected.
-	setRoomAgentProfile(t, fx.LeadID, "负责研发代码和报错处理的队长", "")
-	setRoomAgentProfile(t, a1, "负责研发和代码，排查报错", "")
-	setRoomAgentProfile(t, a2, "负责视觉设计、海报和界面配色", "")
-
-	_, tasks := sendRoomMessage(t, fx.RoomID, "帮我看看这段代码的报错")
-	if len(tasks) != 1 || tasks[0].OwnerAgentID != a1 {
-		t.Fatalf("leader-keyword routing tasks = %+v, want only member %s (leader %s must not be included)", tasks, a1, fx.LeadID)
-	}
-	if got := roomTaskCountByKind(t, fx.RoomID, "route"); got != 0 {
-		t.Fatalf("leader-keyword deterministic routing created %d hidden route tasks, want 0", got)
-	}
-
-	// When no non-leader member matches, the leader may still be the
-	// deterministic target for a leader-domain keyword.
-	fx2 := newChatRoomTestFixture(t, "", 2)
-	setRoomAgentProfile(t, fx2.LeadID, "负责项目排期和进度协调", "")
-	setRoomAgentProfile(t, fx2.Members[1], "负责研发和代码", "")
-	setRoomAgentProfile(t, fx2.Members[2], "负责视觉设计和海报", "")
-	_, tasks = sendRoomMessage(t, fx2.RoomID, "帮我安排一下项目排期和进度")
-	if len(tasks) != 1 || tasks[0].OwnerAgentID != fx2.LeadID {
-		t.Fatalf("leader fallback keyword routing tasks = %+v, want only leader %s", tasks, fx2.LeadID)
-	}
-}
-
 func TestChatRoomDB_LeaderMentionEnqueueFailureRollsBackAssignmentCount(t *testing.T) {
 	requireDB(t)
 	ctx := context.Background()
@@ -508,7 +532,7 @@ func TestChatRoomDB_LeaderMentionEnqueueFailureRollsBackAssignmentCount(t *testi
 	assertNoPendingRoomApprovals(t, fx.RoomID)
 }
 
-func TestChatRoomDB_GreetingAndAtAllNotifyOnlyAfterLastVisibleReply(t *testing.T) {
+func TestChatRoomDB_ExplicitAllNotifyOnlyAfterLastVisibleReply(t *testing.T) {
 	requireDB(t)
 	runtimeID := handlerTestRuntimeID(t)
 
@@ -516,8 +540,8 @@ func TestChatRoomDB_GreetingAndAtAllNotifyOnlyAfterLastVisibleReply(t *testing.T
 		name    string
 		message string
 	}{
-		{"greeting_opening", "大家好"},
 		{"human_at_all", "@all 大家各自说一句"},
+		{"natural_all_call", "都出来嗨"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := newChatRoomTestFixture(t, "", 2)
@@ -590,6 +614,11 @@ func TestChatRoomDB_NaturalAllCallWithoutAtAllWakesEveryoneAndEachReplies(t *tes
 		{
 			name:     "new_runtime_dajia_doushuoshuo",
 			message:  "大家都说说",
+			metadata: `{"capabilities":["chat-room-v1","chat-room-internal-v1"]}`,
+		},
+		{
+			name:     "new_runtime_baogeshu",
+			message:  "都来报个数",
 			metadata: `{"capabilities":["chat-room-v1","chat-room-internal-v1"]}`,
 		},
 	}
@@ -795,5 +824,133 @@ func TestChatRoomDB_RoomClaimPromptBindsEachMembersOwnIdentity(t *testing.T) {
 				completeRoomAgentTask(t, claim.ID, selfName+"："+selfRole+"报到", "")
 			}
 		})
+	}
+}
+
+func TestChatRoomDB_DutyModelInvalidOutputsFallBackToLeader(t *testing.T) {
+	requireDB(t)
+	cases := []struct {
+		name   string
+		output string
+		reason string
+	}{
+		{"invalid_json", "not json", "invalid_output"},
+		{"idle", `{"action":"idle"}`, "invalid_output"},
+		{"all", `{"action":"all","agents":[]}`, "invalid_output"},
+		{"unknown_action", `{"action":"broadcast","agents":[]}`, "invalid_output"},
+		{"unknown_member", `{"action":"reply","agents":["不存在的成员"]}`, "unknown_agent"},
+		{"too_many_members", `{"action":"reply","agents":["一","二","三","四","五"]}`, "invalid_output"},
+		{"leader_with_agents", `{"action":"leader","agents":["RoomMember1"]}`, "invalid_output"},
+		{"extra_field", `{"action":"leader","extra":true}`, "invalid_output"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fx, _, dutyRuntimeID := setupDutyRouteRoom(t)
+			msg, tasks := sendRoomMessage(t, fx.RoomID, "这个方案你怎么看")
+			if len(tasks) != 0 {
+				t.Fatalf("send returned visible tasks early: %+v", tasks)
+			}
+			route := roomTaskByKind(t, fx.RoomID, service.ChatRoomInternalKindRoute)
+			claim := claimNextRoomTask(t, dutyRuntimeID)
+			if claim.ChatRoom == nil || claim.ChatRoom.InternalKind != service.ChatRoomInternalKindRoute {
+				t.Fatalf("duty claim = %+v, want route", claim)
+			}
+			startRoomAgentTask(t, claim.ID)
+			completeRoomAgentTask(t, claim.ID, tc.output, "")
+			rootTasks := roomRootTasksByTrigger(t, fx.RoomID, msg.ID)
+			if len(rootTasks) != 1 || uuidToString(rootTasks[0].OwnerAgentID) != fx.LeadID {
+				t.Fatalf("fallback root tasks = %+v, want only leader %s", rootTasks, fx.LeadID)
+			}
+			var rootMeta map[string]any
+			if err := json.Unmarshal(rootTasks[0].Metadata, &rootMeta); err != nil || rootMeta["route_mode"] != "leader_fallback" {
+				t.Fatalf("fallback task metadata = %s, want leader_fallback", rootTasks[0].Metadata)
+			}
+			completed := roomTaskByID(t, uuidToString(route.ID))
+			var meta map[string]any
+			if err := json.Unmarshal(completed.Metadata, &meta); err != nil {
+				t.Fatalf("decode route metadata: %v", err)
+			}
+			if meta["route_fallback_reason"] != tc.reason {
+				t.Fatalf("route fallback reason = %v, want %s (metadata=%s)", meta["route_fallback_reason"], tc.reason, completed.Metadata)
+			}
+			assertNoRouteHintMessages(t, fx.RoomID)
+		})
+	}
+}
+
+func TestChatRoomDB_DirectPlainNameCalloutAndNaturalAll(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 2)
+	a1, a2 := fx.Members[1], fx.Members[2]
+
+	_, tasks := sendRoomMessage(t, fx.RoomID, fx.Names[a1]+"、"+fx.Names[a2]+" 你们来看一下")
+	if len(tasks) != 2 {
+		t.Fatalf("plain name callout tasks = %d, want 2", len(tasks))
+	}
+	owners := map[string]bool{}
+	for _, task := range tasks {
+		owners[task.OwnerAgentID] = true
+	}
+	if !owners[a1] || !owners[a2] || owners[fx.LeadID] {
+		t.Fatalf("plain name callout owners = %+v, want a1+a2 only", owners)
+	}
+
+	_, tasks = sendRoomMessage(t, fx.RoomID, "都来报个数")
+	if len(tasks) != 3 {
+		t.Fatalf("natural all call tasks = %d, want all 3 members", len(tasks))
+	}
+}
+
+func TestChatRoomDB_LegacyRouteHintsHiddenFromMessagesSearchAndHistory(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 2)
+	a1 := fx.Members[1]
+	hint := insertRoomMessageForTest(t, fx.RoomID, "system", "",
+		"这题交给 "+fx.Names[a1], "system", "",
+		[]byte(`{"kind":"route","mode":"deterministic","agent_ids":["`+a1+`"]}`))
+	normal := insertRoomMessageForTest(t, fx.RoomID, "system", "", "任务已停止", "system", "", nil)
+
+	msgs := roomMessages(t, fx.RoomID)
+	for _, m := range msgs {
+		if uuidToString(m.ID) == uuidToString(hint.ID) {
+			t.Fatalf("legacy route hint leaked in ListChatRoomMessages: %+v", m)
+		}
+	}
+	foundNormal := false
+	for _, m := range msgs {
+		if uuidToString(m.ID) == uuidToString(normal.ID) {
+			foundNormal = true
+		}
+	}
+	if !foundNormal {
+		t.Fatal("normal system message wrongly filtered from room messages")
+	}
+
+	w := callChatRoomHandler(t, testHandler.SearchChatRoomMessages, http.MethodGet,
+		"/api/chat/rooms/"+fx.RoomID+"/messages/search?q="+url.QueryEscape("这题交给"), nil,
+		map[string]string{"roomId": fx.RoomID})
+	results, meta := decodeSearchResults(t, w)
+	if len(results) != 0 {
+		t.Fatalf("legacy route hint leaked in search results: %+v (meta=%v)", results, meta)
+	}
+	w = callChatRoomHandler(t, testHandler.SearchChatRoomMessages, http.MethodGet,
+		"/api/chat/rooms/"+fx.RoomID+"/messages/search?sender=system", nil,
+		map[string]string{"roomId": fx.RoomID})
+	results, _ = decodeSearchResults(t, w)
+	if len(results) != 1 || results[0].ID != uuidToString(normal.ID) {
+		t.Fatalf("system sender search = %+v, want only normal system message", results)
+	}
+
+	// Agent room history (model context) must also hide the legacy hint.
+	_, tasks := sendRoomMessage(t, fx.RoomID, "@"+fx.Names[a1]+" 看下群历史")
+	if len(tasks) != 1 || tasks[0].AgentTaskID == "" {
+		t.Fatalf("setup mention task = %+v", tasks)
+	}
+	agentW := callAgentRoomHandler(t, testHandler.AgentRoomHistory, http.MethodGet, "/api/room/history", nil, tasks[0].AgentTaskID)
+	if agentW.Code != http.StatusOK {
+		t.Fatalf("AgentRoomHistory = %d: %s", agentW.Code, agentW.Body.String())
+	}
+	if strings.Contains(agentW.Body.String(), "这题交给") || strings.Contains(agentW.Body.String(), uuidToString(hint.ID)) {
+		t.Fatalf("legacy route hint leaked in agent room history: %s", agentW.Body.String())
 	}
 }
