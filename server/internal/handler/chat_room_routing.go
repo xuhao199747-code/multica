@@ -1472,11 +1472,13 @@ func (h *Handler) chatRoomDispatchLeaderMentions(ctx context.Context, room db.Ch
 			continue
 		}
 		root.AssignmentCount = assignmentCount
-		if reason, blocked := h.checkAssignGuardrails(ctx, room, root, target.Member.AgentID); blocked {
-			slog.Info("chat room leader mention skipped by guardrail",
+		if root.AssignmentCount >= chatRoomMaxAssignments {
+			// The cap bounds loops; the room-wide concurrency throttle must not
+			// drop an explicit leader roll call. Otherwise only the first two
+			// mentioned members are woken and the rest silently never reply.
+			slog.Info("chat room leader mention skipped: assignment cap",
 				"room_id", uuidToString(room.ID),
-				"target_agent_id", uuidToString(target.Member.AgentID),
-				"reason", reason)
+				"target_agent_id", uuidToString(target.Member.AgentID))
 			continue
 		}
 		if _, err := h.Queries.IncrementChatRoomTaskAssignments(ctx, root.ID); err != nil {
