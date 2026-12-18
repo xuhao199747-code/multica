@@ -1055,9 +1055,9 @@ func (h *Handler) DispatchChatRoomRoutineForPlan(ctx context.Context, routineArg
 			return fail(rerr)
 		}
 		if route.Mode == "duty_route" {
-			// A scheduled routine must deliver deterministically; keep the
+			// A scheduled routine must deliver reliably; keep the
 			// hidden route reserved for live human messages and fall back to
-			// the leader when no deterministic target matched.
+			// the leader when no explicit target matched.
 			route = h.roomLeaderFallbackRoute(ctx, room, members)
 		}
 		targets = route.Targets

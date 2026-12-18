@@ -483,6 +483,8 @@
     "composer": {
       "mention_aria": "@mention picker",
       "mention_empty": "No matching members",
+      "mention_all": "Everyone",
+      "mention_me": "Me",
       "input_aria": "Group chat message",
       "placeholder": "Message the group…",
       "send": "Send",

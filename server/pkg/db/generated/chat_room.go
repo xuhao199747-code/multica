@@ -20,6 +20,12 @@ const chatRoomColumns = `
 	title, instructions, status, next_sequence, last_read_sequence, memory_reviewed_through, pinned_at,
 	created_at, updated_at`
 
+// chatRoomVisibleMessageFilter hides legacy system route hints ("这题交给 XX")
+// at every human/agent-facing message surface. New routing writes this state
+// into internal task metadata instead of creating messages; old rows stay in
+// the database for audit but are never shown or searched.
+const chatRoomVisibleMessageFilter = `NOT (sender_type = 'system' AND message_kind = 'system' AND COALESCE(metadata->>'kind', '') = 'route')`
+
 func scanChatRoom(row pgx.Row) (ChatRoom, error) {
 	var r ChatRoom
 	err := row.Scan(
@@ -88,7 +94,7 @@ func (q *Queries) ListChatRoomsByCreator(ctx context.Context, workspaceID, creat
 		LEFT JOIN LATERAL (
 			SELECT content, sender_type, sender_id, created_at
 			FROM chat_room_message m
-			WHERE m.room_id = chat_room.id
+			WHERE m.room_id = chat_room.id AND `+chatRoomVisibleMessageFilter+`
 			ORDER BY m.sequence DESC
 			LIMIT 1
 		) lm ON true
@@ -159,7 +165,7 @@ func (q *Queries) CountChatRoomUnreadMessages(ctx context.Context, roomID pgtype
 	var n int
 	err := q.db.QueryRow(ctx, `
 		SELECT count(*)::int FROM chat_room_message
-		WHERE room_id = $1 AND sequence > $2 AND sender_type <> 'member'`, roomID, afterSequence).Scan(&n)
+		WHERE room_id = $1 AND sequence > $2 AND sender_type <> 'member' AND `+chatRoomVisibleMessageFilter, roomID, afterSequence).Scan(&n)
 	return n, err
 }
 
@@ -356,7 +362,7 @@ func (q *Queries) CountChatRoomAgentMessages(ctx context.Context, roomID pgtype.
 func (q *Queries) ListChatRoomMessagesAfter(ctx context.Context, roomID pgtype.UUID, afterSequence int64, limit int) ([]ChatRoomMessage, error) {
 	rows, err := q.db.Query(ctx, `
 		SELECT `+chatRoomMessageColumns+` FROM chat_room_message
-		WHERE room_id = $1 AND sequence > $2
+		WHERE room_id = $1 AND sequence > $2 AND `+chatRoomVisibleMessageFilter+`
 		ORDER BY sequence ASC LIMIT $3`, roomID, afterSequence, limit)
 	if err != nil {
 		return nil, err
@@ -368,7 +374,7 @@ func (q *Queries) ListChatRoomMessagesRecent(ctx context.Context, roomID pgtype.
 	rows, err := q.db.Query(ctx, `
 		SELECT `+chatRoomMessageColumns+` FROM (
 			SELECT `+chatRoomMessageColumns+` FROM chat_room_message
-			WHERE room_id = $1 ORDER BY sequence DESC LIMIT $2
+			WHERE room_id = $1 AND `+chatRoomVisibleMessageFilter+` ORDER BY sequence DESC LIMIT $2
 		) recent ORDER BY sequence ASC`, roomID, limit)
 	if err != nil {
 		return nil, err
@@ -380,7 +386,7 @@ func (q *Queries) ListChatRoomMessagesBefore(ctx context.Context, roomID pgtype.
 	rows, err := q.db.Query(ctx, `
 		SELECT `+chatRoomMessageColumns+` FROM (
 			SELECT `+chatRoomMessageColumns+` FROM chat_room_message
-			WHERE room_id = $1 AND sequence < $2 ORDER BY sequence DESC LIMIT $3
+			WHERE room_id = $1 AND sequence < $2 AND `+chatRoomVisibleMessageFilter+` ORDER BY sequence DESC LIMIT $3
 		) older ORDER BY sequence ASC`, roomID, beforeSequence, limit)
 	if err != nil {
 		return nil, err
@@ -619,7 +625,7 @@ func (q *Queries) GetChatRoomLastVisibleActivityAt(ctx context.Context, roomID p
 	err := q.db.QueryRow(ctx, `
 		SELECT GREATEST(
 		  COALESCE((SELECT updated_at FROM chat_room WHERE id = $1), '1970-01-01'::timestamptz),
-		  COALESCE((SELECT max(created_at) FROM chat_room_message WHERE room_id = $1), '1970-01-01'::timestamptz),
+		  COALESCE((SELECT max(created_at) FROM chat_room_message WHERE room_id = $1 AND `+chatRoomVisibleMessageFilter+`), '1970-01-01'::timestamptz),
 		  COALESCE((SELECT max(updated_at) FROM chat_room_task
 		            WHERE room_id = $1 AND kind NOT IN ('memory_review', 'room_summary', 'route')), '1970-01-01'::timestamptz)
 		)`, roomID).Scan(&last)
@@ -654,6 +660,19 @@ func (q *Queries) UpdateChatRoomTaskState(ctx context.Context, id pgtype.UUID, s
 		    completed_at = CASE WHEN $2 IN ('completed','failed','cancelled') THEN now() ELSE completed_at END,
 		    updated_at = now()
 		WHERE id = $1 RETURNING `+chatRoomTaskColumns, id, state, resultMessageID, agentTaskID))
+}
+
+// UpdateChatRoomTaskMetadata merges internal diagnostic fields into a task's
+// metadata JSONB without changing its state or timestamps.
+func (q *Queries) UpdateChatRoomTaskMetadata(ctx context.Context, id pgtype.UUID, metadata []byte) error {
+	if len(metadata) == 0 {
+		return nil
+	}
+	_, err := q.db.Exec(ctx, `
+		UPDATE chat_room_task
+		SET metadata = COALESCE(metadata, '{}'::jsonb) || $2::jsonb
+		WHERE id = $1`, id, metadata)
+	return err
 }
 
 // ListStaleChatRoomTasks returns active room tasks older than the timeout for

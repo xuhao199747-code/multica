@@ -141,6 +141,7 @@ export function ChatRoomView({
   projects,
   squads = [],
   currentUserName,
+  currentUserId,
   leading,
   onBack,
   onDeleted,
@@ -151,6 +152,7 @@ export function ChatRoomView({
   projects: Project[];
   squads?: Squad[];
   currentUserName?: string;
+  currentUserId?: string;
   /** Far-left header control, mirroring ChatSessionHeader's `leading`. */
   leading?: ReactNode;
   onBack?: () => void;
@@ -449,26 +451,42 @@ export function ChatRoomView({
       const bLeader = b.role === "leader" || b.agent_id === room?.lead_agent_id ? 0 : 1;
       return aLeader - bLeader;
     });
-    return ordered
-      .filter((member) => !member.archived && !agentById.get(member.agent_id)?.is_duty_agent)
-      .map((member) => {
-        const isLeader =
-          member.role === "leader" || member.agent_id === room?.lead_agent_id;
-        const name = (
-          member.name?.trim() ||
-          agentById.get(member.agent_id)?.name ||
-          member.agent_id.slice(0, 8)
-        ).trim();
-        return {
-          id: member.agent_id,
-          label: name,
-          type: "agent" as const,
-          badge: isLeader
-            ? t(($) => $.room.members.leader)
-            : t(($) => $.room.members.member),
-        };
+    const items: MentionItem[] = [
+      {
+        id: "all",
+        label: t(($) => $.room.composer.mention_all),
+        type: "all",
+      },
+    ];
+    if (currentUserId) {
+      items.push({
+        id: currentUserId,
+        label: currentUserName?.trim() || t(($) => $.room.composer.mention_me),
+        type: "member",
+        description: t(($) => $.room.composer.mention_me),
+        badge: t(($) => $.room.composer.mention_me),
       });
-  }, [agentById, room?.lead_agent_id, room?.members, t]);
+    }
+    for (const member of ordered) {
+      if (member.archived || agentById.get(member.agent_id)?.is_duty_agent) continue;
+      const isLeader =
+        member.role === "leader" || member.agent_id === room?.lead_agent_id;
+      const name = (
+        member.name?.trim() ||
+        agentById.get(member.agent_id)?.name ||
+        member.agent_id.slice(0, 8)
+      ).trim();
+      items.push({
+        id: member.agent_id,
+        label: name,
+        type: "agent",
+        badge: isLeader
+          ? t(($) => $.room.members.leader)
+          : t(($) => $.room.members.member),
+      });
+    }
+    return items;
+  }, [agentById, currentUserId, currentUserName, room?.lead_agent_id, room?.members, t]);
 
   const messageSenderName = (m: ChatRoomMessage) => {
     if (m.sender_type === "member") {

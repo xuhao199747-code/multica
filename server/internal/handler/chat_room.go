@@ -1155,10 +1155,6 @@ func (h *Handler) SendChatRoomMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	var created []db.ChatRoomTask
 	created = h.dispatchRoomMessageTargets(r.Context(), room, message, parseUUID(userID), route.Targets, route.Mode, route.Greeting)
-	switch route.Mode {
-	case "deterministic", "deterministic_multi", "continue", "route_auto", "route_all":
-		h.postRoomRouteHint(r.Context(), room, route.Targets, route.Mode)
-	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"message": messageResp,
 		"tasks":   chatRoomTasksToResponse(created),

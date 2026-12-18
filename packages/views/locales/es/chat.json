@@ -483,6 +483,8 @@
     "composer": {
       "mention_aria": "Selector de menciones @",
       "mention_empty": "No hay miembros coincidentes",
+      "mention_all": "Todos",
+      "mention_me": "Yo",
       "input_aria": "Mensaje del chat grupal",
       "placeholder": "Escribe al grupo…",
       "send": "Enviar",

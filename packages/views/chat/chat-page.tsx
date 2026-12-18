@@ -659,6 +659,7 @@ export function ChatPage() {
       projects={projects}
       squads={squads}
       currentUserName={c.user?.name}
+      currentUserId={c.user?.id}
       leading={
         isCompact ? (
           <IconButton

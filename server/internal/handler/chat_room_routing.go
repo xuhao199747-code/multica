@@ -18,12 +18,12 @@ import (
 	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
-// DAWE-78 OpenBot-style room routing. Deterministic rules run first on the
-// server (explicit @, @all, reply-to, continue, single member, greeting,
-// obvious role keywords) so they work on every runtime including 0.13.0.
-// Only genuinely ambiguous messages with role metadata on the squad invoke a
-// hidden, short-lived leader routing turn; any failure falls back to the
-// leader directly and never broadcasts to the whole room.
+// DAWE-91 room routing. Hard rules only cover explicit instructions (explicit
+// @mentions, @all/natural all-calls, direct name callouts, reply-to, continue,
+// single-member rooms). Every other message goes to the workspace duty agent's
+// hidden model routing turn; when it is unavailable or returns an invalid
+// decision we fall back to the room leader. There is no server-side LLM path
+// and no keyword-based member selection.
 
 const (
 	chatRoomRouteMaxTargets         = 4
@@ -45,23 +45,9 @@ type roomMemberInfo struct {
 }
 
 type roomMessageRoute struct {
-	Mode     string // mention, mention_all, reply, continue, greeting, single, deterministic, leader_route, leader_fallback
+	Mode     string // mention, mention_all, natural_all, plain_callout, reply, continue, single, duty_route, leader_fallback
 	Targets  []roomMemberInfo
 	Greeting bool
-}
-
-// roomDomainKeywords is intentionally small and conservative: it only routes
-// deterministically when a keyword appears both in the owner's message and in
-// a single member's role profile. Everything else still goes through the
-// leader routing turn (or leader fallback on legacy runtimes).
-var roomDomainKeywords = []string{
-	"代码", "编程", "开发", "研发", "程序", "bug", "报错", "调试", "接口", "api",
-	"数据库", "sql", "前端", "后端", "部署", "服务器", "脚本", "测试", "技术", "架构",
-	"设计", "ui", "ux", "界面", "视觉", "海报", "配色", "排版", "交互", "原型", "插画", "品牌",
-	"产品", "需求", "prd", "用户故事", "产品经理",
-	"文案", "写作", "文章", "翻译", "运营", "市场", "推广", "增长", "内容",
-	"项目", "排期", "进度", "协调", "规划", "项目管理",
-	"数据", "分析", "报表", "指标", "统计",
 }
 
 func (h *Handler) availableRoomMemberInfos(ctx context.Context, members []db.ChatRoomMember) []roomMemberInfo {
@@ -199,7 +185,7 @@ var roomNaturalAllCallPhrases = []string{
 	"都说说", "都聊聊", "都别潜水", "别潜水了",
 	"你们都在吗", "大家都在吗", "你们都在不在", "都在吗", "都在不在", "都在么", "都在不",
 	"全员集合", "全体集合", "全员报到", "全体报到", "全员出来", "全体出来", "全员都出来", "全体都出来",
-	"所有人出来", "所有人都说说", "所有人报到", "都出来",
+	"所有人出来", "所有人都说说", "所有人报到", "都出来", "都来报个数",
 }
 
 func normalizeRoomCueText(content string) string {
@@ -248,128 +234,9 @@ func containsRoomAllMention(content string) bool {
 	lower := strings.ToLower(content)
 	return strings.Contains(lower, "@all") ||
 		strings.Contains(lower, "@everyone") ||
-		strings.Contains(content, "@全体")
-}
-
-// roomGreetingTokens keeps longer phrases before their substrings (e.g.
-// "有人在吗" before "在吗") because isRoomGreetingOnly strips them in order.
-var roomGreetingTokens = []string{
-	"大家好", "你们好", "各位好", "各位", "你们在吗", "有人在吗", "有人吗", "有人么", "有人不",
-	"有没有人", "你在吗", "你在不在", "在吗", "在不在", "在么", "在嘛", "都出来",
-	"出来打个招呼", "打个招呼", "自我介绍一下", "自我介绍", "rollcall", "roll call",
-	"good morning", "good afternoon", "good evening", "morning", "hello", "hey", "hi",
-	"everyone", "everybody", "all",
-	"halo", "哈喽", "嗨", "你好", "早上好", "上午好", "中午好", "下午好", "晚上好",
-	"早", "开工", "都来", "露个脸", "报个到", "报到", "我是大王", "我叫大王",
-	"雷猴", "喂",
-}
-
-// isRoomGreetingOnly reports whether the whole message is just a greeting or
-// roll call (mentions/punctuation/particles stripped). A message such as
-// "大家好，帮我看看进度" deliberately does not match: that is a real request.
-func isRoomGreetingOnly(content string) bool {
-	text := chatRoomMentionLinkRe.ReplaceAllString(content, " ")
-	text = regexp.MustCompile(`\[[^\]]*\]\(mention://[^)]*\)`).ReplaceAllString(text, " ")
-	text = strings.ToLower(strings.TrimSpace(text))
-	if text == "" {
-		return false
-	}
-	// Strip plain @name tokens (any non-space token after @) and punctuation.
-	var b strings.Builder
-	skipToken := false
-	for _, r := range text {
-		switch {
-		case r == '@':
-			skipToken = true
-			continue
-		case skipToken:
-			if r == ' ' || r == '\t' || r == '\n' || r == '，' || r == ',' || r == '。' || r == '!' || r == '！' || r == '?' || r == '？' {
-				skipToken = false
-			}
-			continue
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r >= 0x4e00 && r <= 0x9fff:
-			b.WriteRune(r)
-		}
-	}
-	rest := b.String()
-	for _, token := range roomGreetingTokens {
-		rest = strings.ReplaceAll(rest, token, "")
-	}
-	// Remove harmless particles left over from greetings ("呀啊呢吧哦嘛啦~").
-	rest = strings.Map(func(r rune) rune {
-		switch r {
-		case '呀', '啊', '呢', '吧', '哦', '嘛', '啦', '的', '了', '么', '哈':
-			return -1
-		}
-		return r
-	}, rest)
-	rest = strings.TrimSpace(rest)
-	if len([]rune(rest)) > 12 {
-		return false
-	}
-	return rest == "" || strings.HasPrefix(rest, "我是") || strings.HasPrefix(rest, "我叫")
-}
-
-// roomNoReplyPhrases is the deliberately tiny allow-list of messages that
-// genuinely need no reply: explicit closing thanks/farewells. It is matched
-// against the whole normalized message (not a substring), so "好的，帮我看下
-// 这个" stays a real request. Bare acknowledgements such as "好的", "收到",
-// "了解", "嗯" and "ok" are NOT listed: they may be answering a question an
-// agent just asked, so dropping them silently would lose a real turn.
-var roomNoReplyPhrases = map[string]bool{
-	"谢谢": true, "谢谢你": true, "谢谢大家": true, "多谢": true, "感谢": true, "感谢大家": true,
-	"辛苦了": true, "辛苦啦": true, "好的谢谢": true, "谢谢辛苦啦": true,
-	"晚安": true, "拜拜": true, "再见": true, "回头见": true, "稍后见": true,
-	"thanks": true, "thankyou": true, "thx": true,
-	"bye": true, "goodbye": true, "goodnight": true,
-}
-
-var roomSystemEchoPrefixes = []string{
-	"[系统]", "[system]", "系统消息：", "系统消息:", "系统提示：", "系统提示:", "系统:", "system:",
-}
-
-// roomHasTextRune reports whether content contains any letter or number in
-// ANY script — not just ASCII/CJK. normalizeRoomCueText intentionally keeps
-// only a-z, 0-9 and U+4E00-U+9FFF for cue matching, so using its empty result
-// as "pure symbol" would silently drop Japanese, Korean, Cyrillic, fullwidth
-// Latin and other legitimate messages.
-func roomHasTextRune(content string) bool {
-	for _, r := range content {
-		if unicode.IsLetter(r) || unicode.IsNumber(r) {
-			return true
-		}
-	}
-	return false
-}
-
-// isRoomNoReplyOnly is the deterministic gate for the only messages that may
-// be dropped without a reply (DAWE-87): pure emoji/symbols, explicit closing
-// remarks, or pure system echoes. Everything else — including greetings,
-// casual pings, ambiguous chat and non-CJK/Latin text — must route to a
-// member, never be silently swallowed by a model "idle" decision.
-func isRoomNoReplyOnly(content string) bool {
-	trimmed := strings.TrimSpace(content)
-	if trimmed == "" {
-		return false
-	}
-	lower := strings.ToLower(trimmed)
-	for _, prefix := range roomSystemEchoPrefixes {
-		if strings.HasPrefix(lower, prefix) {
-			return true
-		}
-	}
-	if !roomHasTextRune(trimmed) {
-		// Truly no letters or digits in any script: pure emoji/symbols/
-		// punctuation only.
-		return true
-	}
-	normalized := normalizeRoomCueText(trimmed)
-	if normalized == "" {
-		// Has letters/digits outside the cue alphabet (e.g. fullwidth Latin,
-		// kana, Hangul, Cyrillic): never classify as pure symbol.
-		return false
-	}
-	return roomNoReplyPhrases[normalized]
+		strings.Contains(lower, "mention://all/") ||
+		strings.Contains(content, "@全体") ||
+		strings.Contains(content, "@所有人")
 }
 
 func roomLatestTaskOwner(ctx context.Context, h *Handler, room db.ChatRoom, infos []roomMemberInfo) (roomMemberInfo, bool) {
@@ -404,66 +271,6 @@ func isRoomContinueIntent(content string) bool {
 		}
 	}
 	return false
-}
-
-// roomMemberProfile is the only text deterministic keyword routing may match:
-// member Name + Description. Agent.Instructions is intentionally excluded so a
-// long system prompt cannot accidentally attract unrelated messages.
-func roomMemberProfile(info roomMemberInfo) string {
-	return strings.ToLower(strings.TrimSpace(info.Agent.Name + " " + info.Agent.Description))
-}
-
-func roomMemberMatchedKeywords(info roomMemberInfo, message string) []string {
-	profile := roomMemberProfile(info)
-	lowerMsg := strings.ToLower(message)
-	var hits []string
-	for _, kw := range roomDomainKeywords {
-		if strings.Contains(profile, kw) && strings.Contains(lowerMsg, kw) {
-			hits = append(hits, kw)
-		}
-	}
-	return hits
-}
-
-func roomHasRoleMetadata(infos []roomMemberInfo, room db.ChatRoom) bool {
-	for _, info := range infos {
-		if strings.EqualFold(uuidToString(info.Member.AgentID), uuidToString(room.LeadAgentID)) {
-			continue
-		}
-		if strings.TrimSpace(info.Agent.Description) != "" || strings.TrimSpace(info.Agent.Instructions) != "" {
-			return true
-		}
-		for _, kw := range roomDomainKeywords {
-			if strings.Contains(strings.ToLower(info.Agent.Name), kw) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func deterministicRoomKeywordTargets(infos []roomMemberInfo, room db.ChatRoom, message string) []roomMemberInfo {
-	var memberTargets, leaderTargets []roomMemberInfo
-	for _, info := range infos {
-		if len(roomMemberMatchedKeywords(info, message)) == 0 {
-			continue
-		}
-		if strings.EqualFold(uuidToString(info.Member.AgentID), uuidToString(room.LeadAgentID)) {
-			leaderTargets = append(leaderTargets, info)
-			continue
-		}
-		memberTargets = append(memberTargets, info)
-	}
-	// The leader never competes with a matching member: only when no
-	// non-leader member matches may the leader be the deterministic fallback.
-	targets := memberTargets
-	if len(targets) == 0 {
-		targets = leaderTargets
-	}
-	if len(targets) > chatRoomRouteMaxTargets {
-		targets = targets[:chatRoomRouteMaxTargets]
-	}
-	return targets
 }
 
 func isRoomCalloutBoundary(r rune) bool {
@@ -567,9 +374,9 @@ func matchRoomPlainNameCallouts(content string, infos []roomMemberInfo) []roomMe
 	return out
 }
 
-// resolveRoomMessageRoute implements the deterministic routing order:
-// @all -> explicit @members -> reply-to member -> continue owner -> single
-// member -> greeting/opening -> role keyword match -> leader routing turn ->
+// resolveRoomMessageRoute implements the explicit-instruction routing order:
+// @all -> explicit @members -> natural all-call -> plain name callout ->
+// reply-to member -> continue owner -> single member -> duty model route ->
 // leader fallback.
 func (h *Handler) resolveRoomMessageRoute(
 	ctx context.Context,
@@ -592,6 +399,9 @@ func (h *Handler) resolveRoomMessageRoute(
 	if isRoomNaturalAllCall(content) {
 		return roomMessageRoute{Mode: "natural_all", Targets: infos}, nil
 	}
+	if callouts := matchRoomPlainNameCallouts(content, infos); len(callouts) > 0 {
+		return roomMessageRoute{Mode: "plain_callout", Targets: callouts}, nil
+	}
 	if replyTo != nil && replyTo.SenderType == "agent" && replyTo.SenderID.Valid {
 		if info, ok := roomMemberInfoByID(infos, replyTo.SenderID); ok {
 			return roomMessageRoute{Mode: "reply", Targets: []roomMemberInfo{info}}, nil
@@ -602,50 +412,15 @@ func (h *Handler) resolveRoomMessageRoute(
 			return roomMessageRoute{Mode: "continue", Targets: []roomMemberInfo{info}}, nil
 		}
 	}
-	if isRoomNoReplyOnly(content) {
-		return roomMessageRoute{Mode: "idle"}, nil
-	}
-	if isRoomGreetingOnly(content) {
-		count, cerr := h.Queries.CountChatRoomAgentMessages(ctx, room.ID)
-		priorVisible := false
-		if tasks, terr := h.Queries.ListChatRoomTasks(ctx, room.ID, 50); terr == nil {
-			for _, t := range tasks {
-				if !service.IsInternalChatRoomKind(t.Kind) {
-					priorVisible = true
-					break
-				}
-			}
-		}
-		if cerr == nil && count == 0 && !priorVisible {
-			return roomMessageRoute{Mode: "greeting", Targets: infos, Greeting: true}, nil
-		}
-		// Repeated greetings and casual pings ("雷猴", "在吗", "有人吗",
-		// "嗨") after the room is active still deserve a natural reply:
-		// route them to the leader instead of falling through to the model,
-		// which used to classify them as idle and drop them silently.
-		if info, ok := roomLeaderInfo(infos, room); ok {
-			return roomMessageRoute{Mode: "greeting_reply", Targets: []roomMemberInfo{info}}, nil
-		}
-		return roomMessageRoute{Mode: "greeting_reply", Targets: infos[:1]}, nil
-	}
 	if len(infos) == 1 {
 		return roomMessageRoute{Mode: "single", Targets: infos}, nil
-	}
-	if keywordTargets := deterministicRoomKeywordTargets(infos, room, content); len(keywordTargets) > 0 {
-		mode := "deterministic"
-		if len(keywordTargets) > 1 {
-			mode = "deterministic_multi"
-		}
-		return roomMessageRoute{Mode: mode, Targets: keywordTargets}, nil
 	}
 	if info, ok := roomLeaderInfo(infos, room); ok {
 		// Only the workspace duty agent may run model-assisted routing. When
 		// it is unconfigured, disabled, offline, or unsupported, fall back to
 		// the room leader directly — never to a server-side LLM path.
-		if roomHasRoleMetadata(infos, room) {
-			if duty, derr := h.resolveChatRoomDutyAgent(ctx, room.WorkspaceID); derr == nil && duty.Config.Enabled && duty.Available {
-				return roomMessageRoute{Mode: "duty_route"}, nil
-			}
+		if duty, derr := h.resolveChatRoomDutyAgent(ctx, room.WorkspaceID); derr == nil && duty.Config.Enabled && duty.Available {
+			return roomMessageRoute{Mode: "duty_route"}, nil
 		}
 		return roomMessageRoute{Mode: "leader_fallback", Targets: []roomMemberInfo{info}}, nil
 	}
@@ -666,14 +441,20 @@ func (h *Handler) roomLeaderFallbackRoute(ctx context.Context, room db.ChatRoom,
 	return roomMessageRoute{Mode: "leader_fallback"}
 }
 
-func roomTaskMetadata(autoRouted bool, routeMode string) []byte {
-	if !autoRouted && routeMode == "" {
+func roomTaskMetadata(autoRouted bool, routeMode string, extra ...map[string]any) []byte {
+	if !autoRouted && routeMode == "" && len(extra) == 0 {
 		return nil
 	}
-	raw, _ := json.Marshal(map[string]any{
+	meta := map[string]any{
 		"auto_routed": autoRouted,
 		"route_mode":  routeMode,
-	})
+	}
+	for _, fields := range extra {
+		for k, v := range fields {
+			meta[k] = v
+		}
+	}
+	raw, _ := json.Marshal(meta)
 	return raw
 }
 
@@ -697,10 +478,10 @@ func roomExpectedReply(role string, greeting bool, mode string) string {
 	if mode == "greeting_reply" {
 		return "大王在跟大家打招呼/叫你一声，请像群成员一样用 1–2 句自然地接一句话；不要写岗位说明书式长文，也不要汇报任务。"
 	}
-	if mode == "natural_all" || mode == "route_all" {
+	if mode == "natural_all" {
 		return "大王在对大家说话/叫大家出来，请像群成员一样用 1–2 句自然、简短地回应；不要写长文，也不要汇报任务。"
 	}
-	if mode == "continue" {
+	if mode == "continue" || mode == "route_continue" {
 		return "顺着之前的对话和未完成的事自然接着说，不要重新自我介绍，也不要重复已经说过的内容。"
 	}
 	if role == "leader" {
@@ -710,7 +491,7 @@ func roomExpectedReply(role string, greeting bool, mode string) string {
 }
 
 func roomInstructionForRoute(triggerContent, mode string) string {
-	if mode == "continue" {
+	if mode == "continue" || mode == "route_continue" {
 		return fmt.Sprintf("大王让你继续之前的工作：%s", triggerContent)
 	}
 	return triggerContent
@@ -729,6 +510,23 @@ func (h *Handler) dispatchRoomMessageTargets(
 	greeting bool,
 ) []db.ChatRoomTask {
 	created := make([]db.ChatRoomTask, 0, len(targets))
+	targetIDs := make([]string, 0, len(targets))
+	targetNames := make([]string, 0, len(targets))
+	for _, target := range targets {
+		targetIDs = append(targetIDs, uuidToString(target.Member.AgentID))
+		targetNames = append(targetNames, target.Agent.Name)
+	}
+	source := "duty_route"
+	switch mode {
+	case "mention", "mention_all", "natural_all", "plain_callout", "reply", "single":
+		source = "explicit_rule"
+	case "continue":
+		source = "explicit_rule"
+	case "leader_fallback":
+		source = "fallback"
+	case "route_leader", "route_continue", "route_auto":
+		source = "duty_route"
+	}
 	for _, target := range targets {
 		instruction := roomInstructionForRoute(triggerMsg.Content, mode)
 		if strings.TrimSpace(instruction) == "" {
@@ -738,7 +536,11 @@ func (h *Handler) dispatchRoomMessageTargets(
 		roomTask, terr := h.createAndEnqueueRoomRootTask(
 			ctx, room, target.Member.AgentID, target.Member.Role,
 			instruction, expected, triggerMsg.ID, requestedBy, false,
-			roomTaskMetadata(true, mode),
+			roomTaskMetadata(true, mode, map[string]any{
+				"route_source":       source,
+				"route_target_ids":   targetIDs,
+				"route_target_names": targetNames,
+			}),
 		)
 		if terr != nil {
 			slog.Warn("chat room: enqueue routed root task failed",
@@ -752,50 +554,6 @@ func (h *Handler) dispatchRoomMessageTargets(
 	return created
 }
 
-func (h *Handler) postRoomRouteHint(ctx context.Context, room db.ChatRoom, targets []roomMemberInfo, mode string) {
-	if len(targets) == 0 {
-		return
-	}
-	if len(targets) == 1 && strings.EqualFold(uuidToString(targets[0].Member.AgentID), uuidToString(room.LeadAgentID)) {
-		return
-	}
-	names := make([]string, 0, len(targets))
-	ids := make([]string, 0, len(targets))
-	for _, t := range targets {
-		name := strings.TrimSpace(t.Agent.Name)
-		if name == "" {
-			name = uuidToString(t.Member.AgentID)
-		}
-		names = append(names, name)
-		ids = append(ids, uuidToString(t.Member.AgentID))
-	}
-	seq, err := h.Queries.NextChatRoomSequence(ctx, room.ID)
-	if err != nil {
-		return
-	}
-	meta, _ := json.Marshal(map[string]any{
-		"kind":      "route",
-		"mode":      mode,
-		"agent_ids": ids,
-	})
-	msg, err := h.Queries.CreateChatRoomMessage(ctx, db.CreateChatRoomMessageParams{
-		ID:          dbid.NewV7(),
-		RoomID:      room.ID,
-		Sequence:    seq,
-		SenderType:  "system",
-		Content:     "这题交给 " + strings.Join(names, "、"),
-		MessageKind: "system",
-		Metadata:    meta,
-	})
-	if err != nil {
-		return
-	}
-	h.publishChatRoom(protocol.EventChatRoomMessage, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
-		"room_id": uuidToString(room.ID),
-		"message": chatRoomMessageToResponse(msg),
-	})
-}
-
 // ---- Hidden leader routing turn ----
 
 func (h *Handler) buildRoomRoutingInstruction(ctx context.Context, room db.ChatRoom, infos []roomMemberInfo, triggerMsg db.ChatRoomMessage) string {
@@ -803,17 +561,20 @@ func (h *Handler) buildRoomRoutingInstruction(ctx context.Context, room db.ChatR
 	b.WriteString("你是群聊的消息路由器，现在需要做一次很轻量的消息路由判断：只决定这条群消息应该由谁来回应，不要自己回答问题，不要调用任何工具或房间命令。\n\n")
 	b.WriteString("返回严格 JSON 对象，只能包含 action 和 agents 两个字段（不要 markdown 代码块、不要额外字段）：\n")
 	b.WriteString(`{"action":"reply","agents":["成员名字"]}` + "\n")
-	b.WriteString("可用 action：reply（回复，agents 填 1–4 个相关成员的名字或 id）、all（明显对全体说时使用，agents 填 []）、leader（只用队长回应）、continue（延续之前未完成的事，agents 填 []）。\n\n")
-	b.WriteString("路由规则（对齐 OpenBot）：\n")
-	b.WriteString("- 只选角色或职责真正相关的成员，而且只选这些人；不确定就不要多选。\n")
+	b.WriteString("可用 action：reply（回复，agents 填 1–4 个相关成员的名字或 id）、leader（只用队长自然接一句，agents 填 []）、continue（延续之前未完成的事，agents 填 []）。\n")
+	b.WriteString("不要输出 all、idle 或其他 action；这些会被视为非法输出并回退队长。\n\n")
+	b.WriteString("路由规则：\n")
+	b.WriteString("- 根据成员职责/简介、最近群消息、未完成任务和当前消息判断，按职责匹配而不是按字面关键词机械匹配。\n")
+	b.WriteString("- 只选角色或职责真正相关的成员，而且只选这些人；不确定就少选，最多 4 人。\n")
+	b.WriteString("- 实际动手的研发任务（如「改一下代码吧」）交给负责研发/实际动手的成员，验收/审核角色不能抢这类任务；设计需求（如「给我一个样式」）交给设计成员。\n")
 	b.WriteString("- 一个成员的领域能覆盖的，只给该成员，不要什么都让队长自己答。\n")
 	b.WriteString("- 如果大王要求某人找其他人协作再汇总，只给该成员，由它自己分派。\n")
-	b.WriteString("- 问候、寒暄、口语搭话（如「雷猴」「在吗」「有人吗」「嗨」）、问群/频道本身、说不清、没人对口 → 只用队长回应（action=leader），让队长自然接一句。\n")
-	b.WriteString("- 征求意见/反馈 → 给观点或职责不同的相关成员。\n")
-	b.WriteString("- 明显对全体/每个人说（如「都出来嗨」「大家都说说」「你们给我唱个歌」这类明确面向全体的闲聊）→ action=all；普通任务消息不要轻易 all。\n")
-	b.WriteString("- 日常闲聊、客套也要有人接话：不要因为像寒暄/感谢就判定无需回复。只有系统在调用你之前已过滤的纯表情或明确结束语才不回；不要输出 idle。\n")
+	b.WriteString("- 问候、寒暄、日常闲聊、口语搭话和模糊消息也必须有人自然接话：选最合适的成员或让队长回应，不要因为像寒暄就判定无需回复，不要输出 idle。\n")
+	b.WriteString("- 问群/频道本身、说不清、没人对口 → action=leader，让队长自然接一句。\n")
+	b.WriteString("- 征求意见/反馈 → 给观点或职责不同的相关成员（1–4 人）。\n")
+	b.WriteString("- 明显对全体/每个人说的情况系统已由显式规则处理；这里不要输出 all，普通任务消息更不能误群发。\n")
 	b.WriteString("- 延续之前未完成的事 → action=continue 或选之前负责的成员。\n")
-	b.WriteString("- 输出不合法/超时/失败/返回 idle 时系统会回退给队长，所以宁可保守，不要误群发，也不要让消息无人回应。\n\n")
+	b.WriteString("- 输出不合法/超时/失败/成员不存在/超过 4 人/输出 all 或 idle 时系统会回退给队长，所以宁可保守，不要误群发，也不要让消息无人回应。\n\n")
 	fmt.Fprintf(&b, "群聊名称：%s\n", room.Title)
 	if strings.TrimSpace(room.Instructions) != "" {
 		fmt.Fprintf(&b, "群聊说明：%s\n", truncateRoomRunes(strings.TrimSpace(room.Instructions), chatRoomRoutePromptTextLimit))
@@ -970,12 +731,14 @@ func (h *Handler) enqueueDutyRoomRouteTask(
 }
 
 type roomRouteDecision struct {
-	Action   string   `json:"action"`
-	Agents   []string `json:"agents"`
-	Idle     *bool    `json:"idle"`
-	Continue *bool    `json:"continue"`
+	Action string   `json:"action"`
+	Agents []string `json:"agents"`
 }
 
+// parseRoomRouteDecision accepts only the strict JSON contract from the duty
+// routing prompt: action plus optional agents. Unknown fields, all/idle,
+// unsupported actions, or an out-of-range reply target list are rejected so
+// the caller falls back to the leader instead of guessing.
 func parseRoomRouteDecision(raw string) (roomRouteDecision, error) {
 	var d roomRouteDecision
 	trimmed := strings.TrimSpace(raw)
@@ -989,22 +752,32 @@ func parseRoomRouteDecision(raw string) (roomRouteDecision, error) {
 	if start < 0 || end <= start {
 		return d, fmt.Errorf("route output is not a JSON object")
 	}
-	if err := json.Unmarshal([]byte(trimmed[start:end+1]), &d); err != nil {
+	dec := json.NewDecoder(strings.NewReader(trimmed[start : end+1]))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&d); err != nil {
 		return d, err
 	}
+	if dec.More() {
+		return d, fmt.Errorf("route output has trailing content")
+	}
 	d.Action = strings.ToLower(strings.TrimSpace(d.Action))
-	if d.Action == "" {
-		if d.Idle != nil && *d.Idle {
-			d.Action = "idle"
-		} else if d.Continue != nil && *d.Continue {
-			d.Action = "continue"
-		} else if len(d.Agents) > 0 {
-			d.Action = "reply"
+	switch d.Action {
+	case "reply":
+		if len(d.Agents) < 1 || len(d.Agents) > chatRoomRouteMaxTargets {
+			return d, fmt.Errorf("reply agents must contain 1-%d members", chatRoomRouteMaxTargets)
 		}
+	case "leader", "continue":
+		if len(d.Agents) > 0 {
+			return d, fmt.Errorf("%s action must not include agents", d.Action)
+		}
+	default:
+		return d, fmt.Errorf("unsupported route action %q", d.Action)
 	}
 	return d, nil
 }
 
+// resolveRoomRouteAgent resolves an exact member id, roster name, or unambiguous
+// short alias. Ambiguous or unknown tokens fail so the route falls back safely.
 func resolveRoomRouteAgent(token string, infos []roomMemberInfo) (roomMemberInfo, bool) {
 	token = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(token), "@"))
 	if token == "" {
@@ -1021,17 +794,28 @@ func resolveRoomRouteAgent(token string, infos []roomMemberInfo) (roomMemberInfo
 			return info, true
 		}
 	}
-	for _, info := range infos {
-		if strings.Contains(strings.ToLower(info.Agent.Name), lower) {
-			return info, true
+	for _, cand := range roomNameCandidates(infos) {
+		if strings.ToLower(strings.TrimSpace(cand.name)) == lower {
+			return cand.info, true
 		}
 	}
 	return roomMemberInfo{}, false
 }
 
+func (h *Handler) mergeRoomRouteTaskMetadata(ctx context.Context, rt db.ChatRoomTask, fields map[string]any) {
+	if len(fields) == 0 {
+		return
+	}
+	raw, _ := json.Marshal(fields)
+	if err := h.Queries.UpdateChatRoomTaskMetadata(ctx, rt.ID, raw); err != nil {
+		slog.Warn("chat room route: update task metadata failed",
+			"room_id", uuidToString(rt.RoomID), "room_task_id", uuidToString(rt.ID), "error", err)
+	}
+}
+
 // chatRoomRouteTaskTerminal applies a hidden routing task result. It is
 // single-shot via ClaimChatRoomTaskTerminal and always falls back to the leader
-// on any failure, invalid output or empty target list.
+// on any failure, invalid output, unknown/ambiguous member, or empty target.
 func (h *Handler) chatRoomRouteTaskTerminal(ctx context.Context, room db.ChatRoom, rt db.ChatRoomTask, status string, agentTaskID pgtype.UUID) {
 	if status == "failed" && rt.State != "failed" && rt.State != "cancelled" && rt.State != "completed" {
 		if updated, uerr := h.Queries.UpdateChatRoomTaskState(ctx, rt.ID, "failed", pgtype.UUID{}, pgtype.UUID{}); uerr == nil {
@@ -1042,8 +826,19 @@ func (h *Handler) chatRoomRouteTaskTerminal(ctx context.Context, room db.ChatRoo
 	if err != nil || !claimed {
 		return
 	}
-	if status == "failed" {
+	fallback := func(reason string, extra map[string]any) {
+		fields := map[string]any{
+			"route_source":          "duty_route",
+			"route_fallback_reason": reason,
+		}
+		for k, v := range extra {
+			fields[k] = v
+		}
+		h.mergeRoomRouteTaskMetadata(ctx, rt, fields)
 		h.applyRoomRouteFallback(ctx, room, rt)
+	}
+	if status == "failed" {
+		fallback("task_failed", nil)
 		return
 	}
 	if status != "completed" {
@@ -1051,12 +846,12 @@ func (h *Handler) chatRoomRouteTaskTerminal(ctx context.Context, room db.ChatRoo
 	}
 	agentTask, err := h.Queries.GetAgentTask(ctx, agentTaskID)
 	if err != nil {
-		h.applyRoomRouteFallback(ctx, room, rt)
+		fallback("result_missing", nil)
 		return
 	}
 	var payload protocol.TaskCompletedPayload
 	if err := json.Unmarshal(agentTask.Result, &payload); err != nil {
-		h.applyRoomRouteFallback(ctx, room, rt)
+		fallback("result_invalid", nil)
 		return
 	}
 	output := strings.TrimSpace(utilDecodeEscapedAgentOutput(payload.Output))
@@ -1064,16 +859,21 @@ func (h *Handler) chatRoomRouteTaskTerminal(ctx context.Context, room db.ChatRoo
 	if err != nil {
 		slog.Warn("chat room route: invalid output, falling back to leader",
 			"room_id", uuidToString(room.ID), "room_task_id", uuidToString(rt.ID), "error", err)
-		h.applyRoomRouteFallback(ctx, room, rt)
+		fallback("invalid_output", map[string]any{
+			"route_output": truncateRoomRunes(output, 1000),
+			"route_error":  err.Error(),
+		})
 		return
 	}
 	triggerMsg, err := h.roomRouteTriggerMessage(ctx, room, rt)
 	if err != nil {
+		slog.Warn("chat room route: trigger message missing",
+			"room_id", uuidToString(room.ID), "room_task_id", uuidToString(rt.ID), "error", err)
 		return
 	}
 	members, err := h.Queries.ListChatRoomMembers(ctx, room.ID)
 	if err != nil {
-		h.applyRoomRouteFallback(ctx, room, rt)
+		fallback("members_unavailable", nil)
 		return
 	}
 	infos := h.availableRoomMemberInfos(ctx, members)
@@ -1086,67 +886,84 @@ func (h *Handler) chatRoomRouteTaskTerminal(ctx context.Context, room db.ChatRoo
 	}
 
 	switch decision.Action {
-	case "idle":
-		// Never silently drop a message: legacy/hidden route tasks that still
-		// answer idle fall back to the leader so someone replies.
-		h.applyRoomRouteFallback(ctx, room, rt)
-		return
-	case "all", "everyone":
-		created := h.dispatchRoomMessageTargets(ctx, room, triggerMsg, requestedBy, infos, "route_all", false)
-		if len(created) == 0 {
-			h.applyRoomRouteFallback(ctx, room, rt)
-			return
-		}
-		h.postRoomRouteHint(ctx, room, infos, "route_all")
-		h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{"room_id": uuidToString(room.ID)})
-		return
 	case "continue":
 		if owner, ok := roomLatestTaskOwner(ctx, h, room, infos); ok {
-			created := h.dispatchRoomMessageTargets(ctx, room, triggerMsg, requestedBy, []roomMemberInfo{owner}, "continue", false)
+			created := h.dispatchRoomMessageTargets(ctx, room, triggerMsg, requestedBy, []roomMemberInfo{owner}, "route_continue", false)
 			if len(created) > 0 {
+				h.mergeRoomRouteTaskMetadata(ctx, rt, map[string]any{
+					"route_source":       "duty_route",
+					"route_decision":     decision,
+					"route_target_ids":   []string{uuidToString(owner.Member.AgentID)},
+					"route_target_names": []string{owner.Agent.Name},
+				})
 				h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{"room_id": uuidToString(room.ID)})
 				return
 			}
 		}
-		h.applyRoomRouteFallback(ctx, room, rt)
+		fallback("no_continue_owner", map[string]any{"route_decision": decision})
 		return
 	case "leader":
 		if info, ok := roomLeaderInfo(infos, room); ok {
 			created := h.dispatchRoomMessageTargets(ctx, room, triggerMsg, requestedBy, []roomMemberInfo{info}, "route_leader", false)
 			if len(created) > 0 {
+				h.mergeRoomRouteTaskMetadata(ctx, rt, map[string]any{
+					"route_source":       "duty_route",
+					"route_decision":     decision,
+					"route_target_ids":   []string{uuidToString(info.Member.AgentID)},
+					"route_target_names": []string{info.Agent.Name},
+				})
+				h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{"room_id": uuidToString(room.ID)})
 				return
 			}
 		}
-		h.applyRoomRouteFallback(ctx, room, rt)
+		fallback("leader_unavailable", map[string]any{"route_decision": decision})
 		return
-	case "reply", "":
+	case "reply":
 		var targets []roomMemberInfo
 		seen := map[string]bool{}
+		unknown := false
 		for _, token := range decision.Agents {
 			info, ok := resolveRoomRouteAgent(token, infos)
-			if !ok || seen[uuidToString(info.Member.AgentID)] {
-				continue
-			}
-			seen[uuidToString(info.Member.AgentID)] = true
-			targets = append(targets, info)
-			if len(targets) >= chatRoomRouteMaxTargets {
+			if !ok {
+				unknown = true
 				break
 			}
+			key := uuidToString(info.Member.AgentID)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			targets = append(targets, info)
 		}
-		if len(targets) == 0 {
-			h.applyRoomRouteFallback(ctx, room, rt)
+		if unknown {
+			fallback("unknown_agent", map[string]any{"route_decision": decision})
+			return
+		}
+		if len(targets) == 0 || len(targets) > chatRoomRouteMaxTargets {
+			fallback("invalid_target_count", map[string]any{"route_decision": decision})
 			return
 		}
 		created := h.dispatchRoomMessageTargets(ctx, room, triggerMsg, requestedBy, targets, "route_auto", false)
 		if len(created) == 0 {
-			h.applyRoomRouteFallback(ctx, room, rt)
+			fallback("dispatch_failed", map[string]any{"route_decision": decision})
 			return
 		}
-		h.postRoomRouteHint(ctx, room, targets, "route_auto")
+		targetIDs := make([]string, 0, len(targets))
+		targetNames := make([]string, 0, len(targets))
+		for _, t := range targets {
+			targetIDs = append(targetIDs, uuidToString(t.Member.AgentID))
+			targetNames = append(targetNames, t.Agent.Name)
+		}
+		h.mergeRoomRouteTaskMetadata(ctx, rt, map[string]any{
+			"route_source":       "duty_route",
+			"route_decision":     decision,
+			"route_target_ids":   targetIDs,
+			"route_target_names": targetNames,
+		})
 		h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{"room_id": uuidToString(room.ID)})
 		return
 	default:
-		h.applyRoomRouteFallback(ctx, room, rt)
+		fallback("invalid_action", map[string]any{"route_decision": decision})
 		return
 	}
 }
@@ -1267,24 +1084,36 @@ func (h *Handler) chatRoomDispatchLeaderMentions(ctx context.Context, room db.Ch
 	}
 	existingTasks, _ := h.Queries.ListChatRoomTasks(ctx, room.ID, 100)
 	assignmentCount := root.AssignmentCount
+	triggerMsgID := leaderTask.TriggerMessageID
+	if !triggerMsgID.Valid {
+		triggerMsgID = resultMsg.ID
+	}
 	for _, target := range mentioned {
 		if strings.EqualFold(uuidToString(target.Member.AgentID), uuidToString(room.LeadAgentID)) {
 			continue
 		}
 		// Same-root / same-trigger dedupe: a member is only pulled in once per
-		// user turn, whether via CLI assign or natural @mention.
+		// user turn, whether via CLI assign or natural @mention. @all, natural
+		// all-calls and model multi-select create one root per member with the
+		// same trigger message, so the root id alone is not enough.
 		duplicate := false
 		for _, t := range existingTasks {
 			if service.IsInternalChatRoomKind(t.Kind) {
 				continue
 			}
-			if uuidToString(t.RootTaskID) != uuidToString(root.ID) || uuidToString(t.OwnerAgentID) != uuidToString(target.Member.AgentID) {
+			if uuidToString(t.OwnerAgentID) != uuidToString(target.Member.AgentID) {
 				continue
 			}
 			if t.State == "failed" || t.State == "cancelled" {
 				continue
 			}
-			if t.Kind == "root" || t.Kind == "assignment" || t.Kind == "reply" || t.Kind == "reassign" {
+			if t.Kind != "root" && t.Kind != "assignment" && t.Kind != "reply" && t.Kind != "reassign" {
+				continue
+			}
+			sameRoot := uuidToString(t.RootTaskID) == uuidToString(root.ID)
+			sameTurn := triggerMsgID.Valid && t.TriggerMessageID.Valid &&
+				uuidToString(t.TriggerMessageID) == uuidToString(triggerMsgID)
+			if sameRoot || sameTurn {
 				duplicate = true
 				break
 			}
@@ -1293,11 +1122,13 @@ func (h *Handler) chatRoomDispatchLeaderMentions(ctx context.Context, room db.Ch
 			continue
 		}
 		root.AssignmentCount = assignmentCount
-		if reason, blocked := h.checkAssignGuardrails(ctx, room, root, target.Member.AgentID); blocked {
-			slog.Info("chat room leader mention skipped by guardrail",
+		if root.AssignmentCount >= chatRoomMaxAssignments {
+			// The cap bounds loops; the room-wide concurrency throttle must not
+			// drop an explicit leader roll call. Otherwise only the first two
+			// mentioned members are woken and the rest silently never reply.
+			slog.Info("chat room leader mention skipped: assignment cap",
 				"room_id", uuidToString(room.ID),
-				"target_agent_id", uuidToString(target.Member.AgentID),
-				"reason", reason)
+				"target_agent_id", uuidToString(target.Member.AgentID))
 			continue
 		}
 		if _, err := h.Queries.IncrementChatRoomTaskAssignments(ctx, root.ID); err != nil {
@@ -1312,10 +1143,6 @@ func (h *Handler) chatRoomDispatchLeaderMentions(ctx context.Context, room db.Ch
 				return
 			}
 			assignmentCount--
-		}
-		triggerMsgID := leaderTask.TriggerMessageID
-		if !triggerMsgID.Valid {
-			triggerMsgID = resultMsg.ID
 		}
 		meta := roomTaskMetadata(true, "leader_mention")
 		rt, err := h.Queries.CreateChatRoomTask(ctx, db.CreateChatRoomTaskParams{
