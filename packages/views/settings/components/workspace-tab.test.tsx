@@ -29,7 +29,30 @@ const membersRef = vi.hoisted(() => ({
 }));
 
 vi.mock("@tanstack/react-query", () => ({
-  useQuery: () => ({ data: membersRef.current, isFetched: true }),
+  useQuery: (options?: { queryKey?: unknown[] }) => {
+    if (options?.queryKey?.[0] === "agents") return { data: [], isFetched: true };
+    if (options?.queryKey?.[0] === "chat-room-duty-agent") {
+      return {
+        data: {
+          agent_id: "",
+          agent_name: "",
+          enabled: false,
+          runtime_id: "",
+          runtime_name: "",
+          runtime_status: "",
+          runtime_online: false,
+          runtime_busy: false,
+          agent_active_tasks: 0,
+          runtime_active_tasks: 0,
+          supports_duty: false,
+          available: false,
+          fallback_reason: "no_agent",
+        },
+        isFetched: true,
+      };
+    }
+    return { data: membersRef.current, isFetched: true };
+  },
   useQueryClient: () => ({
     setQueryData: vi.fn(),
     getQueryData: vi.fn(() => []),
@@ -49,6 +72,7 @@ vi.mock("@multica/core/platform", () => ({
 
 vi.mock("@multica/core/workspace/queries", () => ({
   memberListOptions: () => ({ queryKey: ["members"], queryFn: vi.fn() }),
+  agentListOptions: (wsId: string) => ({ queryKey: ["agents", wsId], queryFn: vi.fn() }),
   workspaceListOptions: () => ({ queryKey: ["workspaces"], queryFn: vi.fn() }),
   workspaceKeys: { list: () => ["workspaces"] },
 }));
@@ -70,6 +94,8 @@ vi.mock("@multica/core/api", async (importOriginal) => {
     WORKSPACE_SUBSCRIPTION_ACTIVE_CODE: actual.WORKSPACE_SUBSCRIPTION_ACTIVE_CODE,
     api: {
       updateWorkspace: mockUpdateWorkspace,
+      getChatRoomDutyAgent: vi.fn(),
+      updateChatRoomDutyAgent: vi.fn(),
       getBaseUrl: () => "http://127.0.0.1:8080",
     },
   };

@@ -205,6 +205,10 @@ func (h *Handler) RerunTaskByUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "task not found")
 		return
 	}
+	if service.IsInternalChatRoomAgentTask(source) {
+		writeError(w, http.StatusNotFound, "task not found")
+		return
+	}
 	// A run in a private project the caller cannot see is a missing run
 	// (MUL-8472), before its issue's own lookup can answer for it.
 	if !h.requireTaskVisible(w, r, uuidToString(workspaceID), source, http.StatusNotFound, "task not found") {
@@ -389,6 +393,10 @@ func (h *Handler) ReassignTaskByUser(w http.ResponseWriter, r *http.Request) {
 		WorkspaceID: workspaceID,
 	})
 	if err != nil {
+		writeError(w, http.StatusNotFound, "task not found")
+		return
+	}
+	if service.IsInternalChatRoomAgentTask(source) {
 		writeError(w, http.StatusNotFound, "task not found")
 		return
 	}

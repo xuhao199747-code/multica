@@ -233,6 +233,7 @@ func daemonCommonCapabilities() []string {
 		protocol.DaemonCapabilityLarkCLIAutoInstallV1,
 		protocol.DaemonCapabilityChatRoomV1,
 		protocol.DaemonCapabilityChatRoomInternalV1,
+		protocol.DaemonCapabilityChatRoomDutyV1,
 	}
 }
 

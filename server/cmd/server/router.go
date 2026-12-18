@@ -2092,6 +2092,9 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 					r.Get("/vcs/connections", h.ListVCSConnections)
 					r.Get("/qoder", h.GetQoderConnection)
 					r.Get("/qoder/agents", h.ListQoderAgents)
+					// Group-chat duty agent status is member-visible; mutations are
+					// owner/admin only in the admin group below.
+					r.Get("/chat-room-duty-agent", h.GetChatRoomDutyAgent)
 					// Custom runtime profiles — listing/reading is member-visible
 					// (the Runtime page renders for everyone; create/edit/delete
 					// are admin-gated below).
@@ -2120,6 +2123,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 					// steered by the content it works on.
 					r.With(handler.RequireHumanActor).Put("/", h.UpdateWorkspace)
 					r.With(handler.RequireHumanActor).Patch("/", h.UpdateWorkspace)
+					r.With(handler.RequireHumanActor).Put("/chat-room-duty-agent", h.UpdateChatRoomDutyAgent)
 					// Who belongs to the workspace, and with what role, is decided by a
 					// human: an agent run would otherwise manage members with its
 					// runtime owner's authority.

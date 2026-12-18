@@ -61,7 +61,8 @@ func (q *Queries) DeleteTaskTokensByTask(ctx context.Context, taskID pgtype.UUID
 }
 
 const getTaskTokenByHash = `-- name: GetTaskTokenByHash :one
-SELECT tt.id, tt.token_hash, tt.task_id, tt.agent_id, tt.workspace_id, tt.user_id, tt.expires_at, tt.created_at, q.originator_user_id, q.accountable_user_id, a.owner_id AS agent_owner_id
+SELECT tt.id, tt.token_hash, tt.task_id, tt.agent_id, tt.workspace_id, tt.user_id, tt.expires_at, tt.created_at, q.originator_user_id, q.accountable_user_id, a.owner_id AS agent_owner_id,
+       COALESCE(q.context->>'internal_kind', '')::text AS internal_kind
 FROM task_token tt
 JOIN agent_task_queue q ON q.id = tt.task_id
 JOIN agent a ON a.id = tt.agent_id
@@ -82,6 +83,7 @@ type GetTaskTokenByHashRow struct {
 	OriginatorUserID  pgtype.UUID        `json:"originator_user_id"`
 	AccountableUserID pgtype.UUID        `json:"accountable_user_id"`
 	AgentOwnerID      pgtype.UUID        `json:"agent_owner_id"`
+	InternalKind      string             `json:"internal_kind"`
 }
 
 // A token authenticates only while its task is live. Terminal task rows never
@@ -106,6 +108,7 @@ func (q *Queries) GetTaskTokenByHash(ctx context.Context, tokenHash string) (Get
 		&i.OriginatorUserID,
 		&i.AccountableUserID,
 		&i.AgentOwnerID,
+		&i.InternalKind,
 	)
 	return i, err
 }

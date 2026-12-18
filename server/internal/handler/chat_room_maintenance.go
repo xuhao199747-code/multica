@@ -14,7 +14,9 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/service"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
+	"github.com/multica-ai/multica/server/pkg/dbid"
 	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
@@ -169,9 +171,6 @@ func (h *Handler) ScheduleChatRoomInternalMaintenance(ctx context.Context, now t
 	if limit <= 0 {
 		limit = chatRoomMaintenanceBatchSize
 	}
-	if !h.roomBackendRoutingEnabled() {
-		return 0
-	}
 	rooms, err := h.Queries.ListActiveChatRoomsForMaintenance(ctx, limit)
 	if err != nil {
 		slog.Warn("chat room maintenance: list active rooms failed", "error", err)
@@ -207,14 +206,20 @@ func (h *Handler) runChatRoomMaintenanceNow(ctx context.Context, roomID pgtype.U
 }
 
 func (h *Handler) startChatRoomMaintenance(ctx context.Context, roomID pgtype.UUID, now time.Time, quiet time.Duration, async bool) bool {
-	if !h.roomBackendRoutingEnabled() {
-		return false
-	}
 	if quiet <= 0 {
 		quiet = ChatRoomInternalQuietPeriod
 	}
 	room, err := h.Queries.GetChatRoom(ctx, roomID)
 	if err != nil || room.Status != "active" {
+		return false
+	}
+	// Duty-agent mode is authoritative when enabled for the workspace. It
+	// works independently of the server-side LLM path, so it must be checked
+	// before the legacy backend-LLM gate below.
+	if duty, derr := h.resolveChatRoomDutyAgent(ctx, room.WorkspaceID); derr == nil && duty.Config.Enabled {
+		return h.scheduleDutyChatRoomMaintenance(ctx, room, duty, now, quiet)
+	}
+	if !h.roomBackendRoutingEnabled() {
 		return false
 	}
 	lastActivity, err := h.Queries.GetChatRoomLastVisibleActivityAt(ctx, room.ID)
@@ -352,11 +357,150 @@ func isVisibleRoomMaintenanceMessage(m db.ChatRoomMessage) bool {
 	return m.SenderType != "system"
 }
 
-func (h *Handler) runBackendChatRoomMemoryReview(ctx context.Context, room db.ChatRoom, roomKey string, fromThrough int64, now time.Time) error {
-	snapshotThrough := room.NextSequence
+// dutyMaintenanceBlocked reports whether a hidden maintenance kind currently
+// has an active task or is inside its persistent retry backoff window. Recent
+// tasks are newest-first (same room, memory_review/room_summary kinds).
+func dutyMaintenanceBlocked(recent []db.ChatRoomTask, kind string, now time.Time) bool {
+	failures := 0
+	var lastFailureAt time.Time
+	seenLatest := false
+	for _, t := range recent {
+		if t.Kind != kind {
+			continue
+		}
+		if !seenLatest {
+			seenLatest = true
+			if t.State == "queued" || t.State == "running" {
+				return true
+			}
+			if t.State != "failed" && t.State != "cancelled" {
+				return false
+			}
+		}
+		switch t.State {
+		case "completed":
+			return false
+		case "failed", "cancelled":
+			if failures == 0 {
+				if t.CompletedAt.Valid {
+					lastFailureAt = t.CompletedAt.Time
+				} else {
+					lastFailureAt = t.UpdatedAt.Time
+				}
+			}
+			failures++
+		case "queued", "running":
+			return true
+		}
+	}
+	if failures == 0 || lastFailureAt.IsZero() {
+		return false
+	}
+	delay := chatRoomMaintenanceBackoffDelay(failures)
+	return now.Before(lastFailureAt.Add(delay))
+}
+
+// scheduleDutyChatRoomMaintenance creates hidden memory_review / room_summary
+// tasks owned by the workspace duty agent. It never calls the server LLM and
+// never creates visible room messages; the hidden task completion path applies
+// the resulting memory ops / rolling summary.
+func (h *Handler) scheduleDutyChatRoomMaintenance(ctx context.Context, room db.ChatRoom, duty chatRoomDutyAgentState, now time.Time, quiet time.Duration) bool {
+	if !duty.Config.Enabled || !duty.Available || !duty.HasAgent {
+		return false
+	}
+	if quiet <= 0 {
+		quiet = ChatRoomInternalQuietPeriod
+	}
+	lastActivity, err := h.Queries.GetChatRoomLastVisibleActivityAt(ctx, room.ID)
+	if err != nil || now.Sub(lastActivity) < quiet {
+		return false
+	}
+	roomKey := uuidToString(room.ID)
+	recent, err := h.Queries.ListRecentChatRoomInternalTasks(ctx, room.ID, 40)
+	if err != nil {
+		slog.Warn("chat room duty maintenance: load recent tasks failed", "room_id", roomKey, "error", err)
+		return false
+	}
+	started := false
+
+	memoryDue := room.NextSequence > room.MemoryReviewedThrough
+	if memoryDue && !dutyMaintenanceBlocked(recent, service.ChatRoomInternalKindMemoryReview, now) {
+		fromThrough := room.MemoryReviewedThrough
+		systemPrompt, userPrompt, snapshotThrough, hasVisible, berr := h.buildChatRoomMemoryReviewPrompt(ctx, room, fromThrough)
+		if berr != nil {
+			slog.Warn("chat room duty maintenance: build memory review prompt failed", "room_id", roomKey, "error", berr)
+		} else if !hasVisible {
+			// System-only churn (route hints etc.) needs no model call.
+			if uerr := h.Queries.UpdateChatRoomMemoryReviewedThrough(ctx, room.ID, snapshotThrough); uerr != nil {
+				slog.Warn("chat room duty maintenance: advance empty memory cursor failed", "room_id", roomKey, "error", uerr)
+			}
+		} else {
+			meta, _ := json.Marshal(map[string]any{
+				"snapshot_through": snapshotThrough,
+				"from_through":     fromThrough,
+				"duty_agent_id":    uuidToString(duty.Agent.ID),
+			})
+			rt, created, cerr := h.Queries.CreateChatRoomInternalTaskIfAbsent(ctx, db.CreateChatRoomTaskParams{
+				ID:             dbid.NewV7(),
+				RoomID:         room.ID,
+				OwnerAgentID:   duty.Agent.ID,
+				Kind:           service.ChatRoomInternalKindMemoryReview,
+				Instruction:    systemPrompt + "\n\n" + userPrompt,
+				ExpectedResult: "Return ONLY the memory operations JSON object requested above.",
+				Metadata:       meta,
+			})
+			if cerr != nil {
+				slog.Warn("chat room duty maintenance: create memory review task failed", "room_id", roomKey, "error", cerr)
+			} else if created {
+				if _, eerr := h.enqueueRoomTask(ctx, room, rt); eerr != nil {
+					slog.Warn("chat room duty maintenance: enqueue memory review task failed", "room_id", roomKey, "room_task_id", uuidToString(rt.ID), "error", eerr)
+				} else {
+					started = true
+				}
+			}
+		}
+	}
+
+	summaryPlan, serr := h.chatRoomSummaryPlan(ctx, room)
+	if serr != nil {
+		slog.Warn("chat room duty maintenance: summary plan failed", "room_id", roomKey, "error", serr)
+	} else if summaryPlan.Through > 0 && !dutyMaintenanceBlocked(recent, service.ChatRoomInternalKindRoomSummary, now) {
+		meta, _ := json.Marshal(map[string]any{
+			"through_sequence": summaryPlan.Through,
+			"num_messages":     summaryPlan.NumMessages,
+			"duty_agent_id":    uuidToString(duty.Agent.ID),
+		})
+		rt, created, cerr := h.Queries.CreateChatRoomInternalTaskIfAbsent(ctx, db.CreateChatRoomTaskParams{
+			ID:             dbid.NewV7(),
+			RoomID:         room.ID,
+			OwnerAgentID:   duty.Agent.ID,
+			Kind:           service.ChatRoomInternalKindRoomSummary,
+			Instruction:    chatRoomSummaryPrompt + "\n\n" + summaryPlan.Prompt,
+			ExpectedResult: "Return ONLY the updated rolling summary as plain text.",
+			Metadata:       meta,
+		})
+		if cerr != nil {
+			slog.Warn("chat room duty maintenance: create summary task failed", "room_id", roomKey, "error", cerr)
+		} else if created {
+			if _, eerr := h.enqueueRoomTask(ctx, room, rt); eerr != nil {
+				slog.Warn("chat room duty maintenance: enqueue summary task failed", "room_id", roomKey, "room_task_id", uuidToString(rt.ID), "error", eerr)
+			} else {
+				started = true
+			}
+		}
+	}
+	return started
+}
+
+// buildChatRoomMemoryReviewPrompt builds the shared system/user prompts and
+// snapshot cursor used by both the legacy backend LLM path and the duty-agent
+// hidden task path. hasVisible is false when only system messages arrived since
+// fromThrough, which lets callers advance the cursor without any model call.
+func (h *Handler) buildChatRoomMemoryReviewPrompt(ctx context.Context, room db.ChatRoom, fromThrough int64) (systemPrompt, userPrompt string, snapshotThrough int64, hasVisible bool, err error) {
+	snapshotThrough = room.NextSequence
 	msgs, err := h.Queries.ListChatRoomMessagesRecent(ctx, room.ID, chatRoomMemoryReviewHistoryLimit)
 	if err != nil {
-		return err
+		return "", "", snapshotThrough, false, err
 	}
 	visibleAfter := false
 	for _, m := range msgs {
@@ -366,23 +510,11 @@ func (h *Handler) runBackendChatRoomMemoryReview(ctx context.Context, room db.Ch
 		}
 	}
 	if !visibleAfter {
-		// System-only churn (e.g. route hints) does not need a model call.
-		if err := h.Queries.UpdateChatRoomMemoryReviewedThrough(ctx, room.ID, snapshotThrough); err != nil {
-			return fmt.Errorf("persist memory review cursor: %w", err)
-		}
-		h.chatRoomMaintenance().mu.Lock()
-		st := h.chatRoomMaintenance().stateLocked(roomKey)
-		if snapshotThrough > st.memoryReviewedThrough {
-			st.memoryReviewedThrough = snapshotThrough
-		}
-		st.memoryFailures = 0
-		st.memoryBackoffUntil = time.Time{}
-		h.chatRoomMaintenance().mu.Unlock()
-		return nil
+		return chatRoomMemoryReviewPrompt, "", snapshotThrough, false, nil
 	}
 	memories, err := h.Queries.ListChatRoomMemories(ctx, room.ID)
 	if err != nil {
-		return err
+		return "", "", snapshotThrough, false, err
 	}
 	type msgLine struct {
 		Seq    int64  `json:"sequence"`
@@ -428,9 +560,32 @@ func (h *Handler) runBackendChatRoomMemoryReview(ctx context.Context, room db.Ch
 		"memories":     memLines,
 	}
 	rawPayload, _ := json.Marshal(payload)
+	return chatRoomMemoryReviewPrompt, string(rawPayload), snapshotThrough, true, nil
+}
+
+func (h *Handler) runBackendChatRoomMemoryReview(ctx context.Context, room db.ChatRoom, roomKey string, fromThrough int64, now time.Time) error {
+	systemPrompt, userPrompt, snapshotThrough, visibleAfter, err := h.buildChatRoomMemoryReviewPrompt(ctx, room, fromThrough)
+	if err != nil {
+		return err
+	}
+	if !visibleAfter {
+		// System-only churn (e.g. route hints) does not need a model call.
+		if err := h.Queries.UpdateChatRoomMemoryReviewedThrough(ctx, room.ID, snapshotThrough); err != nil {
+			return fmt.Errorf("persist memory review cursor: %w", err)
+		}
+		h.chatRoomMaintenance().mu.Lock()
+		st := h.chatRoomMaintenance().stateLocked(roomKey)
+		if snapshotThrough > st.memoryReviewedThrough {
+			st.memoryReviewedThrough = snapshotThrough
+		}
+		st.memoryFailures = 0
+		st.memoryBackoffUntil = time.Time{}
+		h.chatRoomMaintenance().mu.Unlock()
+		return nil
+	}
 	callCtx, cancel := context.WithTimeout(ctx, chatRoomMaintenanceCallTimeout)
 	defer cancel()
-	raw, err := h.LLM.GenerateJSON(callCtx, "", chatRoomMemoryReviewPrompt, string(rawPayload), 0.2, 1200)
+	raw, err := h.LLM.GenerateJSON(callCtx, "", systemPrompt, userPrompt, 0.2, 1200)
 	if err != nil {
 		return err
 	}

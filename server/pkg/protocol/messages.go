@@ -121,6 +121,10 @@ const (
 	// hidden internal maintenance prompt (memory review / rolling summary).
 	// Daemons without it must never be queued those hidden room tasks.
 	DaemonCapabilityChatRoomInternalV1 = "chat-room-internal-v1"
+	// DaemonCapabilityChatRoomDutyV1 advertises that the daemon can execute
+	// hidden duty-agent tasks (route / memory_review / room_summary) on behalf
+	// of a workspace-level duty agent without polluting its own sessions.
+	DaemonCapabilityChatRoomDutyV1 = "chat-room-duty-v1"
 
 	TaskSupplementFailureTurnNotStarted   = "turn_not_started"
 	TaskSupplementFailureProviderRejected = "provider_rejected"

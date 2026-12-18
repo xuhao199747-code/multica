@@ -2501,7 +2501,7 @@ func (h *Handler) ClaimTasksByRuntime(w http.ResponseWriter, r *http.Request) {
 			AgentID:     task.AgentID,
 			WorkspaceID: parseUUID(resp.WorkspaceID),
 			UserID:      rt.OwnerID,
-			ExpiresAt:   pgtype.Timestamptz{Time: time.Now().Add(24 * time.Hour), Valid: true},
+			ExpiresAt:   pgtype.Timestamptz{Time: taskTokenExpiry(task), Valid: true},
 		}, deliveredCommentIDs, commentBackedTask, issueSnapshot, daemonTokens...)
 		if ferr != nil {
 			slog.Error("batch claim: finalize task claim failed; requeueing claim",
@@ -4937,7 +4937,7 @@ func (h *Handler) ClaimTaskByRuntime(w http.ResponseWriter, r *http.Request) {
 		AgentID:     task.AgentID,
 		WorkspaceID: parseUUID(resp.WorkspaceID),
 		UserID:      runtime.OwnerID,
-		ExpiresAt:   pgtype.Timestamptz{Time: time.Now().Add(24 * time.Hour), Valid: true},
+		ExpiresAt:   pgtype.Timestamptz{Time: taskTokenExpiry(*task), Valid: true},
 	}, deliveredCommentIDs, commentBackedTask, issueSnapshot, daemonTokens...)
 	if ferr != nil {
 		outcome = "error_claim_finalize"
@@ -7210,6 +7210,17 @@ func attachTaskUsage(resp []AgentTaskResponse, byTask map[string][]TaskUsageData
 // chat tasks, and project visibility (MUL-8472). Any failure is written as the
 // response — a task the caller may not see reads as not found — and false is
 // returned.
+// taskTokenExpiry bounds how long a claimed task's mat_ token stays valid.
+// Hidden group-chat duty runs are short-lived and only report through the
+// daemon completion endpoint, so give them a much tighter expiry than normal
+// interactive runs (on top of revocation on terminal state and the REST block).
+func taskTokenExpiry(task db.AgentTaskQueue) time.Time {
+	if service.IsInternalChatRoomAgentTask(task) {
+		return time.Now().Add(5 * time.Minute)
+	}
+	return time.Now().Add(24 * time.Hour)
+}
+
 func (h *Handler) loadTaskForUser(w http.ResponseWriter, r *http.Request) (db.AgentTaskQueue, bool) {
 	taskID := chi.URLParam(r, "taskId")
 	taskUUID, ok := parseUUIDOrBadRequest(w, taskID, "task_id")
@@ -7224,6 +7235,12 @@ func (h *Handler) loadTaskForUser(w http.ResponseWriter, r *http.Request) (db.Ag
 			writeError(w, http.StatusInternalServerError, "failed to load task")
 			return db.AgentTaskQueue{}, false
 		}
+		writeError(w, http.StatusNotFound, "task not found")
+		return db.AgentTaskQueue{}, false
+	}
+	// Hidden group-chat duty/maintenance runs are runtime-internal and must be
+	// indistinguishable from missing on every human-facing task detail surface.
+	if service.IsInternalChatRoomAgentTask(task) {
 		writeError(w, http.StatusNotFound, "task not found")
 		return db.AgentTaskQueue{}, false
 	}

@@ -481,15 +481,19 @@ func (q *Queries) CreateChatRoomInternalTaskIfAbsent(ctx context.Context, arg Cr
 	if len(meta) == 0 {
 		meta = []byte("{}")
 	}
+	requestedByType := arg.RequestedByType
+	if requestedByType == "" {
+		requestedByType = "system"
+	}
 	row := q.db.QueryRow(ctx, `
 		INSERT INTO chat_room_task (id, room_id, root_task_id, parent_task_id, owner_agent_id,
 			agent_task_id, kind, state, instruction, expected_result, trigger_message_id,
 			reply_to_message_id, requested_by_type, requested_by_id, metadata)
-		VALUES ($1,$2,$1,NULL,$3,NULL,$4,'queued',$5,$6,NULL,NULL,'system',NULL,$7)
-		ON CONFLICT (room_id, kind) WHERE kind IN ('memory_review', 'room_summary') AND state IN ('queued', 'running')
-		DO NOTHING
+		VALUES ($1,$2,$1,NULL,$3,NULL,$4,'queued',$5,$6,$7,NULL,$8,$9,$10)
+		ON CONFLICT DO NOTHING
 		RETURNING `+chatRoomTaskColumns,
-		arg.ID, arg.RoomID, arg.OwnerAgentID, arg.Kind, arg.Instruction, arg.ExpectedResult, meta)
+		arg.ID, arg.RoomID, arg.OwnerAgentID, arg.Kind, arg.Instruction, arg.ExpectedResult,
+		arg.TriggerMessageID, requestedByType, arg.RequestedByID, meta)
 	t, err := scanChatRoomTask(row)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ChatRoomTask{}, false, nil
@@ -661,7 +665,7 @@ func (q *Queries) ListStaleChatRoomTasks(ctx context.Context, internalBefore, ro
 		WHERE state IN ('queued', 'running')
 		  AND (
 		    (kind IN ('memory_review', 'room_summary') AND updated_at < $1)
-		    OR (kind = 'route' AND updated_at < $2)
+		    OR (kind = 'route' AND created_at < $2)
 		    OR (kind NOT IN ('memory_review', 'room_summary', 'route') AND updated_at < $3)
 		  )
 		ORDER BY updated_at ASC LIMIT $4`, internalBefore, routeBefore, visibleBefore, limit)
@@ -677,7 +681,8 @@ func (q *Queries) FailStaleChatRoomTask(ctx context.Context, id pgtype.UUID, sta
 	t, err := scanChatRoomTask(q.db.QueryRow(ctx, `
 		UPDATE chat_room_task
 		SET state = 'failed', completed_at = now(), updated_at = now()
-		WHERE id = $1 AND state IN ('queued', 'running') AND updated_at < $2
+		WHERE id = $1 AND state IN ('queued', 'running')
+		  AND ((kind = 'route' AND created_at < $2) OR (kind <> 'route' AND updated_at < $2))
 		RETURNING `+chatRoomTaskColumns, id, staleBefore))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ChatRoomTask{}, false, nil
@@ -1039,6 +1044,33 @@ func (q *Queries) HasActiveChatRoomTaskByKind(ctx context.Context, roomID pgtype
 			WHERE room_id = $1 AND kind = $2 AND state IN ('queued', 'running')
 		)`, roomID, kind).Scan(&exists)
 	return exists, err
+}
+
+// ListStaleChatRoomRouteTasks returns only active route tasks whose creation
+// time is older than the route deadline, so a dedicated short-interval sweeper
+// can enforce the hard fallback SLA independently of the other task types.
+func (q *Queries) ListStaleChatRoomRouteTasks(ctx context.Context, routeBefore time.Time, limit int) ([]ChatRoomTask, error) {
+	rows, err := q.db.Query(ctx, `
+		SELECT `+chatRoomTaskColumns+` FROM chat_room_task
+		WHERE state IN ('queued', 'running') AND kind = 'route' AND created_at < $1
+		ORDER BY created_at ASC LIMIT $2`, routeBefore, limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanChatRoomTasks(rows)
+}
+
+// SetWorkspaceChatRoomDutyAgent updates the workspace's duty-agent settings
+// atomically without replacing unrelated settings keys.
+func (q *Queries) SetWorkspaceChatRoomDutyAgent(ctx context.Context, workspaceID pgtype.UUID, agentID string, enabled bool) error {
+	_, err := q.db.Exec(ctx, `
+		UPDATE workspace
+		SET settings = jsonb_set(
+		        jsonb_set(COALESCE(settings, '{}'::jsonb), '{chat_room_duty_agent_id}', to_jsonb($2::text), true),
+		        '{chat_room_duty_agent_enabled}', to_jsonb($3::boolean), true),
+		    updated_at = now()
+		WHERE id = $1`, workspaceID, agentID, enabled)
+	return err
 }
 
 // GetChatRoomTaskByID is a small helper to distinguish pgx no-rows cleanly.

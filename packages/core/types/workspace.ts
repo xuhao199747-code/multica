@@ -10,6 +10,22 @@ export interface WorkspaceRepo {
   sparse_paths?: string[];
 }
 
+export interface ChatRoomDutyAgentStatus {
+  agent_id: string;
+  agent_name: string;
+  enabled: boolean;
+  runtime_id: string;
+  runtime_name: string;
+  runtime_status: string;
+  runtime_online: boolean;
+  runtime_busy: boolean;
+  agent_active_tasks: number;
+  runtime_active_tasks: number;
+  supports_duty: boolean;
+  available: boolean;
+  fallback_reason?: string;
+}
+
 export interface Workspace {
   id: string;
   name: string;

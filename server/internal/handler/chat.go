@@ -2189,6 +2189,10 @@ func (h *Handler) CancelTaskByUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "task not found")
 		return
 	}
+	if service.IsInternalChatRoomAgentTask(task) {
+		writeError(w, http.StatusNotFound, "task not found")
+		return
+	}
 	actorType, actorID := h.resolveActor(r, userID, workspaceID)
 
 	var (

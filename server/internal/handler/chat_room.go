@@ -1122,7 +1122,24 @@ func (h *Handler) SendChatRoomMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to route room message")
 		return
 	}
-	if route.Mode == "backend_route" {
+	if route.Mode == "duty_route" {
+		duty, derr := h.resolveChatRoomDutyAgent(r.Context(), room.WorkspaceID)
+		if derr == nil && duty.Config.Enabled && duty.Available {
+			if _, createdRoute, eerr := h.enqueueDutyRoomRouteTask(r.Context(), room, message, parseUUID(userID), duty.Agent.ID); eerr == nil && createdRoute {
+				// Hidden routing is asynchronous: return immediately, never block
+				// the send on a duty-agent run. The route task's completion
+				// dispatches the selected member(s) or falls back to the leader.
+				writeJSON(w, http.StatusCreated, map[string]any{
+					"message": messageResp,
+					"tasks":   chatRoomTasksToResponse(nil),
+				})
+				return
+			}
+		}
+		// Duty routing unavailable, duplicate active route, or enqueue failed:
+		// hand the message to the leader immediately so nobody waits.
+		route = h.roomLeaderFallbackRoute(r.Context(), room, members)
+	} else if route.Mode == "backend_route" {
 		route = h.resolveBackendRoomRoute(r.Context(), room, members, message, routeContent)
 	}
 	var created []db.ChatRoomTask

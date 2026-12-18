@@ -11,7 +11,8 @@ RETURNING *;
 -- delete it, and the per-task deletes are best-effort (GitHub #11378).
 -- originator_user_id, accountable_user_id and agent_owner_id are the other
 -- people behind the run; authorization caps the token's authority at theirs.
-SELECT tt.*, q.originator_user_id, q.accountable_user_id, a.owner_id AS agent_owner_id
+SELECT tt.*, q.originator_user_id, q.accountable_user_id, a.owner_id AS agent_owner_id,
+       COALESCE(q.context->>'internal_kind', '')::text AS internal_kind
 FROM task_token tt
 JOIN agent_task_queue q ON q.id = tt.task_id
 JOIN agent a ON a.id = tt.agent_id

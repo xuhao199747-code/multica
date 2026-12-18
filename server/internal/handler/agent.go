@@ -3734,6 +3734,9 @@ func (h *Handler) ListWorkspaceAgentTaskSnapshot(w http.ResponseWriter, r *http.
 		if _, ok := allowed[uuidToString(t.AgentID)]; !ok {
 			continue
 		}
+		if service.IsInternalChatRoomAgentTask(t) {
+			continue
+		}
 		resp = append(resp, taskToResponse(t, workspaceID))
 		kept = append(kept, t)
 	}

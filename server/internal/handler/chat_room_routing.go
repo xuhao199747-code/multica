@@ -671,15 +671,41 @@ func (h *Handler) resolveRoomMessageRoute(
 		return roomMessageRoute{Mode: mode, Targets: keywordTargets}, nil
 	}
 	if info, ok := roomLeaderInfo(infos, room); ok {
-		// Backend lightweight routing is independent of the leader runtime
-		// version, so legacy 0.13.0 leader rooms can still pick the right
-		// member by topic/role. Any model failure falls back to this leader.
-		if roomHasRoleMetadata(infos, room) && h.roomBackendRoutingEnabled() {
-			return roomMessageRoute{Mode: "backend_route"}, nil
+		if roomHasRoleMetadata(infos, room) {
+			// Duty-agent mode takes precedence when the workspace explicitly
+			// enabled it. A configured but offline/unsupported duty runtime
+			// falls straight back to the leader instead of silently using the
+			// server-side LLM path.
+			if duty, derr := h.resolveChatRoomDutyAgent(ctx, room.WorkspaceID); derr == nil && duty.Config.Enabled {
+				if duty.Available {
+					return roomMessageRoute{Mode: "duty_route"}, nil
+				}
+				return roomMessageRoute{Mode: "leader_fallback", Targets: []roomMemberInfo{info}}, nil
+			}
+			// Stage A rollback path: legacy server-side lightweight routing,
+			// independent of the leader runtime version, so 0.13.0 rooms still
+			// pick a member by topic/role.
+			if h.roomBackendRoutingEnabled() {
+				return roomMessageRoute{Mode: "backend_route"}, nil
+			}
 		}
 		return roomMessageRoute{Mode: "leader_fallback", Targets: []roomMemberInfo{info}}, nil
 	}
 	return roomMessageRoute{Mode: "leader_fallback", Targets: infos[:1]}, nil
+}
+
+// roomLeaderFallbackRoute builds the immediate leader-only route used when a
+// duty routing attempt cannot be queued (duplicate active route, enqueue
+// failure, or runtime going away between selection and dispatch).
+func (h *Handler) roomLeaderFallbackRoute(ctx context.Context, room db.ChatRoom, members []db.ChatRoomMember) roomMessageRoute {
+	infos := h.availableRoomMemberInfos(ctx, members)
+	if leader, ok := roomLeaderInfo(infos, room); ok {
+		return roomMessageRoute{Mode: "leader_fallback", Targets: []roomMemberInfo{leader}}
+	}
+	if len(infos) > 0 {
+		return roomMessageRoute{Mode: "leader_fallback", Targets: infos[:1]}
+	}
+	return roomMessageRoute{Mode: "leader_fallback"}
 }
 
 func (h *Handler) roomBackendRoutingEnabled() bool {
@@ -1144,6 +1170,53 @@ func (h *Handler) enqueueRoomRouteTask(ctx context.Context, room db.ChatRoom, tr
 		return db.ChatRoomTask{}, err
 	}
 	return h.enqueueRoomTask(ctx, room, rt)
+}
+
+// enqueueDutyRoomRouteTask creates the hidden route task owned by the
+// workspace duty agent. The partial unique index on (room_id, kind) for active
+// hidden tasks guarantees concurrent sends produce at most one active route;
+// callers fall back to the leader when created is false.
+func (h *Handler) enqueueDutyRoomRouteTask(
+	ctx context.Context,
+	room db.ChatRoom,
+	triggerMsg db.ChatRoomMessage,
+	requestedBy pgtype.UUID,
+	dutyAgentID pgtype.UUID,
+) (db.ChatRoomTask, bool, error) {
+	members, err := h.Queries.ListChatRoomMembers(ctx, room.ID)
+	if err != nil {
+		return db.ChatRoomTask{}, false, err
+	}
+	infos := h.availableRoomMemberInfos(ctx, members)
+	instruction := chatRoomRoutingSystemPrompt + "\n\n" + h.buildRoomRoutingInstruction(ctx, room, infos, triggerMsg)
+	meta, _ := json.Marshal(map[string]any{
+		"trigger_content":  triggerMsg.Content,
+		"trigger_sequence": triggerMsg.Sequence,
+		"duty_agent_id":    uuidToString(dutyAgentID),
+	})
+	rt, created, err := h.Queries.CreateChatRoomInternalTaskIfAbsent(ctx, db.CreateChatRoomTaskParams{
+		ID:               dbid.NewV7(),
+		RoomID:           room.ID,
+		OwnerAgentID:     dutyAgentID,
+		Kind:             service.ChatRoomInternalKindRoute,
+		Instruction:      instruction,
+		ExpectedResult:   "路由决策 JSON only.",
+		TriggerMessageID: triggerMsg.ID,
+		RequestedByType:  "member",
+		RequestedByID:    requestedBy,
+		Metadata:         meta,
+	})
+	if err != nil {
+		return db.ChatRoomTask{}, false, err
+	}
+	if !created {
+		return db.ChatRoomTask{}, false, nil
+	}
+	enqueued, err := h.enqueueRoomTask(ctx, room, rt)
+	if err != nil {
+		return enqueued, false, err
+	}
+	return enqueued, true, nil
 }
 
 type roomRouteDecision struct {

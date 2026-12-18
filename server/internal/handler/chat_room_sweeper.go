@@ -22,11 +22,16 @@ const (
 	// room_summary tasks much more tightly than visible user tasks so a stuck
 	// background task releases the runtime quickly.
 	DefaultChatRoomInternalTaskTimeout = 2 * time.Minute
-	// DefaultChatRoomRouteTaskTimeout bounds the hidden leader routing turn.
+	// DefaultChatRoomRouteTaskTimeout bounds the hidden routing turn.
 	// Routing must stay short; a timed-out route falls back to a visible leader
-	// reply instead of leaving the user waiting.
-	DefaultChatRoomRouteTaskTimeout = 25 * time.Second
-	chatRoomSweepBatchSize          = 100
+	// reply instead of leaving the user waiting. Together with the dedicated
+	// 2s route sweeper this keeps worst-case fallback <= 14s (contract: <= 15s).
+	DefaultChatRoomRouteTaskTimeout = 12 * time.Second
+	// ChatRoomRouteSweepInterval is the dedicated short sweep cadence for
+	// hidden route tasks. It is independent from the 30s visible-task sweeper
+	// so a 12s timeout is actually enforced within the 15s SLA.
+	ChatRoomRouteSweepInterval = 2 * time.Second
+	chatRoomSweepBatchSize     = 100
 )
 
 // SweepStaleChatRoomTasks fails queued/running room tasks whose last state
@@ -35,6 +40,60 @@ const (
 // never keeps showing a permanently-running task.
 func (h *Handler) SweepStaleChatRoomTasks(ctx context.Context, timeout time.Duration, limit int) int {
 	return h.SweepStaleChatRoomTasksWithTimeouts(ctx, timeout, DefaultChatRoomInternalTaskTimeout, limit)
+}
+
+// SweepStaleChatRoomRouteTasks is the dedicated short-cadence backstop for
+// hidden route tasks. A route task's deadline is measured from creation, not
+// last update, so a late claim cannot reset the SLA clock. Any stale route is
+// cancelled, failed and idempotently handed to the leader.
+func (h *Handler) SweepStaleChatRoomRouteTasks(ctx context.Context, routeTimeout time.Duration, limit int) int {
+	if routeTimeout <= 0 {
+		routeTimeout = DefaultChatRoomRouteTaskTimeout
+	}
+	if limit <= 0 {
+		limit = chatRoomSweepBatchSize
+	}
+	routeBefore := time.Now().Add(-routeTimeout)
+	tasks, err := h.Queries.ListStaleChatRoomRouteTasks(ctx, routeBefore, limit)
+	if err != nil {
+		slog.Warn("chat room route sweeper: list stale routes failed", "error", err)
+		return 0
+	}
+	changed := 0
+	for _, rt := range tasks {
+		if ctx.Err() != nil {
+			break
+		}
+		room, rerr := h.Queries.GetChatRoom(ctx, rt.RoomID)
+		if rerr != nil {
+			slog.Warn("chat room route sweeper: load room failed",
+				"room_id", uuidToString(rt.RoomID), "room_task_id", uuidToString(rt.ID), "error", rerr)
+			continue
+		}
+		if rt.AgentTaskID.Valid {
+			if _, cerr := h.TaskService.CancelTaskWithReason(ctx, rt.AgentTaskID, "群聊路由判断超时，已交给队长处理。", "timeout"); cerr != nil && !errors.Is(cerr, pgx.ErrNoRows) {
+				slog.Warn("chat room route sweeper: cancel agent task failed",
+					"room_id", uuidToString(rt.RoomID), "room_task_id", uuidToString(rt.ID), "error", cerr)
+			}
+		}
+		updated, ok, uerr := h.Queries.FailStaleChatRoomTask(ctx, rt.ID, routeBefore)
+		if uerr != nil {
+			slog.Warn("chat room route sweeper: fail stale route failed",
+				"room_id", uuidToString(rt.RoomID), "room_task_id", uuidToString(rt.ID), "error", uerr)
+			continue
+		}
+		if !ok {
+			continue
+		}
+		changed++
+		slog.Info("chat room route sweeper: timed out route, falling back to leader",
+			"room_id", uuidToString(room.ID), "room_task_id", uuidToString(updated.ID),
+			"age", time.Since(updated.CreatedAt.Time).Round(time.Millisecond))
+		if claimed, cerr := h.Queries.ClaimChatRoomTaskTerminal(ctx, updated.ID); cerr == nil && claimed {
+			h.applyRoomRouteFallback(ctx, room, updated)
+		}
+	}
+	return changed
 }
 
 // SweepStaleChatRoomTasksWithTimeouts is SweepStaleChatRoomTasks with separate

@@ -759,7 +759,7 @@ func (h *Handler) populateChatRoomClaim(ctx context.Context, task *db.AgentTaskQ
 	}
 	resp.ThreadName = room.Title
 	if service.IsInternalChatRoomKind(roomTask.Kind) {
-		if !runtimeSupportsChatRoomInternal(runtimeMetadata) {
+		if !runtimeSupportsChatRoomInternal(runtimeMetadata) || !runtimeSupportsChatRoomDuty(runtimeMetadata) {
 			// A stale hidden task created before capability gating should be
 			// discarded rather than handed to an old daemon that cannot render it.
 			_, _ = h.Queries.UpdateChatRoomTaskState(ctx, roomTask.ID, "failed", pgtype.UUID{}, pgtype.UUID{})
@@ -1190,6 +1190,16 @@ func (h *Handler) chatRoomAfterInternalTaskTerminal(ctx context.Context, room db
 		added, updated, forgotten, aerr := h.applyChatRoomMemoryOps(ctx, room.ID, ops)
 		if aerr != nil {
 			failTask("apply_memory_ops", aerr)
+			return
+		}
+		snapshotThrough := chatRoomTaskMetadataInt64(rt.Metadata, "snapshot_through")
+		if snapshotThrough <= 0 {
+			// Legacy hidden tasks created before metadata carried the snapshot
+			// cursor cover everything visible at completion time.
+			snapshotThrough = room.NextSequence
+		}
+		if uerr := h.Queries.UpdateChatRoomMemoryReviewedThrough(ctx, room.ID, snapshotThrough); uerr != nil {
+			failTask("persist_memory_cursor", uerr)
 			return
 		}
 		if added+updated+forgotten > 0 {

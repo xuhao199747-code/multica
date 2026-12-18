@@ -70,6 +70,17 @@ func rejectDeniedUser(w http.ResponseWriter, r *http.Request, userID, email, aut
 	return false
 }
 
+// isInternalChatRoomKind reports whether a task-token row belongs to a hidden
+// group-chat route/maintenance task. Keep in sync with service.IsInternalChatRoomKind.
+func isInternalChatRoomKind(kind string) bool {
+	switch kind {
+	case "route", "memory_review", "room_summary":
+		return true
+	default:
+		return false
+	}
+}
+
 // Auth middleware validates JWT tokens or Personal Access Tokens.
 // Token sources (in priority order):
 //  1. Authorization: Bearer <token> header (PAT or JWT)
@@ -159,6 +170,17 @@ func Auth(queries *db.Queries, patCache *auth.PATCache, cfSigner *auth.CloudFron
 					}
 					slog.Warn("auth: task token lookup unavailable", "path", r.URL.Path, "error", err)
 					http.Error(w, `{"error":"task token lookup unavailable"}`, http.StatusServiceUnavailable)
+					return
+				}
+				// Hidden group-chat duty tasks get a task token so the provider can
+				// boot normally, but the run must have no visible side effects:
+				// its output is consumed by the server from the daemon completion
+				// payload. Refuse every REST call made with such a token rather than
+				// relying on prompt instructions or per-handler checks.
+				if isInternalChatRoomKind(tt.InternalKind) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = w.Write([]byte(`{"error":"task token is restricted to internal background work"}`))
 					return
 				}
 				userID := uuidToString(tt.UserID)

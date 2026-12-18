@@ -4115,6 +4115,22 @@ export class ApiClient {
     });
   }
 
+  /** Read the workspace's group-chat duty-agent selection and live runtime status. */
+  async getChatRoomDutyAgent(workspaceId: string): Promise<import("../types").ChatRoomDutyAgentStatus> {
+    return this.fetch(`/api/workspaces/${workspaceId}/chat-room-duty-agent`);
+  }
+
+  /** Save the group-chat duty-agent selection (owner/admin only). */
+  async updateChatRoomDutyAgent(
+    workspaceId: string,
+    data: { agent_id: string; enabled: boolean },
+  ): Promise<import("../types").ChatRoomDutyAgentStatus> {
+    return this.fetch(`/api/workspaces/${workspaceId}/chat-room-duty-agent`, {
+      method: "PUT",
+      body: JSON.stringify(data),
+    });
+  }
+
   async listPluginInstallations(workspaceId: string): Promise<PluginInstallationListResponse> {
     let raw: unknown;
     try {

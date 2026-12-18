@@ -28,7 +28,10 @@ const (
 	// turns (root / assignment / reply / summary). Hidden internal maintenance
 	// tasks get ChatRoomInternalTaskPriority so claim ordering always drains
 	// user work before background upkeep.
-	ChatRoomUserTaskPriority     int32 = 2
+	ChatRoomUserTaskPriority int32 = 2
+	// Route tasks sit above long-running maintenance but below visible user
+	// replies, so an idle duty runtime prioritizes routing without preempting chat.
+	ChatRoomRouteTaskPriority    int32 = 1
 	ChatRoomInternalTaskPriority int32 = 0
 )
 
@@ -97,6 +100,9 @@ func (s *TaskService) EnqueueChatRoomTask(
 	priority := ChatRoomUserTaskPriority
 	if internal {
 		priority = ChatRoomInternalTaskPriority
+		if roomTask.Kind == ChatRoomInternalKindRoute {
+			priority = ChatRoomRouteTaskPriority
+		}
 	}
 	task, err := qtx.CreateChatTask(ctx, db.CreateChatTaskParams{
 		ID:                   dbid.NewV7(),
@@ -107,7 +113,7 @@ func (s *TaskService) EnqueueChatRoomTask(
 		InitiatorUserID:      initiatorUserID,
 		OriginatorUserID:     initiatorUserID,
 		AccountableUserID:    prepared.accountableUser,
-		ForceFreshSession:    pgtype.Bool{Bool: false, Valid: true},
+		ForceFreshSession:    pgtype.Bool{Bool: internal, Valid: true},
 		RuntimeMcpOverlay:    prepared.runtimeOverlay.Overlay,
 		RuntimeConnectedApps: prepared.runtimeOverlay.ConnectedApps,
 		OriginatorSource:     prepared.attrSource,

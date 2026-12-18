@@ -487,6 +487,7 @@ var concurrentIndexCleanups = map[string]string{
 	"836_chat_room_task_agent_task_idx":                         "idx_chat_room_task_agent_task",
 	"837_chat_room_memory_room_idx":                             "idx_chat_room_memory_room",
 	"839_chat_room_internal_task_dedupe_idx":                    "idx_chat_room_task_internal_active",
+	"857_chat_room_route_active_idx":                            "idx_chat_room_task_route_active",
 	"843_chat_room_pinned_index":                                "idx_chat_room_pinned",
 	"846_chat_room_message_attachment_idx":                      "idx_chat_room_message_attachment_room",
 	"849_chat_room_message_content_trgm_idx":                    "idx_chat_room_message_content_trgm",

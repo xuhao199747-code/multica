@@ -366,9 +366,9 @@ WHERE agent_id = @agent_id
   -- Keep this predicate in sync with handler.visibleTaskHistory.
   AND NOT (escalation_for_task_id IS NOT NULL AND started_at IS NULL
            AND status IN ('deferred', 'cancelled'))
-  -- Hidden group-chat maintenance tasks (memory review / rolling summary) are
-  -- runtime-internal and must never appear in user-facing task history.
-  AND COALESCE(context->>'internal_kind', '') NOT IN ('memory_review', 'room_summary')
+  -- Hidden group-chat duty/maintenance tasks (route / memory review / rolling
+  -- summary) are runtime-internal and must never appear in user-facing task history.
+  AND COALESCE(context->>'internal_kind', '') NOT IN ('memory_review', 'room_summary', 'route')
   AND (created_at, id) < (@before_created_at::timestamptz, @before_id::uuid)
 ORDER BY created_at DESC, id DESC
 LIMIT @page_limit;
@@ -2740,6 +2740,7 @@ JOIN agent a ON a.id = atq.agent_id
 WHERE a.workspace_id = $1
   AND atq.completed_at IS NOT NULL
   AND atq.completed_at > now() - INTERVAL '30 days'
+  AND COALESCE(atq.context->>'internal_kind', '') NOT IN ('memory_review', 'room_summary', 'route')
 GROUP BY atq.agent_id, bucket
 ORDER BY atq.agent_id, bucket;
 
@@ -2783,6 +2784,7 @@ SELECT atq.* FROM agent_task_queue atq
 JOIN agent a ON a.id = atq.agent_id
 WHERE a.workspace_id = $1
   AND atq.status IN ('queued', 'dispatched', 'running', 'waiting_local_directory')
+  AND COALESCE(atq.context->>'internal_kind', '') NOT IN ('memory_review', 'room_summary', 'route')
 
 UNION ALL
 
@@ -2791,6 +2793,7 @@ JOIN agent a ON a.id = atq.agent_id
 WHERE a.workspace_id = $1
   AND atq.status = 'deferred'
   AND atq.context->>'wakeup_id' IS NOT NULL
+  AND COALESCE(atq.context->>'internal_kind', '') NOT IN ('memory_review', 'room_summary', 'route')
 
 UNION ALL
 
@@ -2800,6 +2803,7 @@ JOIN LATERAL (
   FROM agent_task_queue atq
   WHERE atq.agent_id = a.id
     AND atq.status IN ('completed', 'failed')
+    AND COALESCE(atq.context->>'internal_kind', '') NOT IN ('memory_review', 'room_summary', 'route')
   ORDER BY atq.completed_at DESC NULLS LAST, atq.created_at DESC, atq.id DESC
   LIMIT 1
 ) latest ON TRUE
@@ -2836,6 +2840,7 @@ WHERE a.workspace_id = $1
   AND a.kind = 'user'
   AND a.archived_at IS NULL
   AND atq.status = 'running'
+  AND COALESCE(atq.context->>'internal_kind', '') NOT IN ('memory_review', 'room_summary', 'route')
   AND (
     @work_type::text = ''
     OR (@work_type::text = 'chat' AND atq.chat_session_id IS NOT NULL)

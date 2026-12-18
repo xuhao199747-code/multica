@@ -50,6 +50,13 @@ func runtimeSupportsChatRoomInternal(metadata []byte) bool {
 	return runtimeChatRoomPhase(metadata) >= chatRoomInternalMinPhase
 }
 
+// runtimeSupportsChatRoomDuty gates the workspace-level duty-agent path. It
+// requires the explicit capability advertised by a runtime that understands the
+// hidden-duty contract; a legacy phase number alone is never enough.
+func runtimeSupportsChatRoomDuty(metadata []byte) bool {
+	return runtimeHasCapability(metadata, protocol.DaemonCapabilityChatRoomDutyV1)
+}
+
 func chatRoomRunContextView(m ChatRoomMessageView) string {
 	label := m.SenderType
 	if m.SenderType == "member" {
