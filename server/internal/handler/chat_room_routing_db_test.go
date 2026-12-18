@@ -366,6 +366,48 @@ func TestChatRoomDB_LegacyRuntimeLeaderMentionDispatchesMember(t *testing.T) {
 	}
 }
 
+func TestChatRoomDB_LeaderMentionDispatchesAllMentionedMembers(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	runtimeID := handlerTestRuntimeID(t)
+	setTestRuntimeMetadata(t, runtimeID, `{"cli_version":"0.13.0","capabilities":["rpc-v1"]}`)
+	fx := newChatRoomTestFixture(t, "", 4)
+
+	// A user message falls back to the leader on a legacy runtime.
+	_, tasks := sendRoomMessage(t, fx.RoomID, "报个数")
+	if len(tasks) != 1 || tasks[0].OwnerAgentID != fx.LeadID {
+		t.Fatalf("leader fallback tasks = %+v, want leader", tasks)
+	}
+	leadClaim := claimNextRoomTask(t, runtimeID)
+	startRoomAgentTask(t, leadClaim.ID)
+	mentions := make([]string, 0, 4)
+	for _, id := range fx.Members[1:] {
+		mentions = append(mentions, "@"+fx.Names[id])
+	}
+	completeRoomAgentTask(t, leadClaim.ID, "1，"+fx.LeadName+"在。 "+strings.Join(mentions, " ")+" 都来报个数。", "")
+
+	rows, err := testPool.Query(ctx, `
+		SELECT owner_agent_id::text FROM chat_room_task
+		WHERE room_id = $1 AND kind = 'assignment' AND state IN ('queued','running')`, fx.RoomID)
+	if err != nil {
+		t.Fatalf("query assignments: %v", err)
+	}
+	defer rows.Close()
+	got := map[string]bool{}
+	for rows.Next() {
+		var owner string
+		if err := rows.Scan(&owner); err != nil {
+			t.Fatalf("scan assignment owner: %v", err)
+		}
+		got[owner] = true
+	}
+	for _, id := range fx.Members[1:] {
+		if !got[id] {
+			t.Fatalf("leader mention missing assignment for member %s (got %v)", fx.Names[id], got)
+		}
+	}
+}
+
 func TestChatRoomDB_LeaderMentionGuardrailBlocksAndNoApproval(t *testing.T) {
 	requireDB(t)
 	ctx := context.Background()
