@@ -954,3 +954,106 @@ func TestChatRoomDB_LegacyRouteHintsHiddenFromMessagesSearchAndHistory(t *testin
 		t.Fatalf("legacy route hint leaked in agent room history: %s", agentW.Body.String())
 	}
 }
+
+func TestChatRoomDB_LeaderMentionDedupesAcrossRootsInSameTurn(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	runtimeID := handlerTestRuntimeID(t)
+
+	t.Run("at_all_members_already_have_roots", func(t *testing.T) {
+		setTestRuntimeMetadata(t, runtimeID, `{"cli_version":"0.13.0","capabilities":["rpc-v1"]}`)
+		fx := newChatRoomTestFixture(t, "", 2)
+		a1, a2 := fx.Members[1], fx.Members[2]
+		msg, tasks := sendRoomMessage(t, fx.RoomID, "@all 都来报个数")
+		if len(tasks) != 3 {
+			t.Fatalf("@all tasks = %d, want 3", len(tasks))
+		}
+		leadClaim := claimNextRoomTask(t, runtimeID)
+		if leadClaim.AgentID != fx.LeadID {
+			t.Fatalf("expected leader task first, got agent %s", leadClaim.AgentID)
+		}
+		startRoomAgentTask(t, leadClaim.ID)
+		completeRoomAgentTask(t, leadClaim.ID, "1，"+fx.LeadName+"在。@"+fx.Names[a1]+" @"+fx.Names[a2]+" 都来报个数。", "")
+
+		var assignments int
+		if err := testPool.QueryRow(ctx, `SELECT count(*) FROM chat_room_task WHERE room_id = $1 AND kind = 'assignment'`, fx.RoomID).Scan(&assignments); err != nil {
+			t.Fatalf("count assignments: %v", err)
+		}
+		if assignments != 0 {
+			t.Fatalf("@all leader mention created %d duplicate assignments, want 0", assignments)
+		}
+		for _, owner := range []string{a1, a2} {
+			var count int
+			if err := testPool.QueryRow(ctx, `
+				SELECT count(*) FROM chat_room_task
+				WHERE room_id = $1 AND trigger_message_id = $2 AND owner_agent_id = $3
+				  AND kind IN ('root','assignment','reply','reassign')
+				  AND state NOT IN ('failed','cancelled')`, fx.RoomID, msg.ID, owner).Scan(&count); err != nil {
+				t.Fatalf("count target tasks: %v", err)
+			}
+			if count != 1 {
+				t.Fatalf("member %s has %d active tasks for one turn, want 1", fx.Names[owner], count)
+			}
+		}
+	})
+
+	t.Run("model_multi_select_leader_plus_member", func(t *testing.T) {
+		fx, _, dutyRuntimeID := setupDutyRouteRoom(t)
+		memberID := fx.Members[1]
+		msg, tasks := sendRoomMessage(t, fx.RoomID, "这个方案想请两位都出出主意")
+		if len(tasks) != 0 {
+			t.Fatalf("duty route returned visible tasks early: %+v", tasks)
+		}
+		routeClaim := claimNextRoomTask(t, dutyRuntimeID)
+		if routeClaim.ChatRoom == nil || routeClaim.ChatRoom.InternalKind != service.ChatRoomInternalKindRoute {
+			t.Fatalf("duty claim = %+v, want route", routeClaim)
+		}
+		startRoomAgentTask(t, routeClaim.ID)
+		completeRoomAgentTask(t, routeClaim.ID, fmt.Sprintf(`{"action":"reply","agents":[%q,%q]}`, fx.LeadName, fx.Names[memberID]), "")
+
+		leadClaim := claimNextRoomTask(t, runtimeID)
+		if leadClaim.AgentID != fx.LeadID {
+			t.Fatalf("expected leader visible task first, got agent %s", leadClaim.AgentID)
+		}
+		startRoomAgentTask(t, leadClaim.ID)
+		completeRoomAgentTask(t, leadClaim.ID, "我先说个方向，@"+fx.Names[memberID]+" 你也补充一下。", "")
+
+		var assignments int
+		if err := testPool.QueryRow(ctx, `SELECT count(*) FROM chat_room_task WHERE room_id = $1 AND kind = 'assignment'`, fx.RoomID).Scan(&assignments); err != nil {
+			t.Fatalf("count assignments: %v", err)
+		}
+		if assignments != 0 {
+			t.Fatalf("model multi-select leader mention created %d duplicate assignments, want 0", assignments)
+		}
+		var memberTasks int
+		if err := testPool.QueryRow(ctx, `
+			SELECT count(*) FROM chat_room_task
+			WHERE room_id = $1 AND trigger_message_id = $2 AND owner_agent_id = $3
+			  AND kind IN ('root','assignment','reply','reassign')
+			  AND state NOT IN ('failed','cancelled')`, fx.RoomID, msg.ID, memberID).Scan(&memberTasks); err != nil {
+			t.Fatalf("count member tasks: %v", err)
+		}
+		if memberTasks != 1 {
+			t.Fatalf("model-selected member has %d active tasks for one turn, want 1", memberTasks)
+		}
+	})
+}
+
+func TestChatRoomDB_LegacyRouteHintNotCountedUnread(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 2)
+	a1 := fx.Members[1]
+	insertRoomMessageForTest(t, fx.RoomID, "system", "",
+		"这题交给 "+fx.Names[a1], "system", "",
+		[]byte(`{"kind":"route","mode":"deterministic","agent_ids":["`+a1+`"]}`))
+
+	listed := findListedRoom(t, listChatRoomsViaHandler(t), fx.RoomID)
+	if listed.UnreadCount != 0 {
+		t.Fatalf("legacy route hint counted as unread: unread_count=%d, want 0", listed.UnreadCount)
+	}
+	insertRoomMessageForTest(t, fx.RoomID, "system", "", "任务已停止", "system", "", nil)
+	listed = findListedRoom(t, listChatRoomsViaHandler(t), fx.RoomID)
+	if listed.UnreadCount != 1 {
+		t.Fatalf("normal system message unread_count = %d, want 1", listed.UnreadCount)
+	}
+}

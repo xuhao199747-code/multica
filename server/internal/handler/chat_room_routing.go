@@ -1084,24 +1084,36 @@ func (h *Handler) chatRoomDispatchLeaderMentions(ctx context.Context, room db.Ch
 	}
 	existingTasks, _ := h.Queries.ListChatRoomTasks(ctx, room.ID, 100)
 	assignmentCount := root.AssignmentCount
+	triggerMsgID := leaderTask.TriggerMessageID
+	if !triggerMsgID.Valid {
+		triggerMsgID = resultMsg.ID
+	}
 	for _, target := range mentioned {
 		if strings.EqualFold(uuidToString(target.Member.AgentID), uuidToString(room.LeadAgentID)) {
 			continue
 		}
 		// Same-root / same-trigger dedupe: a member is only pulled in once per
-		// user turn, whether via CLI assign or natural @mention.
+		// user turn, whether via CLI assign or natural @mention. @all, natural
+		// all-calls and model multi-select create one root per member with the
+		// same trigger message, so the root id alone is not enough.
 		duplicate := false
 		for _, t := range existingTasks {
 			if service.IsInternalChatRoomKind(t.Kind) {
 				continue
 			}
-			if uuidToString(t.RootTaskID) != uuidToString(root.ID) || uuidToString(t.OwnerAgentID) != uuidToString(target.Member.AgentID) {
+			if uuidToString(t.OwnerAgentID) != uuidToString(target.Member.AgentID) {
 				continue
 			}
 			if t.State == "failed" || t.State == "cancelled" {
 				continue
 			}
-			if t.Kind == "root" || t.Kind == "assignment" || t.Kind == "reply" || t.Kind == "reassign" {
+			if t.Kind != "root" && t.Kind != "assignment" && t.Kind != "reply" && t.Kind != "reassign" {
+				continue
+			}
+			sameRoot := uuidToString(t.RootTaskID) == uuidToString(root.ID)
+			sameTurn := triggerMsgID.Valid && t.TriggerMessageID.Valid &&
+				uuidToString(t.TriggerMessageID) == uuidToString(triggerMsgID)
+			if sameRoot || sameTurn {
 				duplicate = true
 				break
 			}
@@ -1131,10 +1143,6 @@ func (h *Handler) chatRoomDispatchLeaderMentions(ctx context.Context, room db.Ch
 				return
 			}
 			assignmentCount--
-		}
-		triggerMsgID := leaderTask.TriggerMessageID
-		if !triggerMsgID.Valid {
-			triggerMsgID = resultMsg.ID
 		}
 		meta := roomTaskMetadata(true, "leader_mention")
 		rt, err := h.Queries.CreateChatRoomTask(ctx, db.CreateChatRoomTaskParams{

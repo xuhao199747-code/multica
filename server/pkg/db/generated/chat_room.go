@@ -165,7 +165,7 @@ func (q *Queries) CountChatRoomUnreadMessages(ctx context.Context, roomID pgtype
 	var n int
 	err := q.db.QueryRow(ctx, `
 		SELECT count(*)::int FROM chat_room_message
-		WHERE room_id = $1 AND sequence > $2 AND sender_type <> 'member'`, roomID, afterSequence).Scan(&n)
+		WHERE room_id = $1 AND sequence > $2 AND sender_type <> 'member' AND `+chatRoomVisibleMessageFilter, roomID, afterSequence).Scan(&n)
 	return n, err
 }
 
