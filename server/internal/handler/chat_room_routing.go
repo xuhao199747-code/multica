@@ -259,13 +259,17 @@ func containsRoomAllMention(content string) bool {
 		strings.Contains(content, "@全体")
 }
 
+// roomGreetingTokens keeps longer phrases before their substrings (e.g.
+// "有人在吗" before "在吗") because isRoomGreetingOnly strips them in order.
 var roomGreetingTokens = []string{
-	"大家好", "你们好", "各位好", "各位", "你们在吗", "在吗", "在不在", "都出来",
+	"大家好", "你们好", "各位好", "各位", "你们在吗", "有人在吗", "有人吗", "有人么", "有人不",
+	"有没有人", "你在吗", "你在不在", "在吗", "在不在", "在么", "在嘛", "都出来",
 	"出来打个招呼", "打个招呼", "自我介绍一下", "自我介绍", "rollcall", "roll call",
 	"good morning", "good afternoon", "good evening", "morning", "hello", "hey", "hi",
 	"everyone", "everybody", "all",
 	"halo", "哈喽", "嗨", "你好", "早上好", "上午好", "中午好", "下午好", "晚上好",
 	"早", "开工", "都来", "露个脸", "报个到", "报到", "我是大王", "我叫大王",
+	"雷猴", "喂",
 }
 
 // isRoomGreetingOnly reports whether the whole message is just a greeting or
@@ -312,6 +316,49 @@ func isRoomGreetingOnly(content string) bool {
 		return false
 	}
 	return rest == "" || strings.HasPrefix(rest, "我是") || strings.HasPrefix(rest, "我叫")
+}
+
+// roomNoReplyPhrases is the deliberately tiny allow-list of messages that
+// genuinely need no reply: explicit closing acknowledgements. It is matched
+// against the whole normalized message (not a substring), so "好的，帮我看下
+// 这个" stays a real request.
+var roomNoReplyPhrases = map[string]bool{
+	"谢谢": true, "谢谢你": true, "谢谢大家": true, "多谢": true, "感谢": true, "感谢大家": true,
+	"辛苦了": true, "辛苦啦": true, "好的谢谢": true, "谢谢辛苦啦": true,
+	"好的": true, "好": true, "好嘞": true, "收到": true, "收到了": true,
+	"知道了": true, "明白了": true, "了解": true,
+	"晚安": true, "拜拜": true, "再见": true, "回头见": true, "稍后见": true,
+	"嗯": true, "嗯嗯": true, "哦": true, "哦哦": true,
+	"ok": true, "okay": true, "thanks": true, "thankyou": true, "thx": true,
+	"bye": true, "goodbye": true, "goodnight": true,
+}
+
+var roomSystemEchoPrefixes = []string{
+	"[系统]", "[system]", "系统消息：", "系统消息:", "系统提示：", "系统提示:", "system:",
+}
+
+// isRoomNoReplyOnly is the deterministic gate for the only messages that may
+// be dropped without a reply (DAWE-87): pure emoji/symbols, explicit closing
+// remarks, or pure system echoes. Everything else — including greetings,
+// casual pings and ambiguous chat — must route to a member, never be silently
+// swallowed by a model "idle" decision.
+func isRoomNoReplyOnly(content string) bool {
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	for _, prefix := range roomSystemEchoPrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	normalized := normalizeRoomCueText(trimmed)
+	if normalized == "" {
+		// No letters, digits or CJK left: pure emoji/symbols/punctuation.
+		return true
+	}
+	return roomNoReplyPhrases[normalized]
 }
 
 func roomLatestTaskOwner(ctx context.Context, h *Handler, room db.ChatRoom, infos []roomMemberInfo) (roomMemberInfo, bool) {
@@ -568,6 +615,9 @@ func (h *Handler) resolveRoomMessageRoute(
 			return roomMessageRoute{Mode: "continue", Targets: []roomMemberInfo{info}}, nil
 		}
 	}
+	if isRoomNoReplyOnly(content) {
+		return roomMessageRoute{Mode: "idle"}, nil
+	}
 	if isRoomGreetingOnly(content) {
 		count, cerr := h.Queries.CountChatRoomAgentMessages(ctx, room.ID)
 		priorVisible := false
@@ -582,6 +632,14 @@ func (h *Handler) resolveRoomMessageRoute(
 		if cerr == nil && count == 0 && !priorVisible {
 			return roomMessageRoute{Mode: "greeting", Targets: infos, Greeting: true}, nil
 		}
+		// Repeated greetings and casual pings ("雷猴", "在吗", "有人吗",
+		// "嗨") after the room is active still deserve a natural reply:
+		// route them to the leader instead of falling through to the model,
+		// which used to classify them as idle and drop them silently.
+		if info, ok := roomLeaderInfo(infos, room); ok {
+			return roomMessageRoute{Mode: "greeting_reply", Targets: []roomMemberInfo{info}}, nil
+		}
+		return roomMessageRoute{Mode: "greeting_reply", Targets: infos[:1]}, nil
 	}
 	if len(infos) == 1 {
 		return roomMessageRoute{Mode: "single", Targets: infos}, nil
@@ -659,7 +717,10 @@ func (h *Handler) resolveBackendRoomRoute(
 		}
 		return fallback("leader_missing", errors.New("leader not found"))
 	case "idle":
-		return roomMessageRoute{Mode: "idle"}
+		// Clear no-reply cases are handled deterministically before the LLM
+		// is called. If the model still says idle, never drop the message:
+		// hand it to the leader as a fallback.
+		return fallback("model_idle", errors.New("idle route decision fell back to leader"))
 	case "continue":
 		if owner, ok := roomLatestTaskOwner(ctx, h, room, infos); ok {
 			return roomMessageRoute{Mode: "continue", Targets: []roomMemberInfo{owner}}
@@ -742,10 +803,11 @@ func parseBackendRoomRouteDecision(raw string, infos []roomMemberInfo, content s
 		}
 		return backendRoomRoute{Mode: "route_leader"}, nil
 	case "idle":
-		if len(d.Agents) != 0 {
-			return backendRoomRoute{}, errors.New("idle action must not list agents")
-		}
-		return backendRoomRoute{Mode: "idle"}, nil
+		// DAWE-87: greetings and casual chat must not be silently dropped.
+		// Only deterministic no-reply messages skip a task, and those never
+		// reach the model. An idle answer from the model is rejected so the
+		// caller falls back to the leader instead of doing nothing.
+		return backendRoomRoute{}, errors.New("idle action is not allowed; route greetings/casual chat to a member")
 	case "continue":
 		if len(d.Agents) != 0 {
 			return backendRoomRoute{}, errors.New("continue action must not list agents")
@@ -836,6 +898,9 @@ func chatRoomTaskIsAutoRouted(rt db.ChatRoomTask) bool {
 func roomExpectedReply(role string, greeting bool, mode string) string {
 	if greeting {
 		return "大王在和大家打招呼/开场，请像群成员一样用 1–2 句自然打个招呼或简短介绍自己；不要写岗位说明书式长文，也不要汇报任务。"
+	}
+	if mode == "greeting_reply" {
+		return "大王在跟大家打招呼/叫你一声，请像群成员一样用 1–2 句自然地接一句话；不要写岗位说明书式长文，也不要汇报任务。"
 	}
 	if mode == "natural_all" || mode == "route_all" {
 		return "大王在对大家说话/叫大家出来，请像群成员一样用 1–2 句自然、简短地回应；不要写长文，也不要汇报任务。"
@@ -943,17 +1008,17 @@ func (h *Handler) buildRoomRoutingInstruction(ctx context.Context, room db.ChatR
 	b.WriteString("你是群聊的消息路由器，现在需要做一次很轻量的消息路由判断：只决定这条群消息应该由谁来回应，不要自己回答问题，不要调用任何工具或房间命令。\n\n")
 	b.WriteString("返回严格 JSON 对象，只能包含 action 和 agents 两个字段（不要 markdown 代码块、不要额外字段）：\n")
 	b.WriteString(`{"action":"reply","agents":["成员名字"]}` + "\n")
-	b.WriteString("可用 action：reply（回复，agents 填 1–4 个相关成员的名字或 id）、all（明显对全体说时使用，agents 填 []）、leader（只用队长回应）、idle（客套/感谢/无需回复，agents 填 []）、continue（延续之前未完成的事，agents 填 []）。\n\n")
+	b.WriteString("可用 action：reply（回复，agents 填 1–4 个相关成员的名字或 id）、all（明显对全体说时使用，agents 填 []）、leader（只用队长回应）、continue（延续之前未完成的事，agents 填 []）。\n\n")
 	b.WriteString("路由规则（对齐 OpenBot）：\n")
 	b.WriteString("- 只选角色或职责真正相关的成员，而且只选这些人；不确定就不要多选。\n")
 	b.WriteString("- 一个成员的领域能覆盖的，只给该成员，不要什么都让队长自己答。\n")
 	b.WriteString("- 如果大王要求某人找其他人协作再汇总，只给该成员，由它自己分派。\n")
-	b.WriteString("- 问候、问群/频道本身、说不清、没人对口 → 只用队长回应（action=leader）。\n")
+	b.WriteString("- 问候、寒暄、口语搭话（如「雷猴」「在吗」「有人吗」「嗨」）、问群/频道本身、说不清、没人对口 → 只用队长回应（action=leader），让队长自然接一句。\n")
 	b.WriteString("- 征求意见/反馈 → 给观点或职责不同的相关成员。\n")
 	b.WriteString("- 明显对全体/每个人说（如「都出来嗨」「大家都说说」「你们给我唱个歌」这类明确面向全体的闲聊）→ action=all；普通任务消息不要轻易 all。\n")
-	b.WriteString("- 只是客套、感谢、无需回复 → action=idle。\n")
+	b.WriteString("- 日常闲聊、客套也要有人接话：不要因为像寒暄/感谢就判定无需回复。只有系统在调用你之前已过滤的纯表情或明确结束语才不回；不要输出 idle。\n")
 	b.WriteString("- 延续之前未完成的事 → action=continue 或选之前负责的成员。\n")
-	b.WriteString("- 输出不合法/超时/失败时系统会回退给队长，所以宁可保守，不要误群发。\n\n")
+	b.WriteString("- 输出不合法/超时/失败/返回 idle 时系统会回退给队长，所以宁可保守，不要误群发，也不要让消息无人回应。\n\n")
 	fmt.Fprintf(&b, "群聊名称：%s\n", room.Title)
 	if strings.TrimSpace(room.Instructions) != "" {
 		fmt.Fprintf(&b, "群聊说明：%s\n", truncateRoomRunes(strings.TrimSpace(room.Instructions), chatRoomRoutePromptTextLimit))
@@ -1180,6 +1245,9 @@ func (h *Handler) chatRoomRouteTaskTerminal(ctx context.Context, room db.ChatRoo
 
 	switch decision.Action {
 	case "idle":
+		// Never silently drop a message: legacy/hidden route tasks that still
+		// answer idle fall back to the leader so someone replies.
+		h.applyRoomRouteFallback(ctx, room, rt)
 		return
 	case "all", "everyone":
 		created := h.dispatchRoomMessageTargets(ctx, room, triggerMsg, requestedBy, infos, "route_all", false)

@@ -918,6 +918,7 @@ export function ChatRoomView({
               agentId={task.owner_agent_id}
               agentName={memberName(task.owner_agent_id)}
               isLeader={task.owner_agent_id === room.lead_agent_id}
+              waitReason={task.wait_reason}
               timeLabel={timeLabel(task.created_at, locale)}
             />
           ))}

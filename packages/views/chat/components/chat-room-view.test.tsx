@@ -951,7 +951,7 @@ describe("ChatRoomView", () => {
     expect(document.querySelector("pre")).not.toBeNull();
   });
 
-  it("shows a light queued hint in chat and keeps wait details in the ⋯ task dialog", async () => {
+  it("shows the real wait reason in chat and keeps details in the ⋯ task dialog", async () => {
     const waitReason =
       "当前电脑运行的是旧版 Multica，一次只能执行一个任务；等前一个任务结束后会自动开始。";
     state.room = makeRoom({
@@ -977,15 +977,41 @@ describe("ChatRoomView", () => {
     renderRoom();
     await screen.findByText("产品小队");
 
-    expect(screen.getByText("正在处理上一条，稍后回复…")).toBeInTheDocument();
-    expect(screen.queryByText(waitReason)).not.toBeInTheDocument();
+    expect(screen.getByText(waitReason)).toBeInTheDocument();
+    expect(screen.queryByText("正在处理上一条，稍后回复…")).not.toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "正在处理" })).not.toBeInTheDocument();
 
     openRoomMenu();
     clickMenuItem("正在处理");
     const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByText(waitReason)).toBeInTheDocument();
+    expect(within(dialog).getAllByText(waitReason).length).toBeGreaterThan(0);
     expect(within(dialog).getByText("再回答一次")).toBeInTheDocument();
+  });
+
+  it("falls back to the generic queued hint when no wait reason is provided", async () => {
+    state.room = makeRoom({
+      active_tasks: 1,
+      tasks: [
+        {
+          id: "task-queued",
+          room_id: "room-1",
+          root_task_id: "task-queued",
+          owner_agent_id: "agent-lead",
+          kind: "root",
+          state: "queued",
+          instruction: "再回答一次",
+          requested_by_type: "member",
+          assignment_count: 0,
+          reply_count: 0,
+          created_at: NOW,
+          updated_at: NOW,
+        },
+      ],
+    });
+    renderRoom();
+    await screen.findByText("产品小队");
+
+    expect(screen.getByText("正在处理上一条，稍后回复…")).toBeInTheDocument();
   });
 
   it("persists room drafts per room across remounts and clears them after send", async () => {

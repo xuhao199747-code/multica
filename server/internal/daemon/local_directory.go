@@ -141,14 +141,18 @@ func localDirectoryAssignmentForTask(task Task, daemonID string) (*localDirector
 // risk class the lock already declines to cover. Serialising it bought nothing
 // and muted the squad leader for the length of every build (issue #7344).
 //
-// Keyed on ChatSessionID because that is the daemon's only chat discriminator
-// (see Task.ChatSessionID). IsLeaderTask cannot serve here even though the
-// comment above it describes chat's semantics exactly: the server never writes
-// that column on the chat-task insert path (service.EnqueueChatTask →
-// db.CreateChatTaskParams has no such field), so it is false on every chat
-// turn ever dispatched.
+// Both chat shapes are exempt:
+//   - 1:1 chat tasks carry ChatSessionID (Task.ChatSessionID).
+//   - group-chat room tasks deliberately leave ChatSessionID NULL
+//     (service.EnqueueChatRoomTask) and carry their context in ChatRoom
+//     instead. Without this second predicate every room reply queued behind
+//     whatever long in_place task happened to hold the project directory.
+//
+// IsLeaderTask must not be used here: the server does not set it on the
+// chat-task insert path, so it is false on every chat turn ever dispatched
+// (and it is also false on ordinary group-chat member replies).
 func localDirectoryLockExempt(task Task) bool {
-	return task.ChatSessionID != ""
+	return task.ChatSessionID != "" || task.ChatRoom != nil
 }
 
 // findLocalDirectoryAssignment scans the task's project resources for one of

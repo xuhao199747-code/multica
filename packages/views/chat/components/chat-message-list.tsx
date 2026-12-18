@@ -887,6 +887,7 @@ export function LiveTaskMessageRow({
   agentId,
   agentName,
   isLeader,
+  waitReason,
   timeLabel,
 }: {
   taskId?: string;
@@ -895,6 +896,7 @@ export function LiveTaskMessageRow({
   agentId?: string;
   agentName?: string;
   isLeader?: boolean;
+  waitReason?: string;
   timeLabel?: string;
 }) {
   const { t } = useT("chat");
@@ -936,7 +938,7 @@ export function LiveTaskMessageRow({
         <div className="w-full space-y-1.5 rounded-2xl border border-surface-border bg-surface-raised px-3.5 py-2 text-body">
           {isQueued ? (
             <p className="text-caption text-muted-foreground">
-              {t(($) => $.room.tasks.queued_hint)}
+              {waitReason?.trim() || t(($) => $.room.tasks.queued_hint)}
             </p>
           ) : (
             <>

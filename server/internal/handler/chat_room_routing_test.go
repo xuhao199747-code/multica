@@ -18,6 +18,13 @@ func TestIsRoomGreetingOnly(t *testing.T) {
 		{"@everyone hello", true},
 		{"hello everyone", true},
 		{"各位好，我是大王", true},
+		{"雷猴", true},
+		{"雷猴啊！", true},
+		{"在吗", true},
+		{"在吗？", true},
+		{"有人在吗", true},
+		{"有人吗", true},
+		{"有人吗？", true},
 		{"大家好，帮我看看进度", false},
 		{"帮我写代码", false},
 		{"继续", false},
@@ -26,6 +33,34 @@ func TestIsRoomGreetingOnly(t *testing.T) {
 	for _, tc := range cases {
 		if got := isRoomGreetingOnly(tc.input); got != tc.want {
 			t.Errorf("isRoomGreetingOnly(%q) = %v, want %v", tc.input, got, tc.want)
+		}
+	}
+}
+
+func TestIsRoomNoReplyOnly(t *testing.T) {
+	cases := []struct {
+		input string
+		want  bool
+	}{
+		{"谢谢", true},
+		{"谢谢大家！", true},
+		{"好的", true},
+		{"收到", true},
+		{"晚安", true},
+		{"👍", true},
+		{"👍👍👍", true},
+		{"[系统] 大王加入了群聊", true},
+		{"雷猴", false},
+		{"在吗", false},
+		{"有人吗", false},
+		{"嗨", false},
+		{"谢谢，帮我看下这个报错", false},
+		{"好的帮我看看进度", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := isRoomNoReplyOnly(tc.input); got != tc.want {
+			t.Errorf("isRoomNoReplyOnly(%q) = %v, want %v", tc.input, got, tc.want)
 		}
 	}
 }
@@ -226,7 +261,6 @@ func TestParseBackendRoomRouteDecisionStrict(t *testing.T) {
 		{"all_omitted_agents", `{"action":"all"}`, "大家都说说", "route_all", 2},
 		{"all_english_word", `{"action":"all","agents":[]}`, "all of you sing a song", "route_all", 2},
 		{"leader", `{"action":"leader","agents":[]}`, "群里现在什么情况", "route_leader", 0},
-		{"idle", `{"action":"idle","agents":[]}`, "谢谢", "idle", 0},
 		{"continue", `{"action":"continue","agents":[]}`, "接着把刚才的事说完", "continue", 0},
 	}
 	for _, tc := range good {
@@ -264,6 +298,7 @@ func TestParseBackendRoomRouteDecisionStrict(t *testing.T) {
 		{"all_english_small_substring", `{"action":"all","agents":[]}`, "make it small"},
 		{"all_chinese_single_dou", `{"action":"all","agents":[]}`, "我都知道了"},
 		{"idle_with_agents", `{"action":"idle","agents":["市丸银-接单"]}`, "谢谢"},
+		{"idle_no_agents", `{"action":"idle","agents":[]}`, "雷猴"},
 	}
 	for _, tc := range bad {
 		t.Run("bad_"+tc.name, func(t *testing.T) {

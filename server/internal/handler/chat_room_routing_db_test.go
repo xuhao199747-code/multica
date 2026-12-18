@@ -112,6 +112,57 @@ func TestChatRoomDB_GreetingOpeningWakesAllBrieflyOnce(t *testing.T) {
 	}
 }
 
+// TestChatRoomDB_CasualGreetingsRouteToLeaderNotIdle replays the DAWE-87
+// incident: after the room already has a visible agent reply, casual pings like
+// 「雷猴」「在吗」「有人吗」 used to fall through to the routing model, which
+// answered idle and dropped the message. They must deterministically produce a
+// visible leader reply without even calling the model.
+func TestChatRoomDB_CasualGreetingsRouteToLeaderNotIdle(t *testing.T) {
+	requireDB(t)
+	runtimeID := handlerTestRuntimeID(t)
+	fx := newChatRoomTestFixture(t, "", 2)
+	a1 := fx.Members[1]
+
+	// Seed an actual visible agent reply so the opening-greeting branch is not
+	// the one handling these messages.
+	_, setupTasks := sendRoomMessage(t, fx.RoomID, "@"+fx.Names[a1]+" 打个招呼")
+	if len(setupTasks) != 1 || setupTasks[0].OwnerAgentID != a1 {
+		t.Fatalf("setup tasks = %+v, want only %s", setupTasks, a1)
+	}
+	claim := claimNextRoomTask(t, runtimeID)
+	startRoomAgentTask(t, claim.ID)
+	completeRoomAgentTask(t, claim.ID, "大家好，我在。", "")
+	resetChatRoomMaintenanceState(fx.RoomID)
+
+	calls := withRoomLLMCalls(t, func(_ int, _, _ string) (int, string) {
+		return http.StatusOK, `{"action":"idle","agents":[]}`
+	})
+	for _, content := range []string{"雷猴", "在吗", "有人吗"} {
+		_, tasks := sendRoomMessage(t, fx.RoomID, content)
+		if len(tasks) != 1 || tasks[0].OwnerAgentID != fx.LeadID {
+			t.Fatalf("%q tasks = %+v, want a single visible leader reply", content, tasks)
+		}
+		if !strings.Contains(tasks[0].ExpectedResult, "接一句") {
+			t.Fatalf("%q expected_result = %q, want natural casual reply guidance", content, tasks[0].ExpectedResult)
+		}
+		var meta struct {
+			RouteMode string `json:"route_mode"`
+		}
+		if err := json.Unmarshal([]byte(taskMetadataJSON(t, tasks[0].ID)), &meta); err != nil || meta.RouteMode != "greeting_reply" {
+			t.Fatalf("%q metadata = %s (err=%v), want greeting_reply", content, taskMetadataJSON(t, tasks[0].ID), err)
+		}
+	}
+	if got := len(*calls); got != 0 {
+		t.Fatalf("casual greetings called the routing model %d times, want 0", got)
+	}
+
+	// Pure emoji still skips without a task.
+	_, emojiTasks := sendRoomMessage(t, fx.RoomID, "👋")
+	if len(emojiTasks) != 0 {
+		t.Fatalf("pure emoji tasks = %+v, want 0", emojiTasks)
+	}
+}
+
 func taskMetadataJSON(t *testing.T, roomTaskID string) string {
 	t.Helper()
 	var meta string
@@ -590,19 +641,34 @@ func TestChatRoomDB_BackendRouteAllLeaderAndIdleActions(t *testing.T) {
 		}
 	}
 
-	// Idle action (thanks/courtesy) creates no task and no visible notice.
+	// A model idle decision is rejected and falls back to the leader: a
+	// casual/ambiguous message must never be silently dropped.
 	idleFx := newChatRoomTestFixture(t, "", 1)
 	setRoomAgentProfile(t, idleFx.Members[1], "负责用户访谈整理", "")
 	resetChatRoomMaintenanceState(idleFx.RoomID)
 	withRoomLLMCalls(t, func(_ int, _, _ string) (int, string) {
 		return http.StatusOK, `{"action":"idle","agents":[]}`
 	})
+	_, tasks = sendRoomMessage(t, idleFx.RoomID, "你思考啥呢你")
+	if len(tasks) != 1 || tasks[0].OwnerAgentID != idleFx.LeadID {
+		t.Fatalf("model idle fallback tasks = %+v, want only leader fallback", tasks)
+	}
+	if err := json.Unmarshal([]byte(taskMetadataJSON(t, tasks[0].ID)), &meta); err != nil || meta.RouteMode != "leader_fallback" {
+		t.Fatalf("model idle fallback metadata = %s (err=%v), want leader_fallback", taskMetadataJSON(t, tasks[0].ID), err)
+	}
+
+	// Clear deterministic no-reply messages (closing remark / pure emoji)
+	// skip without even calling the model.
+	withRoomLLMCalls(t, func(_ int, _, _ string) (int, string) {
+		return http.StatusOK, `{"action":"leader","agents":[]}`
+	})
 	_, tasks = sendRoomMessage(t, idleFx.RoomID, "谢谢大家")
 	if len(tasks) != 0 {
-		t.Fatalf("idle action tasks = %+v, want 0", tasks)
+		t.Fatalf("deterministic closing remark tasks = %+v, want 0", tasks)
 	}
-	if msgs := roomMessages(t, idleFx.RoomID); len(msgs) != 1 || msgs[0].SenderType != "member" {
-		t.Fatalf("idle action messages = %+v, want only the human message", msgs)
+	_, tasks = sendRoomMessage(t, idleFx.RoomID, "👍")
+	if len(tasks) != 0 {
+		t.Fatalf("deterministic emoji tasks = %+v, want 0", tasks)
 	}
 
 	// Continue action routes to the latest unfinished task's owner.

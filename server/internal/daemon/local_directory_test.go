@@ -1200,6 +1200,8 @@ func TestLocalDirectoryLockExempt(t *testing.T) {
 	}{
 		{"chat task", Task{ChatSessionID: "sess-1"}, true},
 		{"chat task dispatched in the leader role", Task{ChatSessionID: "sess-1", IsLeaderTask: true}, true},
+		{"group chat room task", Task{ChatRoom: &ChatRoomRunContextData{RoomID: "room-1"}}, true},
+		{"group chat room task with leader flag", Task{ChatRoom: &ChatRoomRunContextData{RoomID: "room-1"}, IsLeaderTask: true}, true},
 		{"issue task", Task{IssueID: "issue-1"}, false},
 		{"issue task in the leader role", Task{IssueID: "issue-1", IsLeaderTask: true}, false},
 		{"autopilot task", Task{AutopilotRunID: "run-1"}, false},
@@ -1310,6 +1312,99 @@ func TestChatTaskSkipsPathMutexButKeepsAssignment(t *testing.T) {
 	// And it left the holder alone on the way past.
 	if got := d.localPathLocks.Holder(chatAssignment.RealPath); got != worker.ID {
 		t.Fatalf("holder after chat skip = %q, want %q", got, worker.ID)
+	}
+}
+
+// TestChatRoomTaskSkipsPathMutexButKeepsAssignment is the DAWE-87 regression
+// test for group-chat room tasks. They carry ChatRoom (not ChatSessionID), so
+// the original chat-only exemption still queued them behind in_place coding
+// tasks and left the room silent. Like 1:1 chat they must keep the directory
+// assignment (so the agent still runs in the user's directory) without taking
+// the path mutex.
+func TestChatRoomTaskSkipsPathMutexButKeepsAssignment(t *testing.T) {
+	t.Parallel()
+
+	const daemonID = "d-mine"
+	tmp := t.TempDir()
+	raw, err := json.Marshal(localDirectoryRef{LocalPath: tmp, DaemonID: daemonID})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	resources := []ProjectResourceData{
+		{ID: "r1", ResourceType: localDirectoryResourceType, ResourceRef: raw},
+	}
+
+	worker := Task{ID: "worker-task", IssueID: "issue-1", ProjectResources: resources}
+	roomTask := Task{
+		ID:               "room-task",
+		ChatRoom:         &ChatRoomRunContextData{RoomID: "room-1", RoomTaskID: "rt-1"},
+		ProjectResources: resources,
+	}
+
+	roomAssignment, err := localDirectoryAssignmentForTask(roomTask, daemonID)
+	if err != nil {
+		t.Fatalf("room task assignment: %v", err)
+	}
+	if roomAssignment == nil {
+		t.Fatal("room task assignment is nil: the room reply would run outside the user's directory")
+	}
+	if roomAssignment.AbsPath != tmp {
+		t.Fatalf("room task assignment path = %q, want %q", roomAssignment.AbsPath, tmp)
+	}
+	if roomAssignment.UsesWorktree() {
+		t.Fatal("room task assignment reports worktree mode for an in_place resource")
+	}
+
+	// A regression would park and POST waiting_local_directory to this server.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	d := &Daemon{
+		cfg:                Config{DaemonID: daemonID},
+		client:             NewClient(srv.URL),
+		localPathLocks:     NewLocalPathLocker(),
+		logger:             slog.Default(),
+		cancelPollInterval: time.Hour,
+	}
+
+	release, abort := d.acquireLocalDirectoryLockIfNeeded(context.Background(), worker, slog.Default(), newTestTaskSlot(0))
+	if abort {
+		t.Fatal("worker lock acquisition aborted")
+	}
+	if release == nil {
+		t.Fatal("worker lock acquisition returned nil release")
+	}
+	defer release()
+	if got := d.localPathLocks.Holder(roomAssignment.RealPath); got != worker.ID {
+		t.Fatalf("holder = %q, want %q", got, worker.ID)
+	}
+
+	type acquireResult struct {
+		release func()
+		abort   bool
+	}
+	done := make(chan acquireResult, 1)
+	go func() {
+		roomRelease, roomAbort := d.acquireLocalDirectoryLockIfNeeded(context.Background(), roomTask, slog.Default(), newTestTaskSlot(0))
+		done <- acquireResult{release: roomRelease, abort: roomAbort}
+	}()
+
+	select {
+	case got := <-done:
+		if got.abort {
+			t.Fatal("room task lock acquisition aborted")
+		}
+		if got.release != nil {
+			t.Fatal("room task lock acquisition returned a release callback: it took the mutex")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("group-chat room task blocked on the path mutex held by a coding task (DAWE-87)")
+	}
+
+	if got := d.localPathLocks.Holder(roomAssignment.RealPath); got != worker.ID {
+		t.Fatalf("holder after room task skip = %q, want %q", got, worker.ID)
 	}
 }
 
