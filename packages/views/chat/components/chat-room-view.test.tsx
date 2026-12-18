@@ -687,6 +687,24 @@ describe("ChatRoomView", () => {
     expect(screen.queryByRole("button", { name: /语音/ })).not.toBeInTheDocument();
   });
 
+  it("sends the canonical agent mention payload from the shared editor", async () => {
+    renderRoom();
+    await screen.findByText("产品小队");
+
+    const editor = screen.getByLabelText("群聊消息输入框") as HTMLTextAreaElement;
+    fireEvent.change(editor, {
+      target: { value: "请 [@成员乙](mention://agent/agent-2)" },
+    });
+    fireEvent.keyDown(editor, { key: "Enter" });
+    await waitFor(() =>
+      expect(mocks.send).toHaveBeenCalledWith({
+        content: "请 [@成员乙](mention://agent/agent-2)",
+        replyToMessageId: undefined,
+        attachmentIds: undefined,
+      }),
+    );
+  });
+
   it("does not render a model picker or model capsule in group chat", async () => {
     state.room = makeRoom();
     renderRoom({
