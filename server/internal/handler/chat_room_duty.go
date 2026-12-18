@@ -69,6 +69,24 @@ func parseChatRoomDutyConfig(raw []byte) chatRoomDutyConfig {
 	return chatRoomDutyConfig{AgentID: strings.TrimSpace(agentID), Enabled: enabled}
 }
 
+// preserveChatRoomDutySettings keeps the dedicated duty-agent keys owned by
+// the duty-agent endpoint when the generic workspace settings endpoint
+// rewrites the settings object. Incoming copies of those keys are ignored so
+// this path can neither silently clear nor bypass validation.
+func preserveChatRoomDutySettings(incoming map[string]any, stored map[string]any) {
+	delete(incoming, chatRoomDutyAgentSettingKey)
+	delete(incoming, chatRoomDutyEnabledKey)
+	if stored == nil {
+		return
+	}
+	if v, ok := stored[chatRoomDutyAgentSettingKey]; ok {
+		incoming[chatRoomDutyAgentSettingKey] = v
+	}
+	if v, ok := stored[chatRoomDutyEnabledKey]; ok {
+		incoming[chatRoomDutyEnabledKey] = v
+	}
+}
+
 // resolveChatRoomDutyAgent resolves the workspace duty agent and the current
 // availability of the runtime that must execute its hidden tasks. It never
 // errors for a disabled/unset config; only a database read failure does.

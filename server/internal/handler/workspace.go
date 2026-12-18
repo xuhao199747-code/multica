@@ -548,14 +548,13 @@ func (h *Handler) UpdateWorkspace(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, err.Error())
 				return
 			}
+			var stored map[string]any
+			if existing, err := h.Queries.GetWorkspace(r.Context(), idUUID); err == nil {
+				_ = json.Unmarshal(existing.Settings, &stored)
+			}
+			preserveChatRoomDutySettings(incoming, stored)
 			// Only an old client's flip of the retired PR switch needs the
 			// stored value; see reconcilePRMergeSettings.
-			var stored map[string]any
-			if _, sent := incoming[prAutoCompleteLegacyKey]; sent {
-				if existing, err := h.Queries.GetWorkspace(r.Context(), idUUID); err == nil {
-					_ = json.Unmarshal(existing.Settings, &stored)
-				}
-			}
 			reconcilePRMergeSettings(stored, incoming)
 		}
 		s, _ := json.Marshal(req.Settings)

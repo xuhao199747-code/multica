@@ -15,8 +15,8 @@ import {
 import { Switch } from "@multica/ui/components/ui/switch";
 import { api } from "@multica/core/api";
 import { useCurrentWorkspace } from "@multica/core/paths";
-import { agentListOptions } from "@multica/core/workspace/queries";
-import type { Agent, ChatRoomDutyAgentStatus } from "@multica/core/types";
+import { agentListOptions, workspaceKeys } from "@multica/core/workspace/queries";
+import type { Agent, ChatRoomDutyAgentStatus, Workspace } from "@multica/core/types";
 import { useT } from "../../i18n";
 import { SettingsCard, SettingsRow, SettingsSection } from "./settings-layout";
 
@@ -99,6 +99,24 @@ export function ChatRoomDutyAgentSection({ canManage }: { canManage: boolean }) 
         enabled: agentId ? enabled : false,
       });
       qc.setQueryData(["chat-room-duty-agent", wsId], updated);
+      // Keep the workspace settings cache in sync immediately: another
+      // workspace-settings save merges from this cached object and would
+      // otherwise overwrite the just-saved duty keys with stale values.
+      qc.setQueryData<Workspace[]>(workspaceKeys.list(), (old) =>
+        old?.map((ws) =>
+          ws.id === wsId
+            ? {
+                ...ws,
+                settings: {
+                  ...(ws.settings ?? {}),
+                  chat_room_duty_agent_id: updated.agent_id || "",
+                  chat_room_duty_agent_enabled: !!updated.enabled,
+                },
+              }
+            : ws,
+        ),
+      );
+      void qc.invalidateQueries({ queryKey: workspaceKeys.list() });
       setEnabled(updated.enabled);
       setAgentId(updated.agent_id || "");
       toast.success(t(($) => $.workspace.chat_room_duty_saved));

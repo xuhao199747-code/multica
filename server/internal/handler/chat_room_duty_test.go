@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/auth"
 	"github.com/multica-ai/multica/server/internal/middleware"
 	"github.com/multica-ai/multica/server/internal/service"
@@ -506,6 +507,115 @@ func TestChatRoomDuty_ConfigValidationAndStatus(t *testing.T) {
 	}
 	if status.Enabled || status.Available || status.FallbackReason != "no_agent" {
 		t.Fatalf("cleared status = %+v", status)
+	}
+}
+
+func TestChatRoomDuty_BackoffAfterHistoricalSuccess(t *testing.T) {
+	now := time.Now()
+	timestamp := func(tm time.Time) pgtype.Timestamptz { return pgtype.Timestamptz{Time: tm, Valid: true} }
+	kind := service.ChatRoomInternalKindMemoryReview
+	completed := db.ChatRoomTask{Kind: kind, State: "completed", CompletedAt: timestamp(now.Add(-time.Hour))}
+	oneFailure := []db.ChatRoomTask{
+		{Kind: kind, State: "failed", CompletedAt: timestamp(now.Add(-10 * time.Second))},
+		completed,
+	}
+	if !dutyMaintenanceBlocked(oneFailure, kind, now) {
+		t.Fatal("failure after an older completed task must enter 2m backoff")
+	}
+	// Two consecutive failures after history still use exponential backoff:
+	// 2m base → 4m for the second failure.
+	twoFailures := []db.ChatRoomTask{
+		{Kind: kind, State: "failed", CompletedAt: timestamp(now.Add(-10 * time.Second))},
+		{Kind: kind, State: "cancelled", UpdatedAt: timestamp(now.Add(-time.Minute))},
+		completed,
+	}
+	if !dutyMaintenanceBlocked(twoFailures, kind, now.Add(3*time.Minute)) {
+		t.Fatal("two consecutive failures after history must still be blocked at 3m (4m backoff)")
+	}
+	if dutyMaintenanceBlocked(twoFailures, kind, now.Add(4*time.Minute+time.Second)) {
+		t.Fatal("backoff must open after 4m for two failures")
+	}
+	if dutyMaintenanceBlocked([]db.ChatRoomTask{completed, {Kind: kind, State: "failed", CompletedAt: timestamp(now.Add(-10 * time.Second))}}, kind, now) {
+		t.Fatal("a latest completed task must not be blocked")
+	}
+}
+
+func TestChatRoomDuty_MaintenanceBackoffWithCompletedHistoryDB(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	fx, dutyAgentID, _ := setupDutyRouteRoom(t)
+	roomUUID := parseUUID(fx.RoomID)
+	seedRoomMessage(t, fx.RoomID, "历史成功之后再次失败仍应退避")
+	makeRoomQuiet(t, fx.RoomID)
+
+	completed, err := testHandler.Queries.CreateChatRoomTask(ctx, db.CreateChatRoomTaskParams{
+		ID: dbid.NewV7(), RoomID: roomUUID, OwnerAgentID: parseUUID(dutyAgentID),
+		Kind: service.ChatRoomInternalKindMemoryReview, Instruction: "old", ExpectedResult: "old",
+	})
+	if err != nil {
+		t.Fatalf("create historical completed task: %v", err)
+	}
+	if _, err := testPool.Exec(ctx, `UPDATE chat_room_task SET state = 'completed', completed_at = now() - interval '1 hour', updated_at = now() - interval '1 hour' WHERE id = $1`, uuidToString(completed.ID)); err != nil {
+		t.Fatalf("mark historical task completed: %v", err)
+	}
+	failed, err := testHandler.Queries.CreateChatRoomTask(ctx, db.CreateChatRoomTaskParams{
+		ID: dbid.NewV7(), RoomID: roomUUID, OwnerAgentID: parseUUID(dutyAgentID),
+		Kind: service.ChatRoomInternalKindMemoryReview, Instruction: "new", ExpectedResult: "new",
+	})
+	if err != nil {
+		t.Fatalf("create latest failed task: %v", err)
+	}
+	if _, err := testPool.Exec(ctx, `UPDATE chat_room_task SET state = 'failed', completed_at = now() - interval '10 seconds', updated_at = now() - interval '10 seconds' WHERE id = $1`, uuidToString(failed.ID)); err != nil {
+		t.Fatalf("mark latest task failed: %v", err)
+	}
+	makeRoomQuiet(t, fx.RoomID)
+	if testHandler.scheduleChatRoomInternalMaintenance(ctx, roomUUID, time.Now(), ChatRoomInternalQuietPeriod) {
+		t.Fatal("scheduler retried despite failure after completed history (backoff broken)")
+	}
+}
+
+func TestChatRoomDuty_GenericWorkspaceUpdatePreservesDutySettings(t *testing.T) {
+	requireDB(t)
+	preserveWorkspaceSettingsForTest(t)
+	ctx := context.Background()
+	dutyAgentID, _ := createDutyAgentTestFixture(t)
+	if err := testHandler.Queries.SetWorkspaceChatRoomDutyAgent(ctx, parseUUID(testWorkspaceID), dutyAgentID, true); err != nil {
+		t.Fatalf("seed duty settings: %v", err)
+	}
+
+	update := func(settings map[string]any) {
+		t.Helper()
+		req := newRequest(http.MethodPatch, "/api/workspaces/"+testWorkspaceID, map[string]any{"settings": settings})
+		req = withURLParam(req, "id", testWorkspaceID)
+		w := httptest.NewRecorder()
+		testHandler.UpdateWorkspace(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("UpdateWorkspace = %d: %s", w.Code, w.Body.String())
+		}
+	}
+
+	// A legacy/other settings save (and even a forged duty key) must preserve
+	// the dedicated duty selection without bypassing its validation.
+	update(map[string]any{
+		"github_enabled":            true,
+		chatRoomDutyAgentSettingKey: "00000000-0000-0000-0000-000000000000",
+		chatRoomDutyEnabledKey:      false,
+	})
+	update(map[string]any{"github_enabled": false})
+
+	var raw string
+	if err := testPool.QueryRow(ctx, `SELECT settings::text FROM workspace WHERE id = $1`, testWorkspaceID).Scan(&raw); err != nil {
+		t.Fatalf("read settings: %v", err)
+	}
+	var settings map[string]any
+	if err := json.Unmarshal([]byte(raw), &settings); err != nil {
+		t.Fatalf("parse settings: %v", err)
+	}
+	if settings[chatRoomDutyAgentSettingKey] != dutyAgentID || settings[chatRoomDutyEnabledKey] != true {
+		t.Fatalf("generic settings update cleared/overrode duty config: %s", raw)
+	}
+	if settings["github_enabled"] != false {
+		t.Fatalf("generic settings update did not save unrelated key: %s", raw)
 	}
 }
 

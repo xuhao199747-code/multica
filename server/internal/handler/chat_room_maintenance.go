@@ -363,6 +363,13 @@ func isVisibleRoomMaintenanceMessage(m db.ChatRoomMessage) bool {
 func dutyMaintenanceBlocked(recent []db.ChatRoomTask, kind string, now time.Time) bool {
 	failures := 0
 	var lastFailureAt time.Time
+	backoff := func() bool {
+		if failures == 0 || lastFailureAt.IsZero() {
+			return false
+		}
+		delay := chatRoomMaintenanceBackoffDelay(failures)
+		return now.Before(lastFailureAt.Add(delay))
+	}
 	seenLatest := false
 	for _, t := range recent {
 		if t.Kind != kind {
@@ -370,16 +377,24 @@ func dutyMaintenanceBlocked(recent []db.ChatRoomTask, kind string, now time.Time
 		}
 		if !seenLatest {
 			seenLatest = true
-			if t.State == "queued" || t.State == "running" {
+			switch t.State {
+			case "queued", "running":
 				return true
-			}
-			if t.State != "failed" && t.State != "cancelled" {
+			case "completed":
+				return false
+			case "failed", "cancelled":
+			default:
 				return false
 			}
 		}
 		switch t.State {
+		case "queued", "running":
+			return true
 		case "completed":
-			return false
+			// Older successes stop the consecutive-failure scan, but the
+			// failures that happened after that success still count toward
+			// the backoff window.
+			return backoff()
 		case "failed", "cancelled":
 			if failures == 0 {
 				if t.CompletedAt.Valid {
@@ -389,15 +404,9 @@ func dutyMaintenanceBlocked(recent []db.ChatRoomTask, kind string, now time.Time
 				}
 			}
 			failures++
-		case "queued", "running":
-			return true
 		}
 	}
-	if failures == 0 || lastFailureAt.IsZero() {
-		return false
-	}
-	delay := chatRoomMaintenanceBackoffDelay(failures)
-	return now.Before(lastFailureAt.Add(delay))
+	return backoff()
 }
 
 // scheduleDutyChatRoomMaintenance creates hidden memory_review / room_summary
