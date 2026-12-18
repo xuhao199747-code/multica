@@ -120,6 +120,30 @@ func TestRoomMemberKeywordMatch(t *testing.T) {
 	if strings.Contains(roomMemberProfile(instructionsOnly), "代码") {
 		t.Fatalf("profile must not include Agent.Instructions: %q", roomMemberProfile(instructionsOnly))
 	}
+
+	// A reviewer's description often names the domains it checks ("代码、功能
+	// 和交付验收"). That must not steal a hands-on coding request from R&D;
+	// it only matches when the message actually asks for review/acceptance.
+	reviewer := roomMemberInfo{Agent: testRoomAgent("京乐-验收", "护廷十三队的代码、功能和交付验收 Agent。", "")}
+	devByRole := roomMemberInfo{Agent: testRoomAgent("涅茧利-研发", "护廷十三队的研发执行 Agent，负责实现已确认的任务并完成针对性验证。", "")}
+	if hits := roomMemberMatchedKeywords(reviewer, "改一下代码吧"); len(hits) != 0 {
+		t.Fatalf("reviewer must not claim hands-on code request, got %v", hits)
+	}
+	if hits := roomMemberMatchedKeywords(devByRole, "改一下代码吧"); len(hits) == 0 {
+		t.Fatal("R&D member described as 研发/实现 should match 代码 request")
+	}
+	if hits := roomMemberMatchedKeywords(reviewer, "帮我验收一下这次代码改动"); len(hits) == 0 {
+		t.Fatal("reviewer should match explicit acceptance request")
+	}
+	room := db.ChatRoom{LeadAgentID: parseUUID("00000000-0000-0000-0000-000000000009")}
+	targets := deterministicRoomKeywordTargets(
+		[]roomMemberInfo{reviewer, devByRole},
+		room,
+		"改一下代码吧",
+	)
+	if len(targets) != 1 || targets[0].Agent.Name != "涅茧利-研发" {
+		t.Fatalf("deterministic targets for 改一下代码吧 = %+v, want only 涅茧利-研发", targets)
+	}
 }
 
 func testRoomAgent(name, description, instructions string) db.Agent {

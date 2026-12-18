@@ -72,6 +72,50 @@ var roomDomainKeywords = []string{
 	"数据", "分析", "报表", "指标", "统计",
 }
 
+// roomDomainKeywordGroups groups equivalent capability words so "改一下代码"
+// can find a member described as "研发/开发" without requiring the literal
+// word "代码" in their profile.
+var roomDomainKeywordGroups = [][]string{
+	{
+		"代码", "编程", "开发", "研发", "程序", "bug", "报错", "调试", "接口", "api",
+		"数据库", "sql", "前端", "后端", "部署", "服务器", "脚本", "测试", "技术", "架构",
+	},
+	{
+		"设计", "ui", "ux", "界面", "视觉", "海报", "配色", "排版", "交互", "原型", "插画", "品牌",
+	},
+	{"产品", "需求", "prd", "用户故事", "产品经理"},
+	{"文案", "写作", "文章", "翻译", "运营", "市场", "推广", "增长", "内容"},
+	{"项目", "排期", "进度", "协调", "规划", "项目管理"},
+	{"数据", "分析", "报表", "指标", "统计"},
+}
+
+// Review/QA agents often describe the domains they check ("代码、功能和交付
+// 验收 Agent"). Those incidental domain words must not let them claim hands-on
+// tasks (e.g. "改一下代码吧"); they are only eligible for deterministic routing
+// when the message actually asks for review/acceptance/checking.
+var roomReviewerRoleTokens = []string{"验收", "审核", "审查", "review", "reviewer", "质检"}
+var roomReviewIntentTokens = []string{
+	"验收", "审核", "审查", "review", "检查", "测试", "质检", "把关",
+}
+
+func isRoomReviewerProfile(profile string) bool {
+	for _, token := range roomReviewerRoleTokens {
+		if strings.Contains(profile, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func roomMessageRequestsReview(message string) bool {
+	for _, token := range roomReviewIntentTokens {
+		if strings.Contains(message, token) {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *Handler) availableRoomMemberInfos(ctx context.Context, members []db.ChatRoomMember) []roomMemberInfo {
 	out := make([]roomMemberInfo, 0, len(members))
 	for _, m := range members {
@@ -426,10 +470,26 @@ func roomMemberProfile(info roomMemberInfo) string {
 func roomMemberMatchedKeywords(info roomMemberInfo, message string) []string {
 	profile := roomMemberProfile(info)
 	lowerMsg := strings.ToLower(message)
+	if isRoomReviewerProfile(profile) && !roomMessageRequestsReview(lowerMsg) {
+		return nil
+	}
 	var hits []string
-	for _, kw := range roomDomainKeywords {
-		if strings.Contains(profile, kw) && strings.Contains(lowerMsg, kw) {
-			hits = append(hits, kw)
+	for _, group := range roomDomainKeywordGroups {
+		profileHit := ""
+		for _, kw := range group {
+			if strings.Contains(profile, kw) {
+				profileHit = kw
+				break
+			}
+		}
+		if profileHit == "" {
+			continue
+		}
+		for _, kw := range group {
+			if strings.Contains(lowerMsg, kw) {
+				hits = append(hits, profileHit)
+				break
+			}
 		}
 	}
 	return hits
