@@ -1054,9 +1054,7 @@ func (h *Handler) DispatchChatRoomRoutineForPlan(ctx context.Context, routineArg
 		if rerr != nil {
 			return fail(rerr)
 		}
-		if route.Mode == "backend_route" {
-			route = h.resolveBackendRoomRoute(ctx, room, members, msg, routine.Instruction)
-		} else if route.Mode == "duty_route" {
+		if route.Mode == "duty_route" {
 			// A scheduled routine must deliver deterministically; keep the
 			// hidden route reserved for live human messages and fall back to
 			// the leader when no deterministic target matched.

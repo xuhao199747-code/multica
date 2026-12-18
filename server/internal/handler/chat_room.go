@@ -1139,8 +1139,6 @@ func (h *Handler) SendChatRoomMessage(w http.ResponseWriter, r *http.Request) {
 		// Duty routing unavailable, duplicate active route, or enqueue failed:
 		// hand the message to the leader immediately so nobody waits.
 		route = h.roomLeaderFallbackRoute(r.Context(), room, members)
-	} else if route.Mode == "backend_route" {
-		route = h.resolveBackendRoomRoute(r.Context(), room, members, message, routeContent)
 	}
 	var created []db.ChatRoomTask
 	created = h.dispatchRoomMessageTargets(r.Context(), room, message, parseUUID(userID), route.Targets, route.Mode, route.Greeting)

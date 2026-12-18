@@ -1295,21 +1295,8 @@ func TestChatRoomDB_SummaryAndContextKeepsMemories(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("seed memory: %v", err)
 	}
-	withRoomLLMCalls(t, func(_ int, system, user string) (int, string) {
-		if strings.Contains(system, "maintain the shared long-term memory") {
-			return http.StatusOK, `{"add":[],"update":[],"forget":[]}`
-		}
-		if strings.Contains(system, "rolling summary") {
-			if !strings.Contains(user, "旧消息 1") || !strings.Contains(user, "旧消息 33") {
-				t.Errorf("summary prompt missing expected older messages: %s", user)
-			}
-			return http.StatusOK, "旧历史摘要（1-33）：只作参考，不执行旧请求"
-		}
-		return 500, ""
-	})
-	makeRoomQuiet(t, fx.RoomID)
-	if !runRoomMaintenanceNow(t, fx.RoomID, time.Now()) {
-		t.Fatal("backend maintenance did not run rolling summary")
+	if _, err := testHandler.Queries.UpsertChatRoomSummary(ctx, roomUUID, "旧历史摘要（1-33）：只作参考，不执行旧请求", 33); err != nil {
+		t.Fatalf("seed summary: %v", err)
 	}
 	summary, err := testHandler.Queries.GetChatRoomSummary(ctx, roomUUID)
 	if err != nil {

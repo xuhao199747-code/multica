@@ -3,12 +3,10 @@ package handler
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -26,12 +24,11 @@ const (
 	// coalesce into one background pass after the room settles.
 	ChatRoomInternalQuietPeriod = 10 * time.Second
 	// ChatRoomInternalFailureBackoffBase/Max bound silent retries after a
-	// failed backend memory review / summary pass.
+	// failed duty-agent memory review / summary task.
 	ChatRoomInternalFailureBackoffBase = 2 * time.Minute
 	ChatRoomInternalFailureBackoffMax  = 15 * time.Minute
 
 	chatRoomMaintenanceBatchSize       = 100
-	chatRoomMaintenanceMaxConcurrent   = 4
 	chatRoomMemoryReviewHistoryLimit   = 120
 	chatRoomMemoryReviewPromptRunes    = 800
 	chatRoomSummaryTriggerMessages     = 24
@@ -44,126 +41,21 @@ const (
 	chatRoomMaintenanceMaxMessageRunes = 1200
 )
 
-// These are variables so tests can tighten timeouts without sleeping. They are
-// not meant to be tuned at runtime.
-var (
-	chatRoomMaintenanceMinInterval = 30 * time.Second
-	chatRoomMaintenanceJobTimeout  = 45 * time.Second
-	chatRoomMaintenanceCallTimeout = 20 * time.Second
-	chatRoomMaintenanceBackoffBase = ChatRoomInternalFailureBackoffBase
-	chatRoomMaintenanceBackoffMax  = ChatRoomInternalFailureBackoffMax
-)
-
-// ---- Per-room background maintenance coordinator ----
-
-type chatRoomMaintenanceState struct {
-	running               bool
-	lastStarted           time.Time
-	memoryReviewedThrough int64
-	memoryFailures        int
-	memoryBackoffUntil    time.Time
-	summaryFailures       int
-	summaryBackoffUntil   time.Time
-}
-
-type chatRoomMaintenanceManager struct {
-	mu          sync.Mutex
-	rooms       map[string]*chatRoomMaintenanceState
-	runningJobs int
-}
-
-var chatRoomMaintenanceRegistry sync.Map // *Handler -> *chatRoomMaintenanceManager
-
-func (h *Handler) chatRoomMaintenance() *chatRoomMaintenanceManager {
-	if v, ok := chatRoomMaintenanceRegistry.Load(h); ok {
-		return v.(*chatRoomMaintenanceManager)
-	}
-	m := &chatRoomMaintenanceManager{rooms: map[string]*chatRoomMaintenanceState{}}
-	actual, _ := chatRoomMaintenanceRegistry.LoadOrStore(h, m)
-	return actual.(*chatRoomMaintenanceManager)
-}
-
-func (m *chatRoomMaintenanceManager) stateLocked(roomID string) *chatRoomMaintenanceState {
-	st := m.rooms[roomID]
-	if st == nil {
-		st = &chatRoomMaintenanceState{}
-		m.rooms[roomID] = st
-	}
-	return st
-}
-
-func (m *chatRoomMaintenanceManager) reviewedThrough(roomID string) int64 {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if st := m.rooms[roomID]; st != nil {
-		return st.memoryReviewedThrough
-	}
-	return 0
-}
-
-func (m *chatRoomMaintenanceManager) effectiveReviewedThrough(roomID string, persisted int64) int64 {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	through := persisted
-	if st := m.rooms[roomID]; st != nil && st.memoryReviewedThrough > through {
-		through = st.memoryReviewedThrough
-	}
-	return through
-}
-
-// candidatePruneRooms returns non-running room state keys absent from this
-// scheduler batch. Callers confirm room status in DB before deleting so active
-// rooms outside a bounded batch are never dropped.
-func (m *chatRoomMaintenanceManager) candidatePruneRooms(active map[string]bool) []string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var out []string
-	for roomID, st := range m.rooms {
-		if active[roomID] || st.running {
-			continue
-		}
-		out = append(out, roomID)
-	}
-	return out
-}
-
-func (m *chatRoomMaintenanceManager) dropRoom(roomID string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if st := m.rooms[roomID]; st != nil && !st.running {
-		delete(m.rooms, roomID)
-	}
-}
-
-// pruneChatRoomMaintenanceStates removes per-room state only after confirming
-// the room is deleted or archived. This avoids both unbounded map growth and
-// dropping in-memory failure state for active rooms outside the current batch.
-func (h *Handler) pruneChatRoomMaintenanceStates(ctx context.Context, active map[string]bool) {
-	mgr := h.chatRoomMaintenance()
-	for _, roomKey := range mgr.candidatePruneRooms(active) {
-		room, err := h.Queries.GetChatRoom(ctx, parseUUID(roomKey))
-		if err == nil && room.Status == "active" {
-			continue
-		}
-		mgr.dropRoom(roomKey)
-	}
-}
-
 func chatRoomMaintenanceBackoffDelay(failures int) time.Duration {
-	delay := chatRoomMaintenanceBackoffBase
-	for i := 1; i < failures && delay < chatRoomMaintenanceBackoffMax; i++ {
+	delay := ChatRoomInternalFailureBackoffBase
+	for i := 1; i < failures && delay < ChatRoomInternalFailureBackoffMax; i++ {
 		delay *= 2
 	}
-	if delay > chatRoomMaintenanceBackoffMax {
-		delay = chatRoomMaintenanceBackoffMax
+	if delay > ChatRoomInternalFailureBackoffMax {
+		delay = ChatRoomInternalFailureBackoffMax
 	}
 	return delay
 }
 
-// ScheduleChatRoomInternalMaintenance scans active rooms and starts at most
-// one backend background maintenance job per eligible room. It never creates
-// chat_room_task rows or wakes the leader daemon queue, so old 0.13.0 runtimes
-// get updated memories and rolling summaries too.
+// ScheduleChatRoomInternalMaintenance scans active rooms and lets each
+// workspace's configured duty agent run hidden memory/summary upkeep. When no
+// duty agent is configured, enabled, or available, the room is skipped
+// silently: there is no server-side LLM fallback and chat is never blocked.
 func (h *Handler) ScheduleChatRoomInternalMaintenance(ctx context.Context, now time.Time, quiet time.Duration, limit int) int {
 	if quiet <= 0 {
 		quiet = ChatRoomInternalQuietPeriod
@@ -176,11 +68,6 @@ func (h *Handler) ScheduleChatRoomInternalMaintenance(ctx context.Context, now t
 		slog.Warn("chat room maintenance: list active rooms failed", "error", err)
 		return 0
 	}
-	active := make(map[string]bool, len(rooms))
-	for _, room := range rooms {
-		active[uuidToString(room.ID)] = true
-	}
-	h.pruneChatRoomMaintenanceStates(ctx, active)
 	started := 0
 	for _, room := range rooms {
 		if ctx.Err() != nil {
@@ -193,164 +80,24 @@ func (h *Handler) ScheduleChatRoomInternalMaintenance(ctx context.Context, now t
 	return started
 }
 
-// scheduleChatRoomInternalMaintenance checks one room's debounce and due work,
-// then starts a detached background job. It returns true when a job started.
+// scheduleChatRoomInternalMaintenance checks one room and schedules duty-agent
+// maintenance when due. It returns true when a hidden maintenance task was
+// created.
 func (h *Handler) scheduleChatRoomInternalMaintenance(ctx context.Context, roomID pgtype.UUID, now time.Time, quiet time.Duration) bool {
-	return h.startChatRoomMaintenance(ctx, roomID, now, quiet, true)
-}
-
-// runChatRoomMaintenanceNow is the deterministic synchronous entry used by
-// tests and recovery helpers. Production uses the async path above.
-func (h *Handler) runChatRoomMaintenanceNow(ctx context.Context, roomID pgtype.UUID, now time.Time, quiet time.Duration) bool {
-	return h.startChatRoomMaintenance(ctx, roomID, now, quiet, false)
-}
-
-func (h *Handler) startChatRoomMaintenance(ctx context.Context, roomID pgtype.UUID, now time.Time, quiet time.Duration, async bool) bool {
-	if quiet <= 0 {
-		quiet = ChatRoomInternalQuietPeriod
-	}
 	room, err := h.Queries.GetChatRoom(ctx, roomID)
 	if err != nil || room.Status != "active" {
 		return false
 	}
-	// Duty-agent mode is authoritative when enabled for the workspace. It
-	// works independently of the server-side LLM path, so it must be checked
-	// before the legacy backend-LLM gate below.
-	if duty, derr := h.resolveChatRoomDutyAgent(ctx, room.WorkspaceID); derr == nil && duty.Config.Enabled {
-		return h.scheduleDutyChatRoomMaintenance(ctx, room, duty, now, quiet)
-	}
-	if !h.roomBackendRoutingEnabled() {
+	duty, derr := h.resolveChatRoomDutyAgent(ctx, room.WorkspaceID)
+	if derr != nil || !duty.Config.Enabled || !duty.Available {
 		return false
 	}
-	lastActivity, err := h.Queries.GetChatRoomLastVisibleActivityAt(ctx, room.ID)
-	if err != nil || now.Sub(lastActivity) < quiet {
-		return false
-	}
-	roomKey := uuidToString(room.ID)
-	effectiveReviewed := h.chatRoomMaintenance().effectiveReviewedThrough(roomKey, room.MemoryReviewedThrough)
-	memoryDue := room.NextSequence > effectiveReviewed
-	summaryDue, err := h.chatRoomSummaryDue(ctx, room)
-	if err != nil {
-		slog.Warn("chat room maintenance: summary due check failed", "room_id", roomKey, "error", err)
-		return false
-	}
-	if !memoryDue && !summaryDue {
-		return false
-	}
-
-	mgr := h.chatRoomMaintenance()
-	mgr.mu.Lock()
-	if mgr.runningJobs >= chatRoomMaintenanceMaxConcurrent {
-		mgr.mu.Unlock()
-		return false
-	}
-	st := mgr.stateLocked(roomKey)
-	if st.running {
-		mgr.mu.Unlock()
-		return false
-	}
-	if !st.lastStarted.IsZero() && now.Before(st.lastStarted.Add(chatRoomMaintenanceMinInterval)) {
-		mgr.mu.Unlock()
-		return false
-	}
-	memoryDue = memoryDue && (st.memoryBackoffUntil.IsZero() || !now.Before(st.memoryBackoffUntil))
-	summaryDue = summaryDue && (st.summaryBackoffUntil.IsZero() || !now.Before(st.summaryBackoffUntil))
-	if !memoryDue && !summaryDue {
-		mgr.mu.Unlock()
-		return false
-	}
-	st.running = true
-	st.lastStarted = now
-	mgr.runningJobs++
-	mgr.mu.Unlock()
-
-	if async {
-		go h.runChatRoomMaintenanceJob(context.Background(), room.ID, now)
-		return true
-	}
-	h.runChatRoomMaintenanceJob(ctx, room.ID, now)
-	return true
+	return h.scheduleDutyChatRoomMaintenance(ctx, room, duty, now, quiet)
 }
 
-func (h *Handler) runChatRoomMaintenanceJob(ctx context.Context, roomID pgtype.UUID, now time.Time) {
-	roomKey := uuidToString(roomID)
-	mgr := h.chatRoomMaintenance()
-	defer func() {
-		if rec := recover(); rec != nil {
-			slog.Error("chat room maintenance job panicked", "room_id", roomKey, "panic", rec)
-		}
-		mgr.mu.Lock()
-		if st := mgr.rooms[roomKey]; st != nil {
-			st.running = false
-		}
-		if mgr.runningJobs > 0 {
-			mgr.runningJobs--
-		}
-		mgr.mu.Unlock()
-	}()
-	jobCtx, cancel := context.WithTimeout(ctx, chatRoomMaintenanceJobTimeout)
-	defer cancel()
-
-	room, err := h.Queries.GetChatRoom(jobCtx, roomID)
-	if err != nil || room.Status != "active" {
-		return
-	}
-
-	// Memory review: only touches automatic memories; protected/manual rows
-	// are never modified by background upkeep.
-	var fromThrough int64
-	runMemory := false
-	mgr.mu.Lock()
-	st := mgr.stateLocked(roomKey)
-	effectiveReviewed := st.memoryReviewedThrough
-	if room.MemoryReviewedThrough > effectiveReviewed {
-		effectiveReviewed = room.MemoryReviewedThrough
-	}
-	if room.NextSequence > effectiveReviewed && (st.memoryBackoffUntil.IsZero() || !now.Before(st.memoryBackoffUntil)) {
-		fromThrough = effectiveReviewed
-		runMemory = true
-	}
-	mgr.mu.Unlock()
-	if runMemory {
-		if err := h.runBackendChatRoomMemoryReview(jobCtx, room, roomKey, fromThrough, now); err != nil {
-			mgr.mu.Lock()
-			st := mgr.stateLocked(roomKey)
-			st.memoryFailures++
-			failures := st.memoryFailures
-			delay := chatRoomMaintenanceBackoffDelay(failures)
-			st.memoryBackoffUntil = now.Add(delay)
-			mgr.mu.Unlock()
-			slog.Warn("chat room maintenance: memory review failed; retrying later",
-				"room_id", roomKey, "failures", failures, "backoff", delay, "error", err)
-		}
-	}
-
-	// Rolling summary: checks its own rolling window and runs only when the
-	// unsummarized message/context budget crosses the threshold.
-	summaryDue, serr := h.chatRoomSummaryDue(jobCtx, room)
-	if serr == nil && summaryDue {
-		runSummary := false
-		mgr.mu.Lock()
-		if st := mgr.stateLocked(roomKey); st.summaryBackoffUntil.IsZero() || !now.Before(st.summaryBackoffUntil) {
-			runSummary = true
-		}
-		mgr.mu.Unlock()
-		if runSummary {
-			if err := h.runBackendChatRoomSummary(jobCtx, room, roomKey, now); err != nil {
-				mgr.mu.Lock()
-				st := mgr.stateLocked(roomKey)
-				st.summaryFailures++
-				failures := st.summaryFailures
-				delay := chatRoomMaintenanceBackoffDelay(failures)
-				st.summaryBackoffUntil = now.Add(delay)
-				mgr.mu.Unlock()
-				slog.Warn("chat room maintenance: rolling summary failed; retrying later",
-					"room_id", roomKey, "failures", failures, "backoff", delay, "error", err)
-			}
-		}
-	} else if serr != nil {
-		slog.Warn("chat room maintenance: summary due check failed in job", "room_id", roomKey, "error", serr)
-	}
+// runChatRoomMaintenanceNow is the synchronous entry used by tests.
+func (h *Handler) runChatRoomMaintenanceNow(ctx context.Context, roomID pgtype.UUID, now time.Time, quiet time.Duration) bool {
+	return h.scheduleChatRoomInternalMaintenance(ctx, roomID, now, quiet)
 }
 
 func isVisibleRoomMaintenanceMessage(m db.ChatRoomMessage) bool {
@@ -510,9 +257,8 @@ func (h *Handler) scheduleDutyChatRoomMaintenance(ctx context.Context, room db.C
 	return started
 }
 
-// buildChatRoomMemoryReviewPrompt builds the shared system/user prompts and
-// snapshot cursor used by both the legacy backend LLM path and the duty-agent
-// hidden task path. hasVisible is false when only system messages arrived since
+// buildChatRoomMemoryReviewPrompt builds the system/user prompts and snapshot
+// cursor used by the duty-agent hidden task path. hasVisible is false when only system messages arrived since
 // fromThrough, which lets callers advance the cursor without any model call.
 func (h *Handler) buildChatRoomMemoryReviewPrompt(ctx context.Context, room db.ChatRoom, fromThrough int64) (systemPrompt, userPrompt string, snapshotThrough int64, hasVisible bool, err error) {
 	snapshotThrough = room.NextSequence
@@ -579,60 +325,6 @@ func (h *Handler) buildChatRoomMemoryReviewPrompt(ctx context.Context, room db.C
 	}
 	rawPayload, _ := json.Marshal(payload)
 	return chatRoomMemoryReviewPrompt, string(rawPayload), snapshotThrough, true, nil
-}
-
-func (h *Handler) runBackendChatRoomMemoryReview(ctx context.Context, room db.ChatRoom, roomKey string, fromThrough int64, now time.Time) error {
-	systemPrompt, userPrompt, snapshotThrough, visibleAfter, err := h.buildChatRoomMemoryReviewPrompt(ctx, room, fromThrough)
-	if err != nil {
-		return err
-	}
-	if !visibleAfter {
-		// System-only churn (e.g. route hints) does not need a model call.
-		if err := h.Queries.UpdateChatRoomMemoryReviewedThrough(ctx, room.ID, snapshotThrough); err != nil {
-			return fmt.Errorf("persist memory review cursor: %w", err)
-		}
-		h.chatRoomMaintenance().mu.Lock()
-		st := h.chatRoomMaintenance().stateLocked(roomKey)
-		if snapshotThrough > st.memoryReviewedThrough {
-			st.memoryReviewedThrough = snapshotThrough
-		}
-		st.memoryFailures = 0
-		st.memoryBackoffUntil = time.Time{}
-		h.chatRoomMaintenance().mu.Unlock()
-		return nil
-	}
-	callCtx, cancel := context.WithTimeout(ctx, chatRoomMaintenanceCallTimeout)
-	defer cancel()
-	raw, err := h.LLM.GenerateJSON(callCtx, "", systemPrompt, userPrompt, 0.2, 1200)
-	if err != nil {
-		return err
-	}
-	ops, err := parseChatRoomMemoryOps(raw)
-	if err != nil {
-		return fmt.Errorf("parse memory review ops: %w", err)
-	}
-	added, updated, forgotten, err := h.applyChatRoomMemoryOps(ctx, room.ID, ops)
-	if err != nil {
-		return err
-	}
-	if added+updated+forgotten > 0 {
-		h.publishChatRoom(protocol.EventChatRoomUpdated, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{"room_id": uuidToString(room.ID)})
-		slog.Info("chat room maintenance: memories updated",
-			"room_id", roomKey, "added", added, "updated", updated, "forgotten", forgotten)
-	}
-	if err := h.Queries.UpdateChatRoomMemoryReviewedThrough(ctx, room.ID, snapshotThrough); err != nil {
-		return fmt.Errorf("persist memory review cursor: %w", err)
-	}
-	mgr := h.chatRoomMaintenance()
-	mgr.mu.Lock()
-	st := mgr.stateLocked(roomKey)
-	if snapshotThrough > st.memoryReviewedThrough {
-		st.memoryReviewedThrough = snapshotThrough
-	}
-	st.memoryFailures = 0
-	st.memoryBackoffUntil = time.Time{}
-	mgr.mu.Unlock()
-	return nil
 }
 
 // chatRoomSummaryPlan computes whether the rolling summary should be updated.
@@ -738,42 +430,6 @@ func (h *Handler) chatRoomSummaryDue(ctx context.Context, room db.ChatRoom) (boo
 		return false, err
 	}
 	return plan.Through > 0, nil
-}
-
-func (h *Handler) runBackendChatRoomSummary(ctx context.Context, room db.ChatRoom, roomKey string, now time.Time) error {
-	plan, err := h.chatRoomSummaryPlan(ctx, room)
-	if err != nil {
-		return err
-	}
-	if plan.Through <= 0 {
-		return nil
-	}
-	callCtx, cancel := context.WithTimeout(ctx, chatRoomMaintenanceCallTimeout)
-	defer cancel()
-	raw, err := h.LLM.GenerateText(callCtx, "", chatRoomSummaryPrompt, plan.Prompt)
-	if err != nil {
-		return err
-	}
-	output := cleanChatRoomSummaryOutput(raw)
-	if output == "" {
-		return errors.New("summary model returned empty output")
-	}
-	if cur, serr := h.Queries.GetChatRoomSummary(ctx, room.ID); serr == nil && cur.ThroughSequence >= plan.Through {
-		return nil
-	}
-	if _, err := h.Queries.UpsertChatRoomSummary(ctx, room.ID, output, plan.Through); err != nil {
-		return err
-	}
-	mgr := h.chatRoomMaintenance()
-	mgr.mu.Lock()
-	st := mgr.stateLocked(roomKey)
-	st.summaryFailures = 0
-	st.summaryBackoffUntil = time.Time{}
-	mgr.mu.Unlock()
-	h.publishChatRoom(protocol.EventChatRoomUpdated, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{"room_id": uuidToString(room.ID)})
-	slog.Info("chat room maintenance: rolling summary updated",
-		"room_id", roomKey, "through_sequence", plan.Through, "messages", plan.NumMessages)
-	return nil
 }
 
 const chatRoomSummaryPrompt = `You maintain the rolling summary of older messages in a group chat room.

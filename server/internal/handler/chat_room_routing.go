@@ -3,14 +3,11 @@ package handler
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"regexp"
 	"sort"
 	"strings"
-	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -35,11 +32,6 @@ const (
 	chatRoomRouteMessageTextLimit   = 500
 	chatRoomRouteContextAgentsLimit = 20
 )
-
-// chatRoomRouteLLMTimeout bounds the server-side lightweight routing call.
-// Routing is deliberately a single short upstream request: a slow or failed
-// model must fall back to the leader quickly instead of holding the message.
-var chatRoomRouteLLMTimeout = 5 * time.Second
 
 const chatRoomRoutingSystemPrompt = `You are the lightweight message router for a Multica group chat room.
 Follow the routing request exactly and return ONLY the strict JSON object it asks for.
@@ -474,30 +466,6 @@ func deterministicRoomKeywordTargets(infos []roomMemberInfo, room db.ChatRoom, m
 	return targets
 }
 
-func (h *Handler) roomHasActiveRouteTask(ctx context.Context, roomID pgtype.UUID) bool {
-	exists, err := h.Queries.HasActiveChatRoomTaskByKind(ctx, roomID, service.ChatRoomInternalKindRoute)
-	if err != nil {
-		slog.Warn("chat room route: active route lookup failed", "room_id", uuidToString(roomID), "error", err)
-		return true // conservative: avoid stacking a second hidden route on lookup errors
-	}
-	return exists
-}
-
-// roomLeaderSupportsRouting reports whether the leader runtime can execute the
-// hidden routing turn. Old runtimes (e.g. company 0.13.0) return false and
-// fall back to a normal visible leader reply without any extra wait.
-func (h *Handler) roomLeaderSupportsRouting(ctx context.Context, room db.ChatRoom) bool {
-	leader, err := h.Queries.GetAgent(ctx, room.LeadAgentID)
-	if err != nil || leader.ArchivedAt.Valid || !leader.RuntimeID.Valid {
-		return false
-	}
-	runtime, err := h.Queries.GetAgentRuntime(ctx, leader.RuntimeID)
-	if err != nil || runtime.Status != "online" {
-		return false
-	}
-	return runtimeSupportsChatRoomInternal(runtime.Metadata)
-}
-
 func isRoomCalloutBoundary(r rune) bool {
 	switch r {
 	case ' ', '\t', '\n', '\r', '，', ',', '。', '.', '!', '！', '?', '？', '、', ';', '；', ':', '：',
@@ -671,22 +639,12 @@ func (h *Handler) resolveRoomMessageRoute(
 		return roomMessageRoute{Mode: mode, Targets: keywordTargets}, nil
 	}
 	if info, ok := roomLeaderInfo(infos, room); ok {
+		// Only the workspace duty agent may run model-assisted routing. When
+		// it is unconfigured, disabled, offline, or unsupported, fall back to
+		// the room leader directly — never to a server-side LLM path.
 		if roomHasRoleMetadata(infos, room) {
-			// Duty-agent mode takes precedence when the workspace explicitly
-			// enabled it. A configured but offline/unsupported duty runtime
-			// falls straight back to the leader instead of silently using the
-			// server-side LLM path.
-			if duty, derr := h.resolveChatRoomDutyAgent(ctx, room.WorkspaceID); derr == nil && duty.Config.Enabled {
-				if duty.Available {
-					return roomMessageRoute{Mode: "duty_route"}, nil
-				}
-				return roomMessageRoute{Mode: "leader_fallback", Targets: []roomMemberInfo{info}}, nil
-			}
-			// Stage A rollback path: legacy server-side lightweight routing,
-			// independent of the leader runtime version, so 0.13.0 rooms still
-			// pick a member by topic/role.
-			if h.roomBackendRoutingEnabled() {
-				return roomMessageRoute{Mode: "backend_route"}, nil
+			if duty, derr := h.resolveChatRoomDutyAgent(ctx, room.WorkspaceID); derr == nil && duty.Config.Enabled && duty.Available {
+				return roomMessageRoute{Mode: "duty_route"}, nil
 			}
 		}
 		return roomMessageRoute{Mode: "leader_fallback", Targets: []roomMemberInfo{info}}, nil
@@ -706,214 +664,6 @@ func (h *Handler) roomLeaderFallbackRoute(ctx context.Context, room db.ChatRoom,
 		return roomMessageRoute{Mode: "leader_fallback", Targets: infos[:1]}
 	}
 	return roomMessageRoute{Mode: "leader_fallback"}
-}
-
-func (h *Handler) roomBackendRoutingEnabled() bool {
-	return h != nil && h.LLM != nil && h.LLM.Enabled()
-}
-
-// resolveBackendRoomRoute performs the lightweight, server-side routing call
-// for otherwise ambiguous unmentioned room messages. It never creates a
-// visible task, route task, or system notice on failure: every invalid or
-// failed outcome safely falls back to the leader.
-func (h *Handler) resolveBackendRoomRoute(
-	ctx context.Context,
-	room db.ChatRoom,
-	members []db.ChatRoomMember,
-	triggerMsg db.ChatRoomMessage,
-	content string,
-) roomMessageRoute {
-	infos := h.availableRoomMemberInfos(ctx, members)
-	fallback := func(reason string, err error) roomMessageRoute {
-		slog.Warn("chat room backend route: falling back to leader",
-			"room_id", uuidToString(room.ID), "reason", reason, "error", err)
-		if info, ok := roomLeaderInfo(infos, room); ok {
-			return roomMessageRoute{Mode: "leader_fallback", Targets: []roomMemberInfo{info}}
-		}
-		if len(infos) > 0 {
-			return roomMessageRoute{Mode: "leader_fallback", Targets: infos[:1]}
-		}
-		return roomMessageRoute{Mode: "leader_fallback"}
-	}
-	if !h.roomBackendRoutingEnabled() || len(infos) == 0 {
-		return fallback("llm_disabled", nil)
-	}
-	triggerMsg.Content = strings.TrimSpace(content)
-	prompt := h.buildRoomRoutingInstruction(ctx, room, infos, triggerMsg)
-	callCtx, cancel := context.WithTimeout(ctx, chatRoomRouteLLMTimeout)
-	defer cancel()
-	raw, err := h.LLM.GenerateJSON(callCtx, "", chatRoomRoutingSystemPrompt, prompt, 0.1, 400)
-	if err != nil {
-		return fallback("llm_error", err)
-	}
-	decision, err := parseBackendRoomRouteDecision(raw, infos, content)
-	if err != nil {
-		return fallback("invalid_output", err)
-	}
-	switch decision.Mode {
-	case "route_auto", "route_all":
-		if len(decision.Targets) == 0 {
-			return fallback("empty_targets", errors.New("route decision selected no members"))
-		}
-		return roomMessageRoute{Mode: decision.Mode, Targets: decision.Targets}
-	case "route_leader":
-		if info, ok := roomLeaderInfo(infos, room); ok {
-			return roomMessageRoute{Mode: "route_leader", Targets: []roomMemberInfo{info}}
-		}
-		return fallback("leader_missing", errors.New("leader not found"))
-	case "idle":
-		// Clear no-reply cases are handled deterministically before the LLM
-		// is called. If the model still says idle, never drop the message:
-		// hand it to the leader as a fallback.
-		return fallback("model_idle", errors.New("idle route decision fell back to leader"))
-	case "continue":
-		if owner, ok := roomLatestTaskOwner(ctx, h, room, infos); ok {
-			return roomMessageRoute{Mode: "continue", Targets: []roomMemberInfo{owner}}
-		}
-		return fallback("no_continue_owner", errors.New("no active owner for continue"))
-	default:
-		return fallback("unknown_mode", fmt.Errorf("unexpected route mode %q", decision.Mode))
-	}
-}
-
-type backendRoomRouteDecision struct {
-	Action string   `json:"action"`
-	Agents []string `json:"agents"`
-}
-
-type backendRoomRoute struct {
-	Mode    string
-	Targets []roomMemberInfo
-}
-
-// parseBackendRoomRouteDecision enforces a strict JSON object contract. Any
-// unknown field, malformed JSON, unknown/ambiguous member, non-empty agents
-// for a non-reply action, or an all broadcast without a group-address cue is
-// rejected so the caller falls back to the leader instead of guessing.
-func parseBackendRoomRouteDecision(raw string, infos []roomMemberInfo, content string) (backendRoomRoute, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
-		return backendRoomRoute{}, errors.New("route output is not a JSON object")
-	}
-	dec := json.NewDecoder(strings.NewReader(trimmed))
-	dec.DisallowUnknownFields()
-	var d backendRoomRouteDecision
-	if err := dec.Decode(&d); err != nil {
-		return backendRoomRoute{}, err
-	}
-	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		if err == nil {
-			return backendRoomRoute{}, errors.New("route output contains trailing JSON")
-		}
-		return backendRoomRoute{}, err
-	}
-	action := strings.ToLower(strings.TrimSpace(d.Action))
-	if action == "" || action != d.Action {
-		return backendRoomRoute{}, errors.New("route action missing or not normalized")
-	}
-	switch action {
-	case "reply":
-		if len(d.Agents) == 0 {
-			return backendRoomRoute{}, errors.New("reply action requires at least one member")
-		}
-		if len(d.Agents) > chatRoomRouteMaxTargets {
-			return backendRoomRoute{}, fmt.Errorf("reply action lists too many members: %d", len(d.Agents))
-		}
-		seen := map[string]bool{}
-		targets := make([]roomMemberInfo, 0, len(d.Agents))
-		for _, token := range d.Agents {
-			info, err := resolveRoomRouteAgentStrict(token, infos)
-			if err != nil {
-				return backendRoomRoute{}, err
-			}
-			id := uuidToString(info.Member.AgentID)
-			if seen[id] {
-				return backendRoomRoute{}, fmt.Errorf("duplicate member in route output: %s", token)
-			}
-			seen[id] = true
-			targets = append(targets, info)
-		}
-		return backendRoomRoute{Mode: "route_auto", Targets: targets}, nil
-	case "all":
-		if len(d.Agents) != 0 {
-			return backendRoomRoute{}, errors.New("all action must not list agents")
-		}
-		if !roomMessageAddressesGroup(content) {
-			return backendRoomRoute{}, errors.New("all action rejected without explicit group address")
-		}
-		return backendRoomRoute{Mode: "route_all", Targets: append([]roomMemberInfo(nil), infos...)}, nil
-	case "leader":
-		if len(d.Agents) != 0 {
-			return backendRoomRoute{}, errors.New("leader action must not list agents")
-		}
-		return backendRoomRoute{Mode: "route_leader"}, nil
-	case "idle":
-		// DAWE-87: greetings and casual chat must not be silently dropped.
-		// Only deterministic no-reply messages skip a task, and those never
-		// reach the model. An idle answer from the model is rejected so the
-		// caller falls back to the leader instead of doing nothing.
-		return backendRoomRoute{}, errors.New("idle action is not allowed; route greetings/casual chat to a member")
-	case "continue":
-		if len(d.Agents) != 0 {
-			return backendRoomRoute{}, errors.New("continue action must not list agents")
-		}
-		return backendRoomRoute{Mode: "continue"}, nil
-	default:
-		return backendRoomRoute{}, fmt.Errorf("unknown route action %q", d.Action)
-	}
-}
-
-func resolveRoomRouteAgentStrict(token string, infos []roomMemberInfo) (roomMemberInfo, error) {
-	trimmed := strings.TrimSpace(token)
-	trimmed = strings.TrimPrefix(trimmed, "@")
-	trimmed = strings.TrimSpace(trimmed)
-	if trimmed == "" {
-		return roomMemberInfo{}, errors.New("empty member token in route output")
-	}
-	lower := strings.ToLower(trimmed)
-	matches := map[string]roomMemberInfo{}
-	for _, info := range infos {
-		id := uuidToString(info.Member.AgentID)
-		if strings.ToLower(id) == lower {
-			matches[id] = info
-			continue
-		}
-		for _, name := range roomMemberNameCandidates(info.Agent) {
-			if strings.ToLower(strings.TrimSpace(name)) == lower {
-				matches[id] = info
-				break
-			}
-		}
-	}
-	if len(matches) == 0 {
-		return roomMemberInfo{}, fmt.Errorf("unknown room member %q", token)
-	}
-	if len(matches) > 1 {
-		return roomMemberInfo{}, fmt.Errorf("ambiguous room member %q", token)
-	}
-	for _, info := range matches {
-		return info, nil
-	}
-	return roomMemberInfo{}, fmt.Errorf("unknown room member %q", token)
-}
-
-var roomEnglishGroupCueRe = regexp.MustCompile(`\b(?:all|everyone|everybody|each\s+of\s+you)\b`)
-
-// roomMessageAddressesGroup is the server-side safety guard for model-chosen
-// all broadcasts. It only allows explicit group-address cues: Chinese group
-// words/phrases (never single-character "都"), and English whole words with
-// word boundaries (so "call"/"small"/"install" cannot match "all").
-func roomMessageAddressesGroup(content string) bool {
-	normalized := normalizeRoomCueText(content)
-	for _, cue := range []string{
-		"你们", "大家", "各位", "全体", "全员", "所有人", "每个人", "大伙", "诸位", "咱们", "一起",
-		"everyone", "everybody",
-	} {
-		if strings.Contains(normalized, cue) {
-			return true
-		}
-	}
-	return roomEnglishGroupCueRe.MatchString(strings.ToLower(content))
 }
 
 func roomTaskMetadata(autoRouted bool, routeMode string) []byte {
