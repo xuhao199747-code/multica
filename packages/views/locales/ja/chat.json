@@ -475,6 +475,8 @@
     "composer": {
       "mention_aria": "@メンション選択",
       "mention_empty": "一致するメンバーがいません",
+      "mention_all": "全員",
+      "mention_me": "自分",
       "input_aria": "グループチャットのメッセージ",
       "placeholder": "グループにメッセージ…",
       "send": "送信",

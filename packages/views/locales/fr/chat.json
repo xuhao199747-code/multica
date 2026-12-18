@@ -483,6 +483,8 @@
     "composer": {
       "mention_aria": "Sélecteur de mentions @",
       "mention_empty": "Aucun membre correspondant",
+      "mention_all": "Tout le monde",
+      "mention_me": "Moi",
       "input_aria": "Message de la discussion de groupe",
       "placeholder": "Écrivez au groupe…",
       "send": "Envoyer",
