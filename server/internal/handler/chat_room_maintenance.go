@@ -23,6 +23,16 @@ const (
 	// activity before background memory/summary upkeep runs. Rapid chat turns
 	// coalesce into one background pass after the room settles.
 	ChatRoomInternalQuietPeriod = 10 * time.Second
+	// ChatRoomMemoryReviewQuietPeriod decouples long-term memory review from
+	// the short 10s summary/routing quiet window: the room must stay quiet for
+	// at least 3 minutes before a review window can be considered.
+	ChatRoomMemoryReviewQuietPeriod = 3 * time.Minute
+	// ChatRoomMemoryReviewFallbackAge bounds how long a low-traffic room may
+	// wait for more unreviewed messages before a small batch is reviewed.
+	ChatRoomMemoryReviewFallbackAge = 15 * time.Minute
+	// ChatRoomMemoryReviewMinMessages is the minimum number of unreviewed
+	// visible messages needed to schedule a review before the fallback age.
+	ChatRoomMemoryReviewMinMessages = 8
 	// ChatRoomInternalFailureBackoffBase/Max bound silent retries after a
 	// failed duty-agent memory review / summary task.
 	ChatRoomInternalFailureBackoffBase = 2 * time.Minute
@@ -191,36 +201,45 @@ func (h *Handler) scheduleDutyChatRoomMaintenance(ctx context.Context, room db.C
 	memoryDue := room.NextSequence > room.MemoryReviewedThrough
 	if memoryDue && !dutyMaintenanceBlocked(recent, service.ChatRoomInternalKindMemoryReview, now) {
 		fromThrough := room.MemoryReviewedThrough
-		systemPrompt, userPrompt, snapshotThrough, hasVisible, berr := h.buildChatRoomMemoryReviewPrompt(ctx, room, fromThrough)
-		if berr != nil {
-			slog.Warn("chat room duty maintenance: build memory review prompt failed", "room_id", roomKey, "error", berr)
-		} else if !hasVisible {
-			// System-only churn (route hints etc.) needs no model call.
-			if uerr := h.Queries.UpdateChatRoomMemoryReviewedThrough(ctx, room.ID, snapshotThrough); uerr != nil {
-				slog.Warn("chat room duty maintenance: advance empty memory cursor failed", "room_id", roomKey, "error", uerr)
-			}
+		// Memory review runs on its own calmer cadence: the room must have no
+		// visible activity for at least 3 minutes, plus either a batch of 8
+		// unreviewed visible messages or an oldest unreviewed message waiting
+		// 15 minutes (low-traffic fallback). This prevents 30s-style turns from
+		// turning half a discussion into a "conclusion".
+		if !h.chatRoomMemoryReviewScheduleDue(ctx, room, lastActivity, now) {
+			// Skip this tick; summary scheduling below still runs.
 		} else {
-			meta, _ := json.Marshal(map[string]any{
-				"snapshot_through": snapshotThrough,
-				"from_through":     fromThrough,
-				"duty_agent_id":    uuidToString(duty.Agent.ID),
-			})
-			rt, created, cerr := h.Queries.CreateChatRoomInternalTaskIfAbsent(ctx, db.CreateChatRoomTaskParams{
-				ID:             dbid.NewV7(),
-				RoomID:         room.ID,
-				OwnerAgentID:   duty.Agent.ID,
-				Kind:           service.ChatRoomInternalKindMemoryReview,
-				Instruction:    systemPrompt + "\n\n" + userPrompt,
-				ExpectedResult: "Return ONLY the memory operations JSON object requested above.",
-				Metadata:       meta,
-			})
-			if cerr != nil {
-				slog.Warn("chat room duty maintenance: create memory review task failed", "room_id", roomKey, "error", cerr)
-			} else if created {
-				if _, eerr := h.enqueueRoomTask(ctx, room, rt); eerr != nil {
-					slog.Warn("chat room duty maintenance: enqueue memory review task failed", "room_id", roomKey, "room_task_id", uuidToString(rt.ID), "error", eerr)
-				} else {
-					started = true
+			systemPrompt, userPrompt, snapshotThrough, hasVisible, berr := h.buildChatRoomMemoryReviewPrompt(ctx, room, fromThrough)
+			if berr != nil {
+				slog.Warn("chat room duty maintenance: build memory review prompt failed", "room_id", roomKey, "error", berr)
+			} else if !hasVisible {
+				// System-only churn (route hints etc.) needs no model call.
+				if uerr := h.Queries.UpdateChatRoomMemoryReviewedThrough(ctx, room.ID, snapshotThrough); uerr != nil {
+					slog.Warn("chat room duty maintenance: advance empty memory cursor failed", "room_id", roomKey, "error", uerr)
+				}
+			} else {
+				meta, _ := json.Marshal(map[string]any{
+					"snapshot_through": snapshotThrough,
+					"from_through":     fromThrough,
+					"duty_agent_id":    uuidToString(duty.Agent.ID),
+				})
+				rt, created, cerr := h.Queries.CreateChatRoomInternalTaskIfAbsent(ctx, db.CreateChatRoomTaskParams{
+					ID:             dbid.NewV7(),
+					RoomID:         room.ID,
+					OwnerAgentID:   duty.Agent.ID,
+					Kind:           service.ChatRoomInternalKindMemoryReview,
+					Instruction:    systemPrompt + "\n\n" + userPrompt,
+					ExpectedResult: "Return ONLY the memory operations JSON object requested above.",
+					Metadata:       meta,
+				})
+				if cerr != nil {
+					slog.Warn("chat room duty maintenance: create memory review task failed", "room_id", roomKey, "error", cerr)
+				} else if created {
+					if _, eerr := h.enqueueRoomTask(ctx, room, rt); eerr != nil {
+						slog.Warn("chat room duty maintenance: enqueue memory review task failed", "room_id", roomKey, "room_task_id", uuidToString(rt.ID), "error", eerr)
+					} else {
+						started = true
+					}
 				}
 			}
 		}
@@ -257,25 +276,54 @@ func (h *Handler) scheduleDutyChatRoomMaintenance(ctx context.Context, room db.C
 	return started
 }
 
+// chatRoomMemoryReviewScheduleDue reports whether the unreviewed visible
+// messages after the room's memory cursor form a due review window. It requires
+// a quiet room (>= 3 minutes since last visible activity) AND either at least 8
+// unreviewed visible messages or an oldest unreviewed message aged >= 15
+// minutes. System-only churn advances the cursor without any model call.
+func (h *Handler) chatRoomMemoryReviewScheduleDue(ctx context.Context, room db.ChatRoom, lastActivity, now time.Time) bool {
+	if now.Sub(lastActivity) < ChatRoomMemoryReviewQuietPeriod {
+		return false
+	}
+	msgs, err := h.Queries.ListVisibleChatRoomMessagesAfter(ctx, room.ID, room.MemoryReviewedThrough, chatRoomMemoryReviewHistoryLimit)
+	if err != nil {
+		return false
+	}
+	if len(msgs) == 0 {
+		// No visible messages since the cursor: advance past system-only churn
+		// so the room does not stay "due" forever.
+		if room.NextSequence > room.MemoryReviewedThrough {
+			if uerr := h.Queries.UpdateChatRoomMemoryReviewedThrough(ctx, room.ID, room.NextSequence); uerr != nil {
+				slog.Warn("chat room duty maintenance: advance empty memory cursor failed", "room_id", uuidToString(room.ID), "error", uerr)
+			}
+		}
+		return false
+	}
+	if len(msgs) >= ChatRoomMemoryReviewMinMessages {
+		return true
+	}
+	if !msgs[0].CreatedAt.Valid {
+		return false
+	}
+	return now.Sub(msgs[0].CreatedAt.Time) >= ChatRoomMemoryReviewFallbackAge
+}
+
 // buildChatRoomMemoryReviewPrompt builds the system/user prompts and snapshot
 // cursor used by the duty-agent hidden task path. hasVisible is false when only system messages arrived since
 // fromThrough, which lets callers advance the cursor without any model call.
 func (h *Handler) buildChatRoomMemoryReviewPrompt(ctx context.Context, room db.ChatRoom, fromThrough int64) (systemPrompt, userPrompt string, snapshotThrough int64, hasVisible bool, err error) {
 	snapshotThrough = room.NextSequence
-	msgs, err := h.Queries.ListChatRoomMessagesRecent(ctx, room.ID, chatRoomMemoryReviewHistoryLimit)
+	// Only send the unreviewed visible window after the persisted cursor, so
+	// already-reviewed content is never re-fed and missed messages stay for the
+	// next review if the window exceeds the 120-message batch limit.
+	msgs, err := h.Queries.ListVisibleChatRoomMessagesAfter(ctx, room.ID, fromThrough, chatRoomMemoryReviewHistoryLimit)
 	if err != nil {
 		return "", "", snapshotThrough, false, err
 	}
-	visibleAfter := false
-	for _, m := range msgs {
-		if m.Sequence > fromThrough && isVisibleRoomMaintenanceMessage(m) {
-			visibleAfter = true
-			break
-		}
-	}
-	if !visibleAfter {
+	if len(msgs) == 0 {
 		return chatRoomMemoryReviewPrompt, "", snapshotThrough, false, nil
 	}
+	snapshotThrough = msgs[len(msgs)-1].Sequence
 	memories, err := h.Queries.ListChatRoomMemories(ctx, room.ID)
 	if err != nil {
 		return "", "", snapshotThrough, false, err

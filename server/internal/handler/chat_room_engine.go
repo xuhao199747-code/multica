@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
@@ -1007,15 +1010,26 @@ func (h *Handler) populateChatRoomClaim(ctx context.Context, task *db.AgentTaskQ
 const chatRoomMemoryReviewPrompt = `You maintain the shared long-term memory of a group chat room for a team of agents and one human owner.
 Read the room messages and the current memory list, then return ONLY a JSON object with operations:
 {"add":[{"text":"..."}],"update":[{"id":"...","text":"..."}],"forget":[{"id":"..."}]}
+
+What to remember (durable, reusable facts that will still be true next week):
+- stable preferences of the owner/members, identity information, long-term agreements;
+- stable project/environment/business facts, rules that were explicitly confirmed and remain valid long-term.
+
+What NOT to remember (never store any of these):
+- plan rejections, rollbacks, "go back to the original implementation", refactors or design decisions made during a discussion;
+- discussion process, temporary opinions, half-finished conclusions, "we are just talking about it";
+- task progress, "started work", implementation status, code/typecheck/build/test/CI pass or fail, release/merge/deploy status;
+- meeting process, greetings, thanks, one-off details, links or ephemeral log lines;
+- third-person judgmental log tone such as "The owner rejected ..." — memory is not a work log or decision log.
+
 Rules:
-- Keep only durable facts that stay true across conversations: owner preferences, stable facts, project/environment info, plans that will still matter later.
-- Do NOT store task progress, work logs, step-by-step procedures, temporary todos, or chatter.
-- One fact per memory, declarative sentence, never an instruction.
-- Prefer updating/merging an existing memory over adding a duplicate; forget outdated or wrong memories.
+- If unsure, return an empty operation set. Most conversations must return {"add":[],"update":[],"forget":[]}.
+- One fact per memory, short declarative sentence, never an instruction or command.
+- Prefer updating/merging an existing automatic memory over adding a near-duplicate; if the same topic changed, update or forget the old automatic memory so contradictory entries never coexist.
 - Only memories with "origin": "automatic" and "protected": false may be updated or forgotten.
-- NEVER update or forget memories with "origin": "manual" or "protected": true (human-authored/edited). Those human memories are always "layer": "essential"; only add if genuinely new.
-- Memory layers ("essential" = always injected, "searchable" = injected only when relevant) are assigned deterministically by the server from the byte budget; do not try to change layers.
-- Most conversations need no change: return empty arrays.
+- NEVER update or forget memories with "origin": "manual" or "protected": true (human-authored/edited). Those human memories are authoritative; if an automatic memory duplicates one, forget the automatic memory instead of adding another.
+- Layers are assigned deterministically by the server: human/manual memories are "essential", automatic memories are "searchable". Do not try to change layers.
+- Plan discussion details belong to the room history/rolling summary, never to long-term memory.
 Return strict JSON only; no markdown fences.`
 
 type chatRoomMemoryOps struct {
@@ -1047,72 +1061,354 @@ func parseChatRoomMemoryOps(raw string) (chatRoomMemoryOps, error) {
 	return ops, err
 }
 
+// ---- Memory text normalization, near-duplicate detection and ephemeral guard ----
+
+var chatRoomMemoryEphemeralPatterns = []*regexp.Regexp{
+	// Plan rejection / rollback / refactor decisions are discussion history.
+	regexp.MustCompile(`否决|退回.{0,6}(原实现|原版|原方案|旧实现|旧版)|回退到原实现|回滚到原实现|推翻.{0,12}(方案|实现|设计)|放弃.{0,12}(方案|实现|设计)`),
+	// Ongoing discussion / temporary opinions.
+	regexp.MustCompile(`(只是|只是还在|还在|仍在|正在|目前|刚刚).{0,8}(讨论|商量|评估|权衡|看方案)|讨论中|讨论过程|初步意见|临时意见|还在聊`),
+	// Task progress, implementation/release status and verification results.
+	regexp.MustCompile(`开工|开始吧|开始做|开始实现|开始开发|已开始|正在实现|正在开发|正在处理|已完成|已做完|已上线|已发布|已合并|已提交|已修复|已部署|进行中|任务进度|当前进度|实现状态|代码已ok|代码通过|类型检查|type\s*check|typecheck|(编译|构建|测试|单测|ci|lint|检查).{0,8}(通过|失败|跑通|报了|报错|绿了|红了)|跑通了|绿了`),
+	// Meeting process.
+	regexp.MustCompile(`会议中|会议过程|会上决定|讨论会上|开着会`),
+}
+
+// chatRoomMemoryTextLooksEphemeral is a conservative server-side backstop for
+// automatic add/update operations. It catches obvious event/discussion/task
+// progress logs even if the model ignores the prompt. Human manual/protected
+// memories never pass through this filter.
+func chatRoomMemoryTextLooksEphemeral(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if lower == "" {
+		return true
+	}
+	for _, re := range chatRoomMemoryEphemeralPatterns {
+		if re.MatchString(lower) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeChatRoomMemoryText(text string) string {
+	var b strings.Builder
+	lastSpace := true
+	for _, r := range text {
+		if r == 0x3000 {
+			r = ' '
+		} else if r >= 0xFF01 && r <= 0xFF5E {
+			r -= 0xFEE0
+		}
+		r = unicode.ToLower(r)
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+			lastSpace = false
+			continue
+		}
+		// Punctuation/whitespace separates tokens (important for English
+		// words) but collapses to one space and never leads/trails.
+		if !lastSpace && b.Len() > 0 {
+			b.WriteByte(' ')
+			lastSpace = true
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func chatRoomMemoryTokens(normalized string) map[string]struct{} {
+	tokens := map[string]struct{}{}
+	runes := []rune(normalized)
+	for i := 0; i < len(runes); {
+		r := runes[i]
+		if r <= 127 && unicode.IsLetter(r) || r <= 127 && unicode.IsDigit(r) {
+			j := i
+			for j < len(runes) && runes[j] <= 127 && (unicode.IsLetter(runes[j]) || unicode.IsDigit(runes[j])) {
+				j++
+			}
+			if j-i >= 2 {
+				tokens["a:"+string(runes[i:j])] = struct{}{}
+			}
+			i = j
+			continue
+		}
+		if r > 127 && unicode.IsLetter(r) {
+			j := i
+			for j < len(runes) && runes[j] > 127 && unicode.IsLetter(runes[j]) {
+				j++
+			}
+			if j-i >= 2 {
+				for k := i; k+1 < j; k++ {
+					tokens["h:"+string(runes[k:k+2])] = struct{}{}
+				}
+			} else {
+				tokens["s:"+string(runes[i:j])] = struct{}{}
+			}
+			i = j
+			continue
+		}
+		i++
+	}
+	return tokens
+}
+
+// chatRoomMemoryTextsNear reports whether two memory texts describe the same
+// fact closely enough to merge. It normalizes full/half width, case and
+// punctuation, then compares character-bigram/word-token Dice similarity.
+// The 0.75 threshold merges near-identical phrasings while keeping distinct
+// facts that merely share a subject prefix separate.
+func chatRoomMemoryTextsNear(a, b string) bool {
+	na, nb := normalizeChatRoomMemoryText(a), normalizeChatRoomMemoryText(b)
+	if na == "" || nb == "" {
+		return false
+	}
+	if na == nb || strings.ReplaceAll(na, " ", "") == strings.ReplaceAll(nb, " ", "") {
+		return true
+	}
+	ta, tb := chatRoomMemoryTokens(na), chatRoomMemoryTokens(nb)
+	if len(ta) == 0 || len(tb) == 0 {
+		return false
+	}
+	inter := 0
+	for tok := range ta {
+		if _, ok := tb[tok]; ok {
+			inter++
+		}
+	}
+	// Dice >= 0.75 in integer form.
+	return 2*inter*100 >= 75*(len(ta)+len(tb))
+}
+
+func chatRoomMemoryIsHuman(m db.ChatRoomMemory) bool {
+	return m.Origin == "manual" || m.Protected
+}
+
+func chatRoomMemoryTextMoreComplete(candidate, current string) bool {
+	return utf8.RuneCountInString(strings.TrimSpace(candidate)) > utf8.RuneCountInString(strings.TrimSpace(current))
+}
+
 // applyChatRoomMemoryOps applies review operations while honoring the manual
-// protection invariant: protected rows can never be updated or deleted by the
-// automatic pass.
+// protection invariant: manual/protected rows can never be updated or deleted
+// by the automatic pass. It also enforces near-duplicate merging and removes
+// redundant automatic memories that duplicate a human-owned memory.
 func (h *Handler) applyChatRoomMemoryOps(ctx context.Context, roomID pgtype.UUID, ops chatRoomMemoryOps) (added, updated, forgotten int, err error) {
 	memories, lerr := h.Queries.ListChatRoomMemories(ctx, roomID)
 	if lerr != nil {
 		return 0, 0, 0, lerr
 	}
-	byID := map[string]db.ChatRoomMemory{}
-	count := len(memories)
+	live := make([]db.ChatRoomMemory, 0, len(memories))
+	byID := map[string]int{}
 	for _, m := range memories {
-		byID[uuidToString(m.ID)] = m
+		byID[uuidToString(m.ID)] = len(live)
+		live = append(live, m)
 	}
+	removeLive := func(id string) {
+		idx, ok := byID[id]
+		if !ok {
+			return
+		}
+		live[idx].ID = pgtype.UUID{} // tombstone; filtered below
+		delete(byID, id)
+	}
+	activeMemories := func() []db.ChatRoomMemory {
+		out := make([]db.ChatRoomMemory, 0, len(live))
+		for _, m := range live {
+			if m.ID.Valid {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+
 	for _, op := range ops.Update {
-		m, ok := byID[op.ID]
+		m, ok := findChatRoomMemoryByID(live, op.ID)
 		if !ok || m.Protected || m.Origin != "automatic" {
 			continue
 		}
 		text := strings.TrimSpace(op.Text)
-		if text == "" || len([]rune(text)) > chatRoomMaxMemoryChars {
+		if text == "" || utf8.RuneCountInString(text) > chatRoomMaxMemoryChars || chatRoomMemoryTextLooksEphemeral(text) {
 			continue
 		}
-		if _, uerr := h.Queries.UpdateChatRoomMemoryAutomatic(ctx, m.ID, roomID, text); uerr == nil {
-			updated++
+		// Never shift an automatic memory into a duplicate of a human memory.
+		nearHuman := false
+		for _, other := range activeMemories() {
+			if uuidToString(other.ID) == op.ID {
+				continue
+			}
+			if chatRoomMemoryIsHuman(other) && chatRoomMemoryTextsNear(text, other.Text) {
+				nearHuman = true
+				break
+			}
 		}
+		if nearHuman {
+			continue
+		}
+		updatedRow, uerr := h.Queries.UpdateChatRoomMemoryAutomatic(ctx, m.ID, roomID, text)
+		if uerr != nil {
+			continue
+		}
+		idx := byID[op.ID]
+		live[idx] = updatedRow
+		updated++
 	}
 	for _, op := range ops.Forget {
-		m, ok := byID[op.ID]
-		if !ok || m.Protected || m.Origin != "automatic" {
+		idx, ok := byID[op.ID]
+		if !ok {
+			continue
+		}
+		m := live[idx]
+		if m.Protected || m.Origin != "automatic" {
 			continue
 		}
 		if derr := h.Queries.DeleteChatRoomMemoryAutomatic(ctx, m.ID, roomID); derr == nil {
 			forgotten++
-			count--
+			removeLive(op.ID)
 		}
 	}
 	for _, op := range ops.Add {
 		text := strings.TrimSpace(op.Text)
-		if text == "" || len([]rune(text)) > chatRoomMaxMemoryChars || count >= chatRoomMaxMemories {
+		if text == "" || utf8.RuneCountInString(text) > chatRoomMaxMemoryChars || chatRoomMemoryTextLooksEphemeral(text) {
 			continue
 		}
-		duplicate := false
-		for _, m := range memories {
-			if strings.EqualFold(strings.TrimSpace(m.Text), text) {
-				duplicate = true
+		nearHuman := false
+		var nearAuto *db.ChatRoomMemory
+		for _, m := range activeMemories() {
+			if !chatRoomMemoryTextsNear(text, m.Text) {
+				continue
+			}
+			if chatRoomMemoryIsHuman(m) {
+				nearHuman = true
 				break
 			}
+			if m.Origin == "automatic" && nearAuto == nil {
+				copy := m
+				nearAuto = &copy
+			}
 		}
-		if duplicate {
+		if nearHuman {
 			continue
 		}
-		if _, cerr := h.Queries.CreateChatRoomMemory(ctx, db.CreateChatRoomMemoryParams{
+		if nearAuto != nil {
+			// Merge into the existing automatic memory instead of adding a
+			// second near-duplicate. Keep the more complete text; if they are
+			// comparable, the stored row stays authoritative.
+			if chatRoomMemoryTextMoreComplete(text, nearAuto.Text) {
+				if updatedRow, uerr := h.Queries.UpdateChatRoomMemoryAutomatic(ctx, nearAuto.ID, roomID, text); uerr == nil {
+					idx := byID[uuidToString(nearAuto.ID)]
+					live[idx] = updatedRow
+					updated++
+				}
+			}
+			continue
+		}
+		if len(activeMemories()) >= chatRoomMaxMemories {
+			continue
+		}
+		created, cerr := h.Queries.CreateChatRoomMemory(ctx, db.CreateChatRoomMemoryParams{
 			ID: dbid.NewV7(), RoomID: roomID, Text: text, Origin: "automatic", Protected: false,
-			Layer: chatRoomMemoryLayerEssential,
-		}); cerr == nil {
+			Layer: chatRoomMemoryLayerSearchable,
+		})
+		if cerr == nil {
 			added++
-			count++
+			byID[uuidToString(created.ID)] = len(live)
+			live = append(live, created)
 		}
 	}
-	// Layer assignment is deterministic by budget after any content change;
-	// this never alters manual/protected memories other than keeping them in
-	// essential.
+	// Write the near-duplicate cleanup back to storage: remove automatic rows
+	// duplicating a human memory, then collapse automatic near-duplicate
+	// clusters into one canonical row (most complete, then newest).
+	dedupUpdated, dedupForgotten, derr := h.dedupeChatRoomMemories(ctx, roomID)
+	if derr != nil {
+		return added, updated, forgotten, derr
+	}
+	updated += dedupUpdated
+	forgotten += dedupForgotten
+	// Reclassify enforces manual/protected essential + automatic searchable.
 	if _, layerChanged, rerr := h.reclassifyChatRoomMemoryLayers(ctx, roomID); rerr == nil {
 		updated += layerChanged
 	}
 	return added, updated, forgotten, nil
+}
+
+func findChatRoomMemoryByID(live []db.ChatRoomMemory, id string) (db.ChatRoomMemory, bool) {
+	for _, m := range live {
+		if m.ID.Valid && uuidToString(m.ID) == id {
+			return m, true
+		}
+	}
+	return db.ChatRoomMemory{}, false
+}
+
+func chatRoomMemoryNewer(a, b db.ChatRoomMemory) bool {
+	at := memorySortTime(a.UpdatedAt, a.CreatedAt)
+	bt := memorySortTime(b.UpdatedAt, b.CreatedAt)
+	if !at.Equal(bt) {
+		return at.After(bt)
+	}
+	return uuidToString(a.ID) > uuidToString(b.ID)
+}
+
+func (h *Handler) dedupeChatRoomMemories(ctx context.Context, roomID pgtype.UUID) (updated, forgotten int, err error) {
+	memories, lerr := h.Queries.ListChatRoomMemories(ctx, roomID)
+	if lerr != nil {
+		return 0, 0, lerr
+	}
+	humans := make([]db.ChatRoomMemory, 0, len(memories))
+	autos := make([]db.ChatRoomMemory, 0, len(memories))
+	for _, m := range memories {
+		if chatRoomMemoryIsHuman(m) {
+			humans = append(humans, m)
+			continue
+		}
+		if m.Origin == "automatic" {
+			autos = append(autos, m)
+		}
+	}
+	kept := make([]db.ChatRoomMemory, 0, len(autos))
+	for _, m := range autos {
+		nearHuman := false
+		for _, hmem := range humans {
+			if chatRoomMemoryTextsNear(m.Text, hmem.Text) {
+				nearHuman = true
+				break
+			}
+		}
+		if nearHuman {
+			if derr := h.Queries.DeleteChatRoomMemoryAutomatic(ctx, m.ID, roomID); derr == nil {
+				forgotten++
+			}
+			continue
+		}
+		merged := false
+		for i := range kept {
+			if !chatRoomMemoryTextsNear(m.Text, kept[i].Text) {
+				continue
+			}
+			// Keep one canonical row. Prefer the more complete text; on equal
+			// length prefer the newer row. Either way the losing row is deleted.
+			keepCurrent := chatRoomMemoryTextMoreComplete(m.Text, kept[i].Text) ||
+				(!chatRoomMemoryTextMoreComplete(kept[i].Text, m.Text) && chatRoomMemoryNewer(m, kept[i]))
+			if keepCurrent {
+				if updatedRow, uerr := h.Queries.UpdateChatRoomMemoryAutomatic(ctx, kept[i].ID, roomID, m.Text); uerr == nil {
+					kept[i] = updatedRow
+					updated++
+				}
+				if derr := h.Queries.DeleteChatRoomMemoryAutomatic(ctx, m.ID, roomID); derr == nil {
+					forgotten++
+				}
+			} else {
+				if derr := h.Queries.DeleteChatRoomMemoryAutomatic(ctx, m.ID, roomID); derr == nil {
+					forgotten++
+				}
+			}
+			merged = true
+			break
+		}
+		if !merged {
+			kept = append(kept, m)
+		}
+	}
+	return updated, forgotten, nil
 }
 
 func chatRoomTaskMetadataInt64(meta []byte, key string) int64 {
@@ -1654,7 +1950,7 @@ func (h *Handler) AgentRoomRemember(w http.ResponseWriter, r *http.Request) {
 	}
 	created, err := h.Queries.CreateChatRoomMemory(r.Context(), db.CreateChatRoomMemoryParams{
 		ID: dbid.NewV7(), RoomID: scope.Room.ID, Text: text, Origin: "automatic", Protected: false,
-		Layer: chatRoomMemoryLayerEssential, SourceTurnID: scope.Task.ID,
+		Layer: chatRoomMemoryLayerSearchable, SourceTurnID: scope.Task.ID,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to write memory")
