@@ -313,6 +313,10 @@ func (h *Handler) CreateSquad(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "leader must be a valid agent in this workspace")
 		return
 	}
+	if h.agentIsDuty(r.Context(), leaderAgent.ID) {
+		writeError(w, http.StatusBadRequest, "duty agent cannot be a squad leader")
+		return
+	}
 	// A non-admin creator may only lead their squad with an agent they can
 	// @-trigger; admins may wire any workspace agent (MUL-4223).
 	if !h.memberCanWireAgent(r, member, leaderAgent, workspaceID) {
@@ -475,6 +479,10 @@ func (h *Handler) UpdateSquad(w http.ResponseWriter, r *http.Request) {
 		})
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "leader must be a valid agent in this workspace")
+			return
+		}
+		if h.agentIsDuty(r.Context(), newLeader.ID) {
+			writeError(w, http.StatusBadRequest, "duty agent cannot be a squad leader")
 			return
 		}
 		// A non-admin creator may only promote an agent they can @-trigger.
@@ -915,6 +923,10 @@ func (h *Handler) AddSquadMember(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "you can only add an agent you have access to")
 			return
 		}
+		if req.Role == "leader" && h.agentIsDuty(r.Context(), agent.ID) {
+			writeError(w, http.StatusBadRequest, "duty agent cannot be a squad leader")
+			return
+		}
 		sm, err = h.Queries.AddSquadMember(r.Context(), params)
 	} else {
 		sm, err = h.addHumanSquadMember(r.Context(), wsUUID, params)
@@ -1057,6 +1069,10 @@ func (h *Handler) UpdateSquadMemberRole(w http.ResponseWriter, r *http.Request) 
 
 	memberUUID, ok := parseUUIDOrBadRequest(w, req.MemberID, "member_id")
 	if !ok {
+		return
+	}
+	if req.MemberType == "agent" && req.Role == "leader" && h.agentIsDuty(r.Context(), memberUUID) {
+		writeError(w, http.StatusBadRequest, "duty agent cannot be a squad leader")
 		return
 	}
 
@@ -1417,7 +1433,7 @@ func (h *Handler) ListSquadBriefs(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		agent, err := h.Queries.GetAgent(r.Context(), m.MemberID)
-		if err != nil || agent.ArchivedAt.Valid {
+		if err != nil || agent.ArchivedAt.Valid || h.agentIsDuty(r.Context(), agent.ID) {
 			continue
 		}
 		resp.Briefs = append(resp.Briefs, SquadBriefResponse{

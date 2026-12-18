@@ -169,6 +169,16 @@ func writeContextFilesTracked(workDir, provider string, ctx TaskContextForEnv, m
 	if err := writeTaskContextMarker(workDir, ctx, manifest); err != nil {
 		return nil, err
 	}
+	if ctx.InternalDuty {
+		// Hidden duty tasks never receive skills or project resources. For
+		// OpenCode, deny every tool through the project-level config.
+		if provider == "opencode" {
+			if err := writeInternalDutyOpenCodeConfig(workDir, manifest); err != nil {
+				return nil, err
+			}
+		}
+		return nil, nil
+	}
 
 	preparedSkillNames := resolveSkillSlugs(ctx.AgentSkills)
 	if len(ctx.AgentSkills) > 0 {

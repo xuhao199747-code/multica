@@ -66,9 +66,18 @@ func (s *TaskService) EnqueueChatRoomTask(
 	roomTask db.ChatRoomTask,
 	initiatorUserID pgtype.UUID,
 ) (db.AgentTaskQueue, error) {
+	internal := IsInternalChatRoomKind(roomTask.Kind)
 	prepared, err := s.PrepareChatTaskEnqueue(ctx, roomTask.OwnerAgentID, initiatorUserID)
 	if err != nil {
 		return db.AgentTaskQueue{}, err
+	}
+	if !internal && s.agentIsDuty(ctx, roomTask.OwnerAgentID) {
+		return db.AgentTaskQueue{}, ErrDutyAgentOrdinaryTask
+	}
+	if internal {
+		// Hidden duty tasks never receive per-run MCP/connected-app overlays.
+		prepared.runtimeOverlay.Overlay = nil
+		prepared.runtimeOverlay.ConnectedApps = nil
 	}
 	if s.TxStarter == nil {
 		return db.AgentTaskQueue{}, errors.New("chat room task enqueue: transaction starter is required")
@@ -87,11 +96,13 @@ func (s *TaskService) EnqueueChatRoomTask(
 	if agent.ArchivedAt.Valid {
 		return db.AgentTaskQueue{}, ErrChatTaskAgentArchived
 	}
+	if !internal && s.agentIsDuty(ctx, agent.ID) {
+		return db.AgentTaskQueue{}, ErrDutyAgentOrdinaryTask
+	}
 	if !agent.RuntimeID.Valid {
 		return db.AgentTaskQueue{}, ErrChatTaskAgentNoRuntime
 	}
 
-	internal := IsInternalChatRoomKind(roomTask.Kind)
 	taskContextMap := map[string]string{"chat_room_id": util.UUIDToString(room.ID)}
 	if internal {
 		taskContextMap["internal_kind"] = roomTask.Kind

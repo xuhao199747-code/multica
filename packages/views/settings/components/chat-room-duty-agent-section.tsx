@@ -199,6 +199,11 @@ export function ChatRoomDutyAgentSection({ canManage }: { canManage: boolean }) 
           }
         >
           <div className="flex flex-wrap items-center justify-end gap-2">
+            {status?.is_duty_agent ? (
+              <Badge variant="outline">
+                {t(($) => $.workspace.chat_room_duty_agent_label)}
+              </Badge>
+            ) : null}
             {status?.runtime_id ? (
               <Badge variant="secondary">
                 {status.runtime_name || status.runtime_id}

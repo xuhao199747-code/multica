@@ -440,7 +440,7 @@ export function ChatRoomView({
     [activeTasks, persistedTaskIds, persistedMessageIds],
   );
   const availableToAdd = agents.filter(
-    (a) => !a.archived_at && !memberById.has(a.id),
+    (a) => !a.archived_at && !a.is_duty_agent && !memberById.has(a.id),
   );
   const linkedProject = projects.find((p) => p.id === room?.project_id);
 
@@ -469,6 +469,7 @@ export function ChatRoomView({
     }
     for (const member of ordered) {
       if (member.archived) continue;
+      if (agentById.get(member.agent_id)?.is_duty_agent) continue;
       const isLeader =
         member.role === "leader" || member.agent_id === room?.lead_agent_id;
       const name = (

@@ -20,7 +20,7 @@ func TestAgentTaskHistoryIndexMigrationAndPagePlans(t *testing.T) {
 		`CREATE TABLE agent_task_queue (
     id UUID PRIMARY KEY, agent_id UUID NOT NULL, created_at TIMESTAMPTZ NOT NULL,
     status TEXT NOT NULL, escalation_for_task_id UUID, started_at TIMESTAMPTZ,
-    result TEXT
+    context JSONB, result TEXT
   )`,
 		`INSERT INTO agent_task_queue (id, agent_id, created_at, status, result)
    SELECT md5('task-' || n)::uuid, md5('agent')::uuid,

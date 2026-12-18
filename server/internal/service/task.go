@@ -39,6 +39,18 @@ import (
 	"github.com/multica-ai/multica/server/pkg/taskfailure"
 )
 
+// ErrDutyAgentOrdinaryTask is returned when any ordinary (non-hidden-duty)
+// task tries to run on an agent marked as a platform duty agent.
+var ErrDutyAgentOrdinaryTask = errors.New("duty agent only accepts hidden chat-room duty tasks")
+
+func (s *TaskService) agentIsDuty(ctx context.Context, agentID pgtype.UUID) bool {
+	if s == nil || s.Queries == nil || !agentID.Valid {
+		return false
+	}
+	duty, err := s.Queries.AgentIsDuty(ctx, agentID)
+	return err == nil && duty
+}
+
 type TaskService struct {
 	// RecordMemberActivity enables the member_delegation_day ledger, which
 	// only feeds self-host telemetry. Off unless the server enables telemetry
@@ -1435,6 +1447,9 @@ func (s *TaskService) enqueueIssueTaskWithCommentPlan(ctx context.Context, issue
 		slog.Debug("task enqueue skipped: agent is archived", "issue_id", util.UUIDToString(issue.ID), "agent_id", util.UUIDToString(agent.ID))
 		return db.AgentTaskQueue{}, fmt.Errorf("agent is archived")
 	}
+	if s.agentIsDuty(ctx, agent.ID) {
+		return db.AgentTaskQueue{}, ErrDutyAgentOrdinaryTask
+	}
 	if !agent.RuntimeID.Valid {
 		slog.Error("task enqueue failed", "issue_id", util.UUIDToString(issue.ID), "error", "agent has no runtime")
 		return db.AgentTaskQueue{}, fmt.Errorf("agent has no runtime")
@@ -1643,6 +1658,9 @@ func (s *TaskService) enqueueMentionTaskWithCommentPlan(ctx context.Context, iss
 		slog.Debug("mention task enqueue skipped: agent is archived", "issue_id", util.UUIDToString(issue.ID), "agent_id", util.UUIDToString(agentID))
 		return db.AgentTaskQueue{}, fmt.Errorf("agent is archived")
 	}
+	if s.agentIsDuty(ctx, agent.ID) {
+		return db.AgentTaskQueue{}, ErrDutyAgentOrdinaryTask
+	}
 	if !agent.RuntimeID.Valid {
 		slog.Error("mention task enqueue failed: agent has no runtime", "issue_id", util.UUIDToString(issue.ID), "agent_id", util.UUIDToString(agentID))
 		return db.AgentTaskQueue{}, fmt.Errorf("agent has no runtime")
@@ -1821,6 +1839,9 @@ func (s *TaskService) enqueueQuickCreateTask(ctx context.Context, workspaceID, r
 	}
 	if agent.ArchivedAt.Valid {
 		return db.AgentTaskQueue{}, fmt.Errorf("agent is archived")
+	}
+	if s.agentIsDuty(ctx, agent.ID) {
+		return db.AgentTaskQueue{}, ErrDutyAgentOrdinaryTask
 	}
 	if !agent.RuntimeID.Valid {
 		return db.AgentTaskQueue{}, fmt.Errorf("agent has no runtime")
@@ -2275,6 +2296,9 @@ func (s *TaskService) enqueueChatTaskTx(
 	}
 	if agent.ArchivedAt.Valid {
 		return db.AgentTaskQueue{}, ErrChatTaskAgentArchived
+	}
+	if s.agentIsDuty(ctx, agent.ID) {
+		return db.AgentTaskQueue{}, ErrDutyAgentOrdinaryTask
 	}
 	if !agent.RuntimeID.Valid {
 		return db.AgentTaskQueue{}, ErrChatTaskAgentNoRuntime

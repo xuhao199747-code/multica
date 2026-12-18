@@ -188,6 +188,9 @@ type ExecOptions struct {
 	// Like OnUsage it runs on the backend's protocol reader goroutine and MUST
 	// NOT block.
 	OnRateLimits func(RateLimitSnapshot)
+	// DisableTools hard-disables provider tool use for hidden duty runs. The
+	// daemon sets it only for isolated hidden chat-room duty tasks.
+	DisableTools bool
 	// WarmPoolBriefHash optionally fingerprints the workdir runtime brief
 	// (AGENTS.md / CLAUDE.md) for warm session pool invalidation. When the brief
 	// changes between turns (e.g. edited persona, skills, or workspace context),

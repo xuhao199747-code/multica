@@ -1570,7 +1570,13 @@ func buildClaudeArgs(opts ExecOptions, logger *slog.Logger) []string {
 		// clarification belongs in an issue comment instead.
 		"--disallowedTools", "AskUserQuestion",
 	}
-	if hasManagedMcpConfig(opts.McpConfig) {
+	if opts.DisableTools {
+		// Hidden duty runs get no built-in tools and no inherited/user MCP
+		// servers. `--tools ""` disables the built-in tool set; strict MCP
+		// with an empty server map blocks user-level MCP servers too.
+		args = append(args, "--tools", "", "--strict-mcp-config", "--mcp-config", `{"mcpServers":{}}`)
+	}
+	if hasManagedMcpConfig(opts.McpConfig) && !opts.DisableTools {
 		// A saved agent-level config is authoritative, including an explicitly
 		// empty object. With no managed config, omit strict mode so Claude can
 		// inherit the user's local runtime MCP servers.
