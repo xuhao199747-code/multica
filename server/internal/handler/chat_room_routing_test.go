@@ -136,7 +136,13 @@ func TestManualRoomMentionsWithoutPicker(t *testing.T) {
 	if targets, all := matchRoomMentions("@研发同学 看下接口报错", infos); all || len(targets) != 1 || targets[0].Agent.Name != "研发同学" {
 		t.Fatalf("plain @member match = %+v all=%v", targets, all)
 	}
-	for _, content := range []string{"@all 都出来", "@全体 都出来", "@everyone roll call"} {
+	for _, content := range []string{
+		"@all 都出来",
+		"@全体 都出来",
+		"@everyone roll call",
+		"@所有人 都出来",
+		"[@所有人](mention://all/all) 都出来",
+	} {
 		if targets, all := matchRoomMentions(content, infos); !all || len(targets) != len(infos) {
 			t.Fatalf("%q match = %+v all=%v, want all members", content, targets, all)
 		}
@@ -154,6 +160,13 @@ func TestPickerMentionLinkRoutesAgent(t *testing.T) {
 	targets, all := matchRoomMentions(content, infos)
 	if all || len(targets) != 1 || targets[0].Agent.Name != "研发同学" {
 		t.Fatalf("picker mention link match = %+v all=%v, want only 研发同学", targets, all)
+	}
+
+	// Picking Everyone in the room picker inserts the canonical all mention;
+	// a human member mention (Me) must not be mistaken for a room agent.
+	selfLink := "[@我](mention://member/00000000-0000-0000-0000-000000000099) 看下"
+	if targets, all := matchRoomMentions(selfLink, infos); all || len(targets) != 0 {
+		t.Fatalf("member mention match = %+v all=%v, want no agent targets", targets, all)
 	}
 }
 

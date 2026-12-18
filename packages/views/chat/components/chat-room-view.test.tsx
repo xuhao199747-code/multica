@@ -706,9 +706,13 @@ describe("ChatRoomView", () => {
       type: string;
       badge: string;
     }>;
-    // Leader is always listed first, followed by the remaining members.
-    expect(items.map((item) => item.label)).toEqual(["队长甲", "成员乙"]);
+    // Everyone is listed first, then the leader, then the remaining members.
+    expect(items.map((item) => item.label)).toEqual(["所有人", "队长甲", "成员乙"]);
     expect(items[0]).toMatchObject({
+      id: "all",
+      type: "all",
+    });
+    expect(items[1]).toMatchObject({
       id: "agent-lead",
       type: "agent",
       badge: "队长",
@@ -717,6 +721,26 @@ describe("ChatRoomView", () => {
     expect(items.some((item) => item.id === "agent-3")).toBe(false);
     // Voice input is a single-chat affordance and stays hidden in groups.
     expect(screen.queryByRole("button", { name: /语音/ })).not.toBeInTheDocument();
+  });
+
+  it("offers Me in the room @ picker for the signed-in member", async () => {
+    renderRoom({ currentUserId: "user-1", currentUserName: "大王" });
+    await screen.findByText("产品小队");
+
+    const items = editorProps.last?.mentionRoomItems as Array<{
+      id: string;
+      label: string;
+      type: string;
+      description?: string;
+      badge?: string;
+    }>;
+    expect(items.map((item) => item.label)).toEqual(["所有人", "大王", "队长甲", "成员乙"]);
+    expect(items[1]).toMatchObject({
+      id: "user-1",
+      type: "member",
+      description: "我",
+      badge: "我",
+    });
   });
 
   it("sends the canonical agent mention payload from the shared editor", async () => {

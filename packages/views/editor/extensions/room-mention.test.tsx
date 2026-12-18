@@ -32,6 +32,7 @@ vi.mock("../../common/actor-avatar", () => ({
 }));
 
 const ROOM_ITEMS: MentionItem[] = [
+  { id: "all", label: "Everyone", type: "all" },
   { id: "agent-lead", label: "蓝染-指挥", type: "agent", badge: "队长" },
   { id: "agent-2", label: "葛力姆乔-研发", type: "agent", badge: "成员" },
 ];
@@ -136,6 +137,28 @@ describe("group room @ mention in ContentEditor", () => {
     expect(ed.getMarkdown().trim()).toBe(
       "请 [@葛力姆乔-研发](mention://agent/agent-2)",
     );
+  });
+
+  it("renders the Everyone special item and serializes it as an all mention", async () => {
+    const ed = await mountEditor();
+    ed.commands.focus("end");
+    typeIntoEditor(ed, "@");
+
+    await vi.waitFor(() => {
+      const list = document.querySelector('[role="listbox"][aria-label="@成员选择器"]');
+      expect(list?.textContent).toContain("Everyone");
+    });
+
+    const option = Array.from(
+      document.querySelectorAll('[role="listbox"] [role="option"]'),
+    ).find((el) => el.textContent?.includes("Everyone")) as HTMLButtonElement;
+    expect(option).toBeDefined();
+    fireEvent.click(option);
+
+    await vi.waitFor(() => {
+      expect(ed.view.dom.querySelector(".mention")?.textContent).toBe("@Everyone");
+    });
+    expect(ed.getMarkdown().trim()).toBe("[@Everyone](mention://all/all)");
   });
 
   it("filters the room roster and inserts leader via keyboard selection", async () => {

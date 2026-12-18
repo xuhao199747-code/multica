@@ -475,6 +475,8 @@
     "composer": {
       "mention_aria": "@成員選擇器",
       "mention_empty": "沒有符合的成員",
+      "mention_all": "所有人",
+      "mention_me": "我",
       "input_aria": "群聊訊息輸入框",
       "placeholder": "在群裡說點什麼…",
       "send": "發送",

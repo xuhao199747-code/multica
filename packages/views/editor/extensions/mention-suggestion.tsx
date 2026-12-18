@@ -875,7 +875,9 @@ function MentionRow({
         showStatusDot={!roomOption}
       />
       <span className="truncate font-medium">
-        {item.type === "all" ? t(($) => $.mention.all_members) : item.label}
+        {item.type === "all" && !roomOption
+          ? t(($) => $.mention.all_members)
+          : item.label}
       </span>
       {item.badge && (
         <Badge variant="outline" className="ml-auto h-4 px-1.5 text-micro">

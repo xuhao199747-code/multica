@@ -499,6 +499,8 @@
     "composer": {
       "mention_aria": "Выбор упоминания @",
       "mention_empty": "Нет подходящих участников",
+      "mention_all": "Все",
+      "mention_me": "Я",
       "input_aria": "Сообщение группового чата",
       "placeholder": "Напишите в чат…",
       "send": "Отправить",

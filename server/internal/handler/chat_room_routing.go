@@ -256,7 +256,9 @@ func containsRoomAllMention(content string) bool {
 	lower := strings.ToLower(content)
 	return strings.Contains(lower, "@all") ||
 		strings.Contains(lower, "@everyone") ||
-		strings.Contains(content, "@全体")
+		strings.Contains(lower, "mention://all/") ||
+		strings.Contains(content, "@全体") ||
+		strings.Contains(content, "@所有人")
 }
 
 // roomGreetingTokens keeps longer phrases before their substrings (e.g.
