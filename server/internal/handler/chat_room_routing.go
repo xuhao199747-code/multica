@@ -319,29 +319,42 @@ func isRoomGreetingOnly(content string) bool {
 }
 
 // roomNoReplyPhrases is the deliberately tiny allow-list of messages that
-// genuinely need no reply: explicit closing acknowledgements. It is matched
+// genuinely need no reply: explicit closing thanks/farewells. It is matched
 // against the whole normalized message (not a substring), so "好的，帮我看下
-// 这个" stays a real request.
+// 这个" stays a real request. Bare acknowledgements such as "好的", "收到",
+// "了解", "嗯" and "ok" are NOT listed: they may be answering a question an
+// agent just asked, so dropping them silently would lose a real turn.
 var roomNoReplyPhrases = map[string]bool{
 	"谢谢": true, "谢谢你": true, "谢谢大家": true, "多谢": true, "感谢": true, "感谢大家": true,
 	"辛苦了": true, "辛苦啦": true, "好的谢谢": true, "谢谢辛苦啦": true,
-	"好的": true, "好": true, "好嘞": true, "收到": true, "收到了": true,
-	"知道了": true, "明白了": true, "了解": true,
 	"晚安": true, "拜拜": true, "再见": true, "回头见": true, "稍后见": true,
-	"嗯": true, "嗯嗯": true, "哦": true, "哦哦": true,
-	"ok": true, "okay": true, "thanks": true, "thankyou": true, "thx": true,
+	"thanks": true, "thankyou": true, "thx": true,
 	"bye": true, "goodbye": true, "goodnight": true,
 }
 
 var roomSystemEchoPrefixes = []string{
-	"[系统]", "[system]", "系统消息：", "系统消息:", "系统提示：", "系统提示:", "system:",
+	"[系统]", "[system]", "系统消息：", "系统消息:", "系统提示：", "系统提示:", "系统:", "system:",
+}
+
+// roomHasTextRune reports whether content contains any letter or number in
+// ANY script — not just ASCII/CJK. normalizeRoomCueText intentionally keeps
+// only a-z, 0-9 and U+4E00-U+9FFF for cue matching, so using its empty result
+// as "pure symbol" would silently drop Japanese, Korean, Cyrillic, fullwidth
+// Latin and other legitimate messages.
+func roomHasTextRune(content string) bool {
+	for _, r := range content {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			return true
+		}
+	}
+	return false
 }
 
 // isRoomNoReplyOnly is the deterministic gate for the only messages that may
 // be dropped without a reply (DAWE-87): pure emoji/symbols, explicit closing
 // remarks, or pure system echoes. Everything else — including greetings,
-// casual pings and ambiguous chat — must route to a member, never be silently
-// swallowed by a model "idle" decision.
+// casual pings, ambiguous chat and non-CJK/Latin text — must route to a
+// member, never be silently swallowed by a model "idle" decision.
 func isRoomNoReplyOnly(content string) bool {
 	trimmed := strings.TrimSpace(content)
 	if trimmed == "" {
@@ -353,10 +366,16 @@ func isRoomNoReplyOnly(content string) bool {
 			return true
 		}
 	}
+	if !roomHasTextRune(trimmed) {
+		// Truly no letters or digits in any script: pure emoji/symbols/
+		// punctuation only.
+		return true
+	}
 	normalized := normalizeRoomCueText(trimmed)
 	if normalized == "" {
-		// No letters, digits or CJK left: pure emoji/symbols/punctuation.
-		return true
+		// Has letters/digits outside the cue alphabet (e.g. fullwidth Latin,
+		// kana, Hangul, Cyrillic): never classify as pure symbol.
+		return false
 	}
 	return roomNoReplyPhrases[normalized]
 }
