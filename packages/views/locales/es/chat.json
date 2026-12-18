@@ -487,7 +487,6 @@
       "send": "Enviar",
       "reply_to": "Respondiendo a {{name}}",
       "reply_cancel": "Cancelar respuesta",
-      "model_readonly": "Los chats grupales usan el modelo configurado de cada miembro (se muestra el del líder {{name}})",
       "stop_tasks": "Detener tareas del grupo"
     },
     "header": {

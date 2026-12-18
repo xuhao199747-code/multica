@@ -479,7 +479,6 @@
       "send": "보내기",
       "reply_to": "{{name}}에게 답장",
       "reply_cancel": "답장 취소",
-      "model_readonly": "그룹 채팅은 멤버별 설정 모델로 실행됩니다(현재 리더 {{name}}의 모델 표시)",
       "stop_tasks": "그룹 작업 중지"
     },
     "header": {

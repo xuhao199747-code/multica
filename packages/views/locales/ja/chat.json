@@ -479,7 +479,6 @@
       "send": "送信",
       "reply_to": "{{name}} に返信",
       "reply_cancel": "引用をキャンセル",
-      "model_readonly": "グループチャットはメンバーごとの設定モデルで実行されます（現在はリーダー {{name}} のモデルを表示）",
       "stop_tasks": "グループ内のタスクを停止"
     },
     "header": {

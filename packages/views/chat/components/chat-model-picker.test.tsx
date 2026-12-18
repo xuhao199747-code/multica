@@ -103,25 +103,6 @@ describe("ChatModelPicker", () => {
     ).toHaveTextContent("Claude Sonnet 4.6");
   });
 
-  it("renders a non-interactive capsule in read-only mode", () => {
-    const { container } = renderPicker({
-      readOnly: true,
-      readOnlyHint: "Group chats use the leader's model",
-      agent: {
-        ...agent,
-        model: "claude-sonnet-4-6",
-        thinking_level: "high",
-      } as Agent,
-      onChange: undefined,
-    });
-    expect(screen.queryByRole("button")).not.toBeInTheDocument();
-    const capsule = container.querySelector('[data-slot="chat-model-picker"]');
-    expect(capsule).toHaveAttribute("data-readonly", "true");
-    expect(capsule).toHaveTextContent("Claude Sonnet 4.6");
-    expect(capsule).toHaveTextContent("High");
-    expect(capsule).toHaveAttribute("title", "Group chats use the leader's model");
-  });
-
   it("renders the effort slider from the selected model's catalog and selects a level", () => {
     const { onChange } = renderPicker({ sessionThinkingLevel: "high" });
     fireEvent.click(

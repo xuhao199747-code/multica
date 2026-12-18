@@ -56,10 +56,6 @@ interface ChatModelPickerProps {
   sessionThinkingLevel: string | null | undefined;
   onChange: (update: ChatModelSettingsUpdate) => Promise<void> | void;
   disabled?: boolean;
-  /** Non-interactive display: room chats have no per-room model override. */
-  readOnly?: boolean;
-  /** Tooltip/title explaining why the capsule is read-only. */
-  readOnlyHint?: string;
 }
 
 const LEVEL_KEYS = new Set([
@@ -87,8 +83,6 @@ export function ChatModelPicker({
   sessionThinkingLevel,
   onChange,
   disabled,
-  readOnly = false,
-  readOnlyHint,
 }: ChatModelPickerProps) {
   const { t } = useT("chat");
   const queryClient = useQueryClient();
@@ -235,30 +229,6 @@ export function ChatModelPicker({
         effort: effortLabel,
       })
     : t(($) => $.model_picker.trigger_aria_no_effort, { model: modelLabel });
-
-  if (readOnly) {
-    return (
-      <span
-        data-slot="chat-model-picker"
-        data-readonly="true"
-        aria-label={triggerAria}
-        title={readOnlyHint ?? triggerAria}
-        className="flex h-7 max-w-[10rem] min-w-0 cursor-default items-center gap-1.5 rounded-full border border-border/80 bg-background/80 px-2.5 text-caption text-muted-foreground sm:max-w-[15rem]"
-      >
-        <span className="min-w-0 truncate font-medium text-foreground">
-          {modelLabel}
-        </span>
-        {effortLabel && (
-          <>
-            <span aria-hidden="true" className="text-border">
-              ·
-            </span>
-            <span className="shrink-0">{effortLabel}</span>
-          </>
-        )}
-      </span>
-    );
-  }
 
   const selectedIndex = levels.findIndex((l) => l.value === effectiveThinking);
   const isAutoEffort = effectiveThinking === "";

@@ -687,7 +687,7 @@ describe("ChatRoomView", () => {
     expect(screen.queryByRole("button", { name: /语音/ })).not.toBeInTheDocument();
   });
 
-  it("shows the leader's effective model as a read-only capsule", async () => {
+  it("does not render a model picker or model capsule in group chat", async () => {
     state.room = makeRoom();
     renderRoom({
       agents: [
@@ -703,12 +703,12 @@ describe("ChatRoomView", () => {
     });
     await screen.findByText("产品小队");
 
-    const pill = document.querySelector('[data-slot="chat-model-picker"]');
-    expect(pill).not.toBeNull();
-    expect(pill).toHaveAttribute("data-readonly", "true");
-    expect(pill).toHaveTextContent("opencode-go/deepseek-v4");
-    expect(pill).toHaveTextContent("高");
-    expect(pill?.getAttribute("title")).toContain("队长甲");
+    expect(document.querySelector('[data-slot="chat-model-picker"]')).toBeNull();
+    expect(screen.queryByRole("button", { name: /模型/ })).not.toBeInTheDocument();
+    expect(screen.queryByText(/opencode-go\/deepseek-v4/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/高/)).not.toBeInTheDocument();
+    // The shared round send button is still present.
+    expect(screen.getByRole("button", { name: "发送" })).toBeInTheDocument();
   });
 
   it("uses the shared round send button and stops active group tasks", async () => {

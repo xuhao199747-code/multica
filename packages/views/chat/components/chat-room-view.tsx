@@ -94,7 +94,6 @@ import { roomSelectClassName } from "./chat-room-create-dialog";
 import { SessionRenameInput } from "./session-rename-input";
 import { CHAT_COLUMN, CHAT_GUTTER } from "./chat-column";
 import { ChatInput } from "./chat-input";
-import { ChatModelPicker } from "./chat-model-picker";
 import type { MentionItem } from "../../editor/extensions/mention-suggestion";
 
 const ROOM_BOTTOM_STICK_THRESHOLD = 80;
@@ -380,9 +379,6 @@ export function ChatRoomView({
     (a) => !a.archived_at && !memberById.has(a.id),
   );
   const linkedProject = projects.find((p) => p.id === room?.project_id);
-  const leadAgent = room
-    ? agentById.get(room.lead_agent_id) ?? agents.find((a) => a.id === room.lead_agent_id) ?? null
-    : null;
 
   const roomMentionItems = useMemo<MentionItem[]>(() => {
     const members = room?.members ?? [];
@@ -942,19 +938,6 @@ export function ChatRoomView({
         onStop={() => void handleStopAll()}
         stopTooltip={t(($) => $.room.composer.stop_tasks)}
         stopAriaLabel={t(($) => $.room.composer.stop_tasks)}
-        rightAdornment={
-          <ChatModelPicker
-            agent={leadAgent}
-            runtime={null}
-            sessionModel={undefined}
-            sessionThinkingLevel={undefined}
-            onChange={() => {}}
-            readOnly
-            readOnlyHint={t(($) => $.room.composer.model_readonly, {
-              name: leadAgent?.name ?? t(($) => $.room.members.leader),
-            })}
-          />
-        }
       />
 
       <Dialog

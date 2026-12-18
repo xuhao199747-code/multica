@@ -487,7 +487,6 @@
       "send": "Send",
       "reply_to": "Replying to {{name}}",
       "reply_cancel": "Cancel reply",
-      "model_readonly": "Group chats run each member's configured model (showing leader {{name}}'s model)",
       "stop_tasks": "Stop group tasks"
     },
     "header": {

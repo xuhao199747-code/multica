@@ -487,7 +487,6 @@
       "send": "Envoyer",
       "reply_to": "Répondre à {{name}}",
       "reply_cancel": "Annuler la réponse",
-      "model_readonly": "Les discussions de groupe utilisent le modèle configuré de chaque membre (affichage du modèle du chef {{name}})",
       "stop_tasks": "Arrêter les tâches du groupe"
     },
     "header": {
