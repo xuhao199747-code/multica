@@ -478,7 +478,9 @@
       "placeholder": "在群裡說點什麼…",
       "send": "發送",
       "reply_to": "回覆 {{name}}",
-      "reply_cancel": "取消引用"
+      "reply_cancel": "取消引用",
+      "model_readonly": "群聊依成員各自設定的模型執行（目前顯示隊長 {{name}} 的模型）",
+      "stop_tasks": "停止群組內任務"
     },
     "header": {
       "rename": "重新命名群聊"

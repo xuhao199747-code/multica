@@ -54,6 +54,7 @@ export function shouldReplayNativeEnter(
 export function createSubmitShortcutExtension(
   onSubmit: () => boolean,
   getEnterAction?: () => (() => void) | undefined,
+  submitOnPlainEnter = false,
 ) {
   return Extension.create({
     name: "submitShortcut",
@@ -81,7 +82,9 @@ export function createSubmitShortcutExtension(
                   composing: view.composing,
                 }) ? onSubmit() : false;
               }
-              const shortcut = getShortcut("send");
+              const shortcut = submitOnPlainEnter
+                ? createShortcutChord("Enter")
+                : getShortcut("send");
 
               if (
                 shouldReplayNativeEnter(event, shortcut, view.composing)

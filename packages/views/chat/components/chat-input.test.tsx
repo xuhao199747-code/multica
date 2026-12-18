@@ -15,7 +15,9 @@ import enIssues from "../../locales/en/issues.json";
 // link/markdownLink fields are ignored by the engine, which re-derives them).
 const mockApiUploadFile = vi.hoisted(() => vi.fn());
 const mockToastInfo = vi.hoisted(() => vi.fn());
-const voiceOptions = vi.hoisted(() => ({ last: null as { scope?: string; hidden?: boolean } | null }));
+const voiceOptions = vi.hoisted(() => ({
+  last: null as { scope?: string; hidden?: boolean; disabled?: boolean } | null,
+}));
 
 vi.mock("../../voice/use-composer-voice", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../voice/use-composer-voice")>();
@@ -770,6 +772,38 @@ describe("ChatInput voice scope", () => {
     expect(voiceOptions.last?.hidden).toBe(false);
     rerender(element({ hidden: true }));
     expect(voiceOptions.last?.hidden).toBe(true);
+  });
+
+  it("disables voice and forwards room mention, placeholder and top-slot wiring", () => {
+    render(
+      element({
+        voiceEnabled: false,
+        submitOnEnter: true,
+        mentionMode: "room",
+        roomMentionItems: [
+          { id: "agent-1", label: "Lead", type: "agent", badge: "Leader" },
+        ],
+        roomMentionAriaLabel: "@Mention picker",
+        roomMentionEmptyLabel: "No matching members",
+        placeholderOverride: "Message the group…",
+        inputAriaLabel: "Group chat message",
+        topSlot: <div data-testid="composer-top-slot">reply preview</div>,
+      }),
+    );
+    expect(voiceOptions.last?.hidden).toBe(true);
+    expect(voiceOptions.last?.disabled).toBe(true);
+    expect(editorProps.last?.mentionMode).toBe("room");
+    expect(editorProps.last?.mentionRoomItems).toHaveLength(1);
+    expect(editorProps.last?.mentionRoomAriaLabel).toBe("@Mention picker");
+    expect(editorProps.last?.mentionRoomEmptyLabel).toBe("No matching members");
+    expect(editorProps.last?.enableSlashCommands).toBe(false);
+    expect(editorProps.last?.submitOnPlainEnter).toBe(true);
+    expect(editorProps.last?.ariaLabel).toBe("Group chat message");
+    expect(screen.getByTestId("editor")).toHaveAttribute(
+      "placeholder",
+      "Message the group…",
+    );
+    expect(screen.getByTestId("composer-top-slot")).toBeInTheDocument();
   });
 });
 

@@ -144,9 +144,14 @@ export interface EditorExtensionsOptions {
    * system prompts) but *preserving* an existing one still matters.
    */
   disableMentions?: boolean;
-  /** Override @ behavior for chat context suggestions. */
-  mentionMode?: "default" | "context";
+  /** Enter (without modifier) submits, Shift+Enter inserts a newline. Used by
+   *  hosts such as group chat that historically send on plain Enter. */
+  submitOnPlainEnter?: boolean;
+  /** Override @ behavior for chat context suggestions or group room members. */
+  mentionMode?: "default" | "context" | "room";
   getMentionContextItems?: () => MentionItem[];
+  getMentionRoomItems?: () => MentionItem[];
+  getMentionRoomListLabels?: () => { ariaLabel: string; emptyLabel: string };
   mentionHideGuests?: boolean;
   mentionHideSquads?: boolean;
   /** When true, attach the `/` picker. Default false. */
@@ -263,7 +268,7 @@ export function createEditorExtensions(
       ...(options.disableMentions
         ? { suggestion: { allow: () => false } }
         : options.queryClient
-          ? { suggestion: createMentionSuggestion(options.queryClient, { mode: options.mentionMode, getContextItems: options.getMentionContextItems, hideGuests: options.mentionHideGuests, hideSquads: options.mentionHideSquads }) }
+          ? { suggestion: createMentionSuggestion(options.queryClient, { mode: options.mentionMode, getContextItems: options.getMentionContextItems, getRoomItems: options.getMentionRoomItems, getRoomListLabels: options.getMentionRoomListLabels, hideGuests: options.mentionHideGuests, hideSquads: options.mentionHideSquads }) }
           : {}),
     }),
     // `#` Issue quick mention — uses the same trigger-arming & local index
@@ -299,7 +304,7 @@ export function createEditorExtensions(
       if (!fn) return false;
       fn();
       return true;
-    }, () => options.onEnterRef?.current),
+    }, () => options.onEnterRef?.current, options.submitOnPlainEnter === true),
     createBlurShortcutExtension(),
     createFileUploadExtension(
       options.onUploadFileRef!,

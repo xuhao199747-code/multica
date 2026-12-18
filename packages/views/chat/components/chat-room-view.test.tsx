@@ -1,3 +1,4 @@
+import { cloneElement, forwardRef, useEffect, useImperativeHandle, useRef } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -14,8 +15,12 @@ import type {
 } from "@multica/core/types";
 import zhChat from "../../locales/zh-Hans/chat.json";
 import zhCommon from "../../locales/zh-Hans/common.json";
+import zhEditor from "../../locales/zh-Hans/editor.json";
+import zhIssues from "../../locales/zh-Hans/issues.json";
 
-const TEST_RESOURCES = { "zh-Hans": { chat: zhChat, common: zhCommon } };
+const TEST_RESOURCES = {
+  "zh-Hans": { chat: zhChat, common: zhCommon, editor: zhEditor, issues: zhIssues },
+};
 const draftMemory = new Map<string, string>();
 registerChatStore(
   createChatStore({
@@ -58,6 +63,9 @@ const state = vi.hoisted(() => ({
 }));
 
 const listTaskMessages = vi.hoisted(() => vi.fn(async () => [] as TaskMessagePayload[]));
+const editorProps = vi.hoisted(() => ({
+  last: null as null | Record<string, unknown>,
+}));
 
 const mocks = vi.hoisted(() => ({
   send: vi.fn(),
@@ -155,6 +163,99 @@ vi.mock("@multica/core/chat/rooms", () => ({
     reject: mutation(mocks.reject),
   }),
   useMarkChatRoomRead: () => ({ mutate: markRead }),
+}));
+
+vi.mock("../../editor", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../editor")>()),
+  useFileDropZone: () => ({ isDragOver: false, dropZoneProps: {} }),
+  FileDropOverlay: () => null,
+  ContentEditor: forwardRef(function MockContentEditor(
+    props: {
+      value?: string;
+      onUpdate?: (md: string) => void;
+      onSubmit?: () => void;
+      onAttachFiles?: (files: File[]) => void;
+      ariaLabel?: string;
+      placeholder?: string;
+      enableSlashCommands?: boolean;
+      mentionMode?: string;
+      mentionRoomItems?: unknown[];
+    },
+    ref: React.Ref<unknown>,
+  ) {
+    const { value, onUpdate, onSubmit, onAttachFiles, ariaLabel, placeholder } = props;
+    editorProps.last = props as unknown as Record<string, unknown>;
+    const valueRef = useRef(value ?? "");
+    useEffect(() => {
+      if (value !== undefined) valueRef.current = value;
+    }, [value]);
+    useImperativeHandle(ref, () => ({
+      getMarkdown: () => valueRef.current,
+      clearContent: () => {
+        valueRef.current = "";
+      },
+      blur: () => {},
+      focus: () => {},
+      uploadFile: async (file: File) => {
+        onAttachFiles?.([file]);
+        return null;
+      },
+      hasActiveUploads: () => false,
+      insertUploadPlaceholder: () => true,
+      settleUploadPlaceholder: () => false,
+      insertMarkdownAtEnd: () => true,
+      flushPendingUpdate: () => null,
+      adoptContent: (markdown: string) => {
+        valueRef.current = markdown;
+      },
+    }));
+    return (
+      <textarea
+        aria-label={ariaLabel}
+        placeholder={placeholder}
+        value={value ?? ""}
+        onChange={(event) => {
+          valueRef.current = event.target.value;
+          onUpdate?.(event.target.value);
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+            event.preventDefault();
+            onSubmit?.();
+          }
+        }}
+        onPaste={(event) => {
+          const files = Array.from(event.clipboardData?.files ?? []);
+          if (files.length === 0) return;
+          event.preventDefault();
+          onAttachFiles?.(files);
+        }}
+      />
+    );
+  }),
+}));
+
+vi.mock("../../projects/components/project-picker", () => ({
+  ProjectPicker: ({
+    projectId,
+    onUpdate,
+    triggerRender,
+    disabled,
+  }: {
+    projectId: string;
+    onUpdate: (updates: { project_id: string | null }) => void;
+    triggerRender: React.ReactElement<{
+      onClick?: () => void;
+      children?: React.ReactNode;
+      "data-project-picker-disabled"?: string;
+    }>;
+    disabled?: boolean;
+  }) =>
+    cloneElement(triggerRender, {
+      onClick: () => onUpdate({ project_id: "project-2" }),
+      children: projectId,
+      "data-project-picker-disabled": disabled ? "true" : "false",
+    }),
 }));
 
 import { ChatRoomView } from "./chat-room-view";
@@ -552,7 +653,7 @@ describe("ChatRoomView", () => {
     );
   });
 
-  it("opens the @ picker with room members, filters by name and closes on Escape or outside click", async () => {
+  it("passes room members to the shared composer @ picker and disables single-chat-only features", async () => {
     state.room = makeRoom({
       members: [
         { agent_id: "agent-2", name: "成员乙", role: "member" },
@@ -562,106 +663,122 @@ describe("ChatRoomView", () => {
     renderRoom();
     await screen.findByText("产品小队");
 
-    const textarea = screen.getByLabelText("群聊消息输入框") as HTMLTextAreaElement;
-    expect(
-      screen.queryByRole("listbox", { name: "@成员选择器" }),
-    ).not.toBeInTheDocument();
-
-    fireEvent.change(textarea, { target: { value: "请看 @" } });
-    const picker = screen.getByRole("listbox", { name: "@成员选择器" });
-    const options = within(picker).getAllByRole("option");
-    expect(options).toHaveLength(2);
+    expect(editorProps.last?.mentionMode).toBe("room");
+    expect(editorProps.last?.enableSlashCommands).toBe(false);
+    expect(editorProps.last?.submitOnPlainEnter).toBe(true);
+    expect(editorProps.last?.mentionRoomAriaLabel).toBe("@成员选择器");
+    expect(editorProps.last?.mentionRoomEmptyLabel).toBe("没有匹配的成员");
+    const items = editorProps.last?.mentionRoomItems as Array<{
+      id: string;
+      label: string;
+      type: string;
+      badge: string;
+    }>;
     // Leader is always listed first, followed by the remaining members.
-    expect(options[0]).toHaveTextContent("队长甲");
-    expect(options[0]).toHaveTextContent("队长");
-    expect(options[1]).toHaveTextContent("成员乙");
-    expect(options[1]).toHaveTextContent("成员");
-    expect(within(picker).getByTestId("avatar-agent-agent-lead")).toBeInTheDocument();
-    expect(within(picker).getByTestId("avatar-agent-agent-2")).toBeInTheDocument();
+    expect(items.map((item) => item.label)).toEqual(["队长甲", "成员乙"]);
+    expect(items[0]).toMatchObject({
+      id: "agent-lead",
+      type: "agent",
+      badge: "队长",
+    });
     // Agents outside the room roster are not offered.
-    expect(within(picker).queryByText("成员丙")).not.toBeInTheDocument();
-
-    fireEvent.change(textarea, { target: { value: "请看 @成员" } });
-    expect(screen.getAllByRole("option")).toHaveLength(1);
-    expect(screen.getByRole("option", { name: /成员乙/ })).toBeInTheDocument();
-    expect(screen.queryByRole("option", { name: /队长甲/ })).not.toBeInTheDocument();
-
-    fireEvent.change(textarea, { target: { value: "请看 @不存在" } });
-    expect(screen.getByText("没有匹配的成员")).toBeInTheDocument();
-
-    fireEvent.keyDown(textarea, { key: "Escape" });
-    expect(
-      screen.queryByRole("listbox", { name: "@成员选择器" }),
-    ).not.toBeInTheDocument();
-    expect(textarea.value).toBe("请看 @不存在");
-
-    fireEvent.change(textarea, { target: { value: "请看 @队" } });
-    expect(screen.getByRole("listbox", { name: "@成员选择器" })).toBeInTheDocument();
-    fireEvent.mouseDown(document.body);
-    expect(
-      screen.queryByRole("listbox", { name: "@成员选择器" }),
-    ).not.toBeInTheDocument();
-
-    fireEvent.change(textarea, { target: { value: "请看 @队长" } });
-    expect(screen.getByRole("listbox", { name: "@成员选择器" })).toBeInTheDocument();
-    fireEvent.touchStart(document.body);
-    expect(
-      screen.queryByRole("listbox", { name: "@成员选择器" }),
-    ).not.toBeInTheDocument();
+    expect(items.some((item) => item.id === "agent-3")).toBe(false);
+    // Voice input is a single-chat affordance and stays hidden in groups.
+    expect(screen.queryByRole("button", { name: /语音/ })).not.toBeInTheDocument();
   });
 
-  it("selects a member with the arrow keys and Enter, then sends the canonical mention", async () => {
+  it("shows the leader's effective model as a read-only capsule", async () => {
+    state.room = makeRoom();
+    renderRoom({
+      agents: [
+        {
+          id: "agent-lead",
+          name: "队长甲",
+          model: "opencode-go/deepseek-v4",
+          thinking_level: "high",
+        },
+        { id: "agent-2", name: "成员乙", model: "other-model" },
+        { id: "agent-3", name: "成员丙" },
+      ] as unknown as Agent[],
+    });
+    await screen.findByText("产品小队");
+
+    const pill = document.querySelector('[data-slot="chat-model-picker"]');
+    expect(pill).not.toBeNull();
+    expect(pill).toHaveAttribute("data-readonly", "true");
+    expect(pill).toHaveTextContent("opencode-go/deepseek-v4");
+    expect(pill).toHaveTextContent("高");
+    expect(pill?.getAttribute("title")).toContain("队长甲");
+  });
+
+  it("uses the shared round send button and stops active group tasks", async () => {
+    state.room = makeRoom({
+      active_tasks: 1,
+      tasks: [
+        {
+          id: "task-1",
+          room_id: "room-1",
+          root_task_id: "task-1",
+          owner_agent_id: "agent-2",
+          kind: "root",
+          state: "running",
+          instruction: "整理需求",
+          requested_by_type: "member",
+          assignment_count: 0,
+          reply_count: 0,
+          created_at: NOW,
+          updated_at: NOW,
+        },
+      ],
+    });
     renderRoom();
     await screen.findByText("产品小队");
 
-    const textarea = screen.getByLabelText("群聊消息输入框") as HTMLTextAreaElement;
-    fireEvent.change(textarea, { target: { value: "请 @" } });
-    expect(screen.getByRole("option", { name: /队长甲/ })).toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
-    fireEvent.keyDown(textarea, { key: "ArrowDown" });
-    expect(screen.getByRole("option", { name: /成员乙/ })).toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
-    fireEvent.keyDown(textarea, { key: "ArrowUp" });
-    expect(screen.getByRole("option", { name: /队长甲/ })).toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
-    fireEvent.keyDown(textarea, { key: "ArrowDown" });
-    fireEvent.keyDown(textarea, { key: "Enter" });
+    const stopButton = screen.getByRole("button", { name: "停止群内任务" });
+    fireEvent.click(stopButton);
+    await waitFor(() => expect(mocks.stopAll).toHaveBeenCalledTimes(1));
 
-    expect(textarea.value).toBe("请 [@成员乙](mention://agent/agent-2) ");
-    expect(
-      screen.queryByRole("listbox", { name: "@成员选择器" }),
-    ).not.toBeInTheDocument();
+    // Typing swaps the same round action slot to Send while group tasks run.
+    const editor = screen.getByLabelText("群聊消息输入框") as HTMLTextAreaElement;
+    fireEvent.change(editor, { target: { value: "继续补充" } });
+    const sendButton = screen.getByRole("button", { name: "发送" });
+    expect(sendButton).not.toBeDisabled();
+    expect(screen.queryByRole("button", { name: "停止群内任务" })).not.toBeInTheDocument();
+  });
 
-    fireEvent.keyDown(textarea, { key: "Enter" });
+  it("renders and edits the linked project pill from the shared composer", async () => {
+    state.room = makeRoom({ project_id: "project-1" });
+    const projectList = [
+      { id: "project-1", title: "企业官网" },
+      { id: "project-2", title: "官网二期" },
+    ] as unknown as Project[];
+    renderRoom({ projects: projectList });
+    await screen.findByText("产品小队");
+
+    const trigger = screen.getByRole("button", { name: "更改项目上下文" });
+    expect(trigger).toHaveTextContent("project-1");
+    fireEvent.click(trigger);
     await waitFor(() =>
-      expect(mocks.send).toHaveBeenCalledWith({
-        content: "请 [@成员乙](mention://agent/agent-2)",
-        replyToMessageId: undefined,
-        attachmentIds: undefined,
+      expect(mocks.updateRoom).toHaveBeenCalledWith({
+        project_id: "project-2",
+        clear_project: false,
+      }),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "移除项目上下文" }));
+    await waitFor(() =>
+      expect(mocks.updateRoom).toHaveBeenCalledWith({
+        project_id: null,
+        clear_project: true,
       }),
     );
   });
 
-  it("selects a member by click/tap and closes the picker", async () => {
+  it("does not render a project pill for an unlinked room", async () => {
     renderRoom();
     await screen.findByText("产品小队");
-
-    const textarea = screen.getByLabelText("群聊消息输入框") as HTMLTextAreaElement;
-    fireEvent.change(textarea, { target: { value: "你好 @成" } });
-
-    const option = screen.getByRole("option", { name: /成员乙/ });
-    fireEvent.click(option);
-
-    expect(textarea.value).toBe("你好 [@成员乙](mention://agent/agent-2) ");
-    expect(textarea).toHaveFocus();
     expect(
-      screen.queryByRole("listbox", { name: "@成员选择器" }),
+      screen.queryByRole("button", { name: "更改项目上下文" }),
     ).not.toBeInTheDocument();
   });
 

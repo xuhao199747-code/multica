@@ -41,6 +41,7 @@ function makeEditor(
   content: Content,
   onSubmit: () => void,
   extraExtensions: AnyExtension[] = [],
+  submitOnPlainEnter = false,
 ) {
   return new Editor({
     element: document.createElement("div"),
@@ -52,7 +53,7 @@ function makeEditor(
       createSubmitShortcutExtension(() => {
         onSubmit();
         return true;
-      }),
+      }, undefined, submitOnPlainEnter),
       ...extraExtensions,
     ],
   });
@@ -187,6 +188,23 @@ describe("Send = Enter editor behavior", () => {
       if (node.type.name === "hardBreak") hasHardBreak = true;
     });
     expect(hasHardBreak).toBe(false);
+  });
+
+  it("submits on plain Enter with Shift+Enter newline when submitOnPlainEnter is set", () => {
+    useShortcutStore.getState().setShortcut(
+      "send",
+      createShortcutChord("Enter", { primary: true }),
+    );
+    let submitCount = 0;
+    const editor = makeEditor("hello", () => { submitCount += 1; }, [], true);
+    editors.push(editor);
+    editor.commands.focus("end");
+
+    expect(press(editor, event("Enter"))).toBe(true);
+    expect(submitCount).toBe(1);
+    expect(press(editor, event("Enter", { shiftKey: true }))).toBe(true);
+    expect(submitCount).toBe(1);
+    expect(editor.state.doc.childCount).toBe(2);
   });
 
   it("continues list items with Shift+Enter", () => {

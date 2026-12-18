@@ -230,9 +230,16 @@ interface ContentEditorBaseProps {
    * prompts) but *preserving* an existing one still matters.
    */
   disableMentions?: boolean;
-  /** Chat can surface current/recent issue/project suggestions. Other editors use default mention behavior. */
-  mentionMode?: "default" | "context";
+  /** Enter (without modifier) submits instead of the configured send shortcut.
+   *  Shift+Enter keeps inserting a newline. Group chat preserves enter-to-send. */
+  submitOnPlainEnter?: boolean;
+  /** Chat can surface current/recent issue/project suggestions, or a group room's member roster. Other editors use default mention behavior. */
+  mentionMode?: "default" | "context" | "room";
   mentionContextItems?: MentionItem[];
+  /** Group room @ suggestions: only these room members are offered. */
+  mentionRoomItems?: MentionItem[];
+  mentionRoomAriaLabel?: string;
+  mentionRoomEmptyLabel?: string;
   /** Leave guests out of the @ list, for places guests cannot open (docs). */
   mentionHideGuests?: boolean;
   /** Leave squads out of the @ list, for places a squad cannot be asked (doc discussions). */
@@ -452,8 +459,12 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
       currentIssueId,
       docIssueCreate,
       disableMentions = false,
+      submitOnPlainEnter = false,
       mentionMode = "default",
       mentionContextItems,
+      mentionRoomItems,
+      mentionRoomAriaLabel,
+      mentionRoomEmptyLabel,
       mentionHideGuests = false,
       mentionHideSquads = false,
       enableSlashCommands = false,
@@ -492,6 +503,11 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
     // live without remounting the editor.
     const pasteAsFileThresholdRef = useRef<number | undefined>(pasteAsFileThreshold);
     const mentionContextItemsRef = useRef<MentionItem[]>(mentionContextItems ?? []);
+    const mentionRoomItemsRef = useRef<MentionItem[]>(mentionRoomItems ?? []);
+    const mentionRoomLabelsRef = useRef({
+      ariaLabel: mentionRoomAriaLabel ?? "",
+      emptyLabel: mentionRoomEmptyLabel ?? "",
+    });
     // Kept in a ref for the same reason as mentionContextItems: the extension
     // set is built once at mount, so a directly-captured options object would
     // freeze whatever closures existed then and stop seeing new quick actions.
@@ -612,6 +628,11 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
     onAttachFilesRef.current = onAttachFiles;
     pasteAsFileThresholdRef.current = pasteAsFileThreshold;
     mentionContextItemsRef.current = mentionContextItems ?? [];
+    mentionRoomItemsRef.current = mentionRoomItems ?? [];
+    mentionRoomLabelsRef.current = {
+      ariaLabel: mentionRoomAriaLabel ?? "",
+      emptyLabel: mentionRoomEmptyLabel ?? "",
+    };
     quickActionMenuRef.current = quickActionMenu;
     slashSkillsRef.current = slashSkills ?? [];
     flushPendingOnUnmountRef.current = flushPendingOnUnmount;
@@ -693,8 +714,11 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
         onAttachFilesRef,
         pasteAsFileThresholdRef,
         disableMentions,
+        submitOnPlainEnter,
         mentionMode,
         getMentionContextItems: () => mentionContextItemsRef.current,
+        getMentionRoomItems: () => mentionRoomItemsRef.current,
+        getMentionRoomListLabels: () => mentionRoomLabelsRef.current,
         mentionHideGuests,
         mentionHideSquads,
         enableSlashCommands,

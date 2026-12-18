@@ -7,7 +7,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type ClipboardEvent,
   type ReactNode,
 } from "react";
 import { isImeComposing } from "@multica/core/utils";
@@ -37,15 +36,7 @@ import { Input } from "@multica/ui/components/ui/input";
 import { Spinner } from "@multica/ui/components/ui/spinner";
 import { copyText } from "@multica/ui/lib/clipboard";
 import { AttachmentList } from "../../issues/components/comment-card";
-import { FileDropOverlay, useFileDropZone, type ContentEditorRef } from "../../editor";
-import {
-  useCoordinatedUploads,
-  type UploadDraftBinding,
-} from "../../editor/use-coordinated-uploads";
-import { StorageLimitNotice } from "../../billing/storage-limit-notice";
 import { api } from "@multica/core/api";
-import { useChatStore } from "@multica/core/chat";
-import type { DraftUpload } from "@multica/core/drafts";
 import { Textarea } from "@multica/ui/components/ui/textarea";
 import {
   Dialog,
@@ -75,6 +66,7 @@ import {
 import { cn } from "@multica/ui/lib/utils";
 import type {
   Agent,
+  Attachment,
   ChatRoomApproval,
   ChatRoomMessage,
   Project,
@@ -101,60 +93,11 @@ import { useLocale, useT } from "../../i18n";
 import { roomSelectClassName } from "./chat-room-create-dialog";
 import { SessionRenameInput } from "./session-rename-input";
 import { CHAT_COLUMN, CHAT_GUTTER } from "./chat-column";
-import { ChatAttachmentTray } from "./chat-attachment-tray";
-import { ChatAddMenu } from "./chat-add-menu";
-import { escapeMarkdownLabel } from "../../editor/utils/escape-markdown-label";
+import { ChatInput } from "./chat-input";
+import { ChatModelPicker } from "./chat-model-picker";
+import type { MentionItem } from "../../editor/extensions/mention-suggestion";
 
-const EMPTY_DRAFT_UPLOADS: DraftUpload[] = [];
-
-type MentionTrigger = {
-  start: number;
-  end: number;
-  query: string;
-};
-
-function hasMentionQueryStop(query: string): boolean {
-  return /[\s@()]/.test(query) || query.includes("[") || query.includes("]");
-}
-
-function isMentionEmailPrefix(prev: string): boolean {
-  return /[A-Za-z0-9_.%+-]/.test(prev) || prev === "[" || prev === "]";
-}
-
-// Finds an in-progress `@` mention ending at the caret. Requiring whitespace
-// or a non-ASCII boundary before `@` avoids opening on email addresses while
-// still supporting CJK text typed without spaces before the mention.
-function findMentionTrigger(value: string, caret: number): MentionTrigger | null {
-  const end = Math.max(0, Math.min(caret, value.length));
-  const before = value.slice(0, end);
-  const at = before.lastIndexOf("@");
-  if (at < 0) return null;
-  const query = before.slice(at + 1);
-  if (query && hasMentionQueryStop(query)) return null;
-  const prev = at > 0 ? before[at - 1]! : "";
-  if (prev && isMentionEmailPrefix(prev)) return null;
-  return { start: at, end, query };
-}
-const EMPTY_UPLOAD_CTX = {};
-const INERT_UPLOAD_GATE = {
-  uploading: false,
-  onUploadingChange: () => {},
-  isBlocked: () => false,
-};
 const ROOM_BOTTOM_STICK_THRESHOLD = 80;
-
-function draftUploadBinding(draftKey: string): UploadDraftBinding {
-  return {
-    registryKey: `chat-room:${draftKey}`,
-    getUploads: () => useChatStore.getState().inputDraftAttachments[draftKey] ?? EMPTY_DRAFT_UPLOADS,
-    addUpload: (u) => useChatStore.getState().addInputDraftUpload(draftKey, u),
-    settleUpload: (id, att) => useChatStore.getState().settleInputDraftUpload(draftKey, id, att),
-    failUpload: (id, err) => useChatStore.getState().failInputDraftUpload(draftKey, id, err),
-    removeUpload: (id) => useChatStore.getState().removeInputDraftUpload(draftKey, id),
-    getBody: () => useChatStore.getState().inputDrafts[draftKey] ?? "",
-    appendToBody: (md) => useChatStore.getState().appendToInputDraft(draftKey, md),
-  };
-}
 
 function timeLabel(iso: string, locale: string): string {
   const d = new Date(iso);
@@ -234,42 +177,8 @@ export function ChatRoomView({
   const { mutate: markRead } = useMarkChatRoomRead(roomId);
 
   const draftKey = `room:${roomId}`;
-  const draft = useChatStore((s) => s.inputDrafts[draftKey] ?? "");
-  const setInputDraft = useChatStore((s) => s.setInputDraft);
-  const clearInputDraft = useChatStore((s) => s.clearInputDraft);
-  const storedDraftUploads = useChatStore(
-    (s) => s.inputDraftAttachments[draftKey] ?? EMPTY_DRAFT_UPLOADS,
-  );
-  const uploadBinding = useMemo(() => draftUploadBinding(draftKey), [draftKey]);
-  const uploadEditorRef = useRef<ContentEditorRef | null>(null);
-  const {
-    uploads: draftUploads,
-    attachments: draftAttachments,
-    handleUpload,
-    removeUpload: removeDraftUpload,
-    retryUpload,
-    canRetryUpload,
-    gate: uploadGate,
-    storageRefusal,
-    dismissStorageRefusal,
-  } = useCoordinatedUploads(
-    uploadBinding,
-    storedDraftUploads,
-    EMPTY_UPLOAD_CTX,
-    INERT_UPLOAD_GATE,
-    uploadEditorRef,
-    { attachmentTray: true },
-  );
-  const uploading = uploadGate.uploading;
-  const { isDragOver, dropZoneProps } = useFileDropZone({
-    onDrop: (files) => {
-      for (const file of files) void handleUpload(file);
-    },
-  });
-
-  const [mentionTrigger, setMentionTrigger] = useState<MentionTrigger | null>(null);
-  const [mentionIndex, setMentionIndex] = useState(0);
   const [replyTo, setReplyTo] = useState<ChatRoomMessage | null>(null);
+  const [composerFocusRequest, setComposerFocusRequest] = useState(0);
   const [olderMessages, setOlderMessages] = useState<ChatRoomMessage[]>([]);
   const previousLatestRef = useRef<ChatRoomMessage[]>([]);
   const [olderHasMore, setOlderHasMore] = useState<boolean | null>(null);
@@ -319,10 +228,6 @@ export function ChatRoomView({
   const [addAgentId, setAddAgentId] = useState("");
   const listRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
-  const composerRef = useRef<HTMLDivElement>(null);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const mentionCaretRef = useRef<number | null>(null);
-  const mentionOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const stickToBottomRef = useRef(true);
   const forceScrollRef = useRef(false);
   const lastProgrammaticScrollTopRef = useRef<number | null>(null);
@@ -357,42 +262,12 @@ export function ChatRoomView({
     setDialog("none");
     setEditingTitle(false);
     setConfirmAction(null);
-    setMentionTrigger(null);
-    setMentionIndex(0);
     setReplyTo(null);
     setOlderMessages([]);
     previousLatestRef.current = [];
     setOlderHasMore(null);
     setLoadingOlder(false);
   }, [roomId]);
-
-  useEffect(() => {
-    if (!mentionTrigger) return;
-    const onOutsidePointerDown = (event: Event) => {
-      if (composerRef.current && !composerRef.current.contains(event.target as Node)) {
-        setMentionTrigger(null);
-        setMentionIndex(0);
-      }
-    };
-    document.addEventListener("mousedown", onOutsidePointerDown);
-    document.addEventListener("touchstart", onOutsidePointerDown);
-    document.addEventListener("pointerdown", onOutsidePointerDown);
-    return () => {
-      document.removeEventListener("mousedown", onOutsidePointerDown);
-      document.removeEventListener("touchstart", onOutsidePointerDown);
-      document.removeEventListener("pointerdown", onOutsidePointerDown);
-    };
-  }, [mentionTrigger]);
-
-  useLayoutEffect(() => {
-    const caret = mentionCaretRef.current;
-    if (caret == null) return;
-    mentionCaretRef.current = null;
-    const el = textareaRef.current;
-    if (!el) return;
-    el.focus();
-    el.setSelectionRange(caret, caret);
-  }, [draft]);
 
   useLayoutEffect(() => {
     const anchor = olderScrollAnchorRef.current;
@@ -505,9 +380,11 @@ export function ChatRoomView({
     (a) => !a.archived_at && !memberById.has(a.id),
   );
   const linkedProject = projects.find((p) => p.id === room?.project_id);
+  const leadAgent = room
+    ? agentById.get(room.lead_agent_id) ?? agents.find((a) => a.id === room.lead_agent_id) ?? null
+    : null;
 
-  const mentionOptions = useMemo(() => {
-    const query = mentionTrigger?.query.trim().toLowerCase() ?? "";
+  const roomMentionItems = useMemo<MentionItem[]>(() => {
     const members = room?.members ?? [];
     const ordered = [...members].sort((a, b) => {
       const aLeader = a.role === "leader" || a.agent_id === room?.lead_agent_id ? 0 : 1;
@@ -516,40 +393,24 @@ export function ChatRoomView({
     });
     return ordered
       .filter((member) => !member.archived)
-      .map((member) => ({
-        agentId: member.agent_id,
-        name: (
+      .map((member) => {
+        const isLeader =
+          member.role === "leader" || member.agent_id === room?.lead_agent_id;
+        const name = (
           member.name?.trim() ||
           agentById.get(member.agent_id)?.name ||
           member.agent_id.slice(0, 8)
-        ).trim(),
-        role:
-          member.role === "leader" || member.agent_id === room?.lead_agent_id
-            ? "leader"
-            : "member",
-      }))
-      .filter((member) => !query || member.name.toLowerCase().includes(query));
-  }, [agentById, mentionTrigger?.query, room?.lead_agent_id, room?.members]);
-  const activeMentionIndex =
-    mentionOptions.length === 0 ? 0 : Math.min(mentionIndex, mentionOptions.length - 1);
-
-  useEffect(() => {
-    if (!mentionTrigger) return;
-    mentionOptionRefs.current[activeMentionIndex]?.scrollIntoView?.({ block: "nearest" });
-  }, [activeMentionIndex, mentionOptions.length, mentionTrigger]);
-
-  const insertMention = (agentId: string, name: string) => {
-    const trigger = mentionTrigger;
-    if (!trigger) return;
-    const mention = `[@${escapeMarkdownLabel(name)}](mention://agent/${agentId})`;
-    const before = draft.slice(0, trigger.start);
-    const after = draft.slice(trigger.end);
-    const spacer = /^\s/.test(after) ? "" : " ";
-    mentionCaretRef.current = before.length + mention.length + spacer.length;
-    setInputDraft(draftKey, `${before}${mention}${spacer}${after}`);
-    setMentionTrigger(null);
-    setMentionIndex(0);
-  };
+        ).trim();
+        return {
+          id: member.agent_id,
+          label: name,
+          type: "agent" as const,
+          badge: isLeader
+            ? t(($) => $.room.members.leader)
+            : t(($) => $.room.members.member),
+        };
+      });
+  }, [agentById, room?.lead_agent_id, room?.members, t]);
 
   const messageSenderName = (m: ChatRoomMessage) => {
     if (m.sender_type === "member") {
@@ -561,7 +422,7 @@ export function ChatRoomView({
 
   const handleReply = (message: ChatRoomMessage) => {
     setReplyTo(message);
-    textareaRef.current?.focus();
+    setComposerFocusRequest((value) => value + 1);
   };
 
   const handleLoadOlder = useCallback(async () => {
@@ -604,44 +465,33 @@ export function ChatRoomView({
     }
   }, [hasOlderMessages, messages, roomId, t]);
 
-  const attachPastedFiles = (event: ClipboardEvent<HTMLTextAreaElement>) => {
-    const files: File[] = Array.from(event.clipboardData?.files ?? []);
-    if (files.length === 0) {
-      for (const item of Array.from(event.clipboardData?.items ?? [])) {
-        if (item.kind !== "file") continue;
-        const file = item.getAsFile();
-        if (file) files.push(file);
-      }
-    }
-    if (files.length === 0) return;
-    event.preventDefault();
-    for (const file of files) void handleUpload(file);
-  };
-
-  const handleSend = async () => {
-    const content = draft.trim();
-    const attachmentIds = draftAttachments.map((attachment) => attachment.id);
-    if ((!content && attachmentIds.length === 0) || uploading) return;
+  // Shared ChatInput owns the pessimistic send contract: it keeps the draft,
+  // attachments and reply context until the room API accepts the message, then
+  // commits the draft. `false`/throw leaves everything in place for retry.
+  const handleSend = async (
+    content: string,
+    attachmentIds: string[] | undefined,
+    _commitInput: (options?: { extraDraftKeys?: string[]; clearEditor?: boolean }) => void,
+    _attachments: Attachment[],
+    _options?: { queue?: boolean },
+  ): Promise<boolean> => {
+    const trimmed = content.trim();
+    const hasAttachments = !!attachmentIds && attachmentIds.length > 0;
+    if (!trimmed && !hasAttachments) return false;
     const repliedTo = replyTo;
-    const previousUploads = draftUploads;
     forceScrollRef.current = true;
-    setMentionTrigger(null);
-    setMentionIndex(0);
-    clearInputDraft(draftKey);
     try {
       await sendMessage.mutateAsync({
-        content,
+        content: trimmed,
         replyToMessageId: repliedTo?.id,
-        attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined,
+        attachmentIds: hasAttachments ? attachmentIds : undefined,
       });
       setReplyTo(null);
+      return true;
     } catch (err) {
       forceScrollRef.current = false;
       toastError(err, t(($) => $.room.messages.send_failed));
-      setInputDraft(draftKey, content);
-      if (previousUploads.length > 0) {
-        useChatStore.getState().setInputDraftAttachments(draftKey, previousUploads);
-      }
+      return false;
     }
   };
 
@@ -1037,198 +887,75 @@ export function ChatRoomView({
         </div>
       </div>
 
-      <div className={cn(CHAT_GUTTER, "relative z-10 pb-3 pt-0")}>
-        <div className={CHAT_COLUMN}>
-          <div
-            ref={composerRef}
-            className="relative"
-            onKeyDown={(e) => {
-              if (e.key === "Escape" && mentionTrigger) {
-                e.preventDefault();
-                e.stopPropagation();
-                setMentionTrigger(null);
-                setMentionIndex(0);
-              }
-            }}
-          >
-            {mentionTrigger && (
-              <div
-                role="listbox"
-                aria-label={t(($) => $.room.composer.mention_aria)}
-                className="absolute bottom-full left-0 z-20 mb-1 max-h-72 w-64 max-w-[calc(100%-1rem)] overflow-y-auto rounded-lg border border-surface-border bg-popover p-1 shadow-menu"
-              >
-                {mentionOptions.length === 0 ? (
-                  <div className="px-2 py-1.5 text-caption text-muted-foreground">
-                    {t(($) => $.room.composer.mention_empty)}
-                  </div>
-                ) : (
-                  mentionOptions.map((option, index) => {
-                    const selected = index === activeMentionIndex;
-                    return (
-                      <button
-                        key={option.agentId}
-                        ref={(el) => {
-                          mentionOptionRefs.current[index] = el;
-                        }}
-                        type="button"
-                        role="option"
-                        aria-selected={selected}
-                        className={cn(
-                          "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-body transition-colors hover:bg-accent",
-                          selected && "bg-accent",
-                        )}
-                        onMouseDown={(e) => e.preventDefault()}
-                        onMouseEnter={() => setMentionIndex(index)}
-                        onClick={() => insertMention(option.agentId, option.name)}
-                      >
-                        <ActorAvatar
-                          actorType="agent"
-                          actorId={option.agentId}
-                          name={option.name}
-                          size="sm"
-                          profileLink={false}
-                        />
-                        <span className="min-w-0 flex-1 truncate">{option.name}</span>
-                        <span
-                          className={cn(
-                            "shrink-0 rounded-sm px-1.5 py-0.5 text-micro",
-                            option.role === "leader"
-                              ? "bg-brand/10 text-brand"
-                              : "bg-muted text-muted-foreground",
-                          )}
-                        >
-                          {option.role === "leader"
-                            ? t(($) => $.room.members.leader)
-                            : t(($) => $.room.members.member)}
-                        </span>
-                      </button>
-                    );
-                  })
-                )}
-              </div>
-            )}
+      <ChatInput
+        onSend={handleSend}
+        uploadEnabled
+        draftKeyOverride={draftKey}
+        editorKeyOverride="chat-room-composer"
+        focusRequest={composerFocusRequest}
+        placeholderOverride={t(($) => $.room.composer.placeholder)}
+        inputAriaLabel={t(($) => $.room.composer.input_aria)}
+        projects={projects}
+        projectId={room.project_id ?? null}
+        onProjectChange={(projectId) => void handleProjectChange(projectId)}
+        isProjectUpdating={updateRoom.isPending}
+        mentionMode="room"
+        roomMentionItems={roomMentionItems}
+        roomMentionAriaLabel={t(($) => $.room.composer.mention_aria)}
+        roomMentionEmptyLabel={t(($) => $.room.composer.mention_empty)}
+        voiceEnabled={false}
+        submitOnEnter
+        topSlot={
+          replyTo ? (
             <div
-              {...dropZoneProps}
-              className="relative rounded-lg border border-surface-border bg-surface transition-[border-color,box-shadow] focus-within:border-brand focus-within:ring-2 focus-within:ring-ring/20"
+              data-testid="room-reply-preview"
+              className="flex items-start gap-2 border-b border-surface-border px-3 py-2"
             >
-              {isDragOver && <FileDropOverlay />}
-              {replyTo && (
-                <div
-                  data-testid="room-reply-preview"
-                  className="flex items-start gap-2 border-b border-surface-border px-3 py-2"
-                >
-                  <CornerUpLeft className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                  <div className="min-w-0 flex-1">
-                    <div className="text-micro font-medium text-foreground/80">
-                      {t(($) => $.room.composer.reply_to, {
-                        name: messageSenderName(replyTo),
-                      })}
-                    </div>
-                    <div className="truncate text-caption text-muted-foreground">
-                      {replyTo.content.trim() ||
-                        replyTo.attachments?.map((a) => a.filename).join("、") ||
-                        t(($) => $.room.messages.quoted_unavailable)}
-                    </div>
-                  </div>
-                  <IconButton
-                    label={t(($) => $.room.composer.reply_cancel)}
-                    size="icon-xs"
-                    onClick={() => setReplyTo(null)}
-                  >
-                    <X />
-                  </IconButton>
-                </div>
-              )}
-              {draftUploads.length > 0 && (
-                <ChatAttachmentTray
-                  uploads={draftUploads}
-                  canRetry={canRetryUpload}
-                  onRemove={(upload) => removeDraftUpload(upload.clientUploadId)}
-                  onRetry={(upload) => retryUpload(upload.clientUploadId)}
-                />
-              )}
-              <textarea
-                ref={textareaRef}
-                aria-label={t(($) => $.room.composer.input_aria)}
-                aria-expanded={mentionTrigger !== null}
-                className="min-h-16 w-full resize-none bg-transparent px-3 py-2 text-body outline-none placeholder:text-muted-foreground"
-                placeholder={t(($) => $.room.composer.placeholder)}
-                value={draft}
-                onPaste={attachPastedFiles}
-                onChange={(e) => {
-                  const next = e.target.value;
-                  setInputDraft(draftKey, next);
-                  const caret = e.target.selectionStart ?? next.length;
-                  setMentionTrigger(findMentionTrigger(next, caret));
-                  setMentionIndex(0);
-                }}
-                onKeyDown={(e) => {
-                  if (isImeComposing(e)) return;
-                  if (mentionTrigger) {
-                    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-                      if (mentionOptions.length > 0) {
-                        e.preventDefault();
-                        setMentionIndex((index) => {
-                          const current = Math.min(index, mentionOptions.length - 1);
-                          return (
-                            (current +
-                              (e.key === "ArrowDown" ? 1 : -1) +
-                              mentionOptions.length) %
-                            mentionOptions.length
-                          );
-                        });
-                      }
-                      return;
-                    }
-                    if (e.key === "Enter" && !e.shiftKey) {
-                      const option = mentionOptions[activeMentionIndex];
-                      if (option) {
-                        e.preventDefault();
-                        insertMention(option.agentId, option.name);
-                        return;
-                      }
-                      setMentionTrigger(null);
-                      setMentionIndex(0);
-                    }
-                  }
-                  if (e.key === "Enter" && !e.shiftKey) {
-                    e.preventDefault();
-                    void handleSend();
-                  }
-                }}
+              <CornerUpLeft
+                className="mt-0.5 size-3.5 shrink-0 text-muted-foreground"
+                aria-hidden="true"
               />
-              {storageRefusal && (
-                <StorageLimitNotice
-                  refusal={storageRefusal}
-                  onDismiss={dismissStorageRefusal}
-                  className="mx-2 mb-1"
-                />
-              )}
-              <div className="flex items-center justify-between gap-2 px-2 pb-2">
-                <div className="flex items-center gap-1">
-                  <ChatAddMenu
-                    onSelectFile={(file) => void handleUpload(file)}
-                    projects={projects}
-                    projectId={room.project_id ?? null}
-                    onSelectProject={(projectId) => void handleProjectChange(projectId)}
-                  />
+              <div className="min-w-0 flex-1">
+                <div className="text-micro font-medium text-foreground/80">
+                  {t(($) => $.room.composer.reply_to, {
+                    name: messageSenderName(replyTo),
+                  })}
                 </div>
-                <Button
-                  size="sm"
-                  disabled={
-                    (!draft.trim() && draftAttachments.length === 0) ||
-                    sendMessage.isPending ||
-                    uploading
-                  }
-                  onClick={() => void handleSend()}
-                >
-                  {t(($) => $.room.composer.send)}
-                </Button>
+                <div className="truncate text-caption text-muted-foreground">
+                  {replyTo.content.trim() ||
+                    replyTo.attachments?.map((a) => a.filename).join("、") ||
+                    t(($) => $.room.messages.quoted_unavailable)}
+                </div>
               </div>
+              <IconButton
+                label={t(($) => $.room.composer.reply_cancel)}
+                size="icon-xs"
+                onClick={() => setReplyTo(null)}
+              >
+                <X />
+              </IconButton>
             </div>
-          </div>
-        </div>
-      </div>
+          ) : null
+        }
+        isRunning={activeTasks.length > 0}
+        allowSubmitWhileRunning
+        onStop={() => void handleStopAll()}
+        stopTooltip={t(($) => $.room.composer.stop_tasks)}
+        stopAriaLabel={t(($) => $.room.composer.stop_tasks)}
+        rightAdornment={
+          <ChatModelPicker
+            agent={leadAgent}
+            runtime={null}
+            sessionModel={undefined}
+            sessionThinkingLevel={undefined}
+            onChange={() => {}}
+            readOnly
+            readOnlyHint={t(($) => $.room.composer.model_readonly, {
+              name: leadAgent?.name ?? t(($) => $.room.members.leader),
+            })}
+          />
+        }
+      />
 
       <Dialog
         open={dialog === "members"}

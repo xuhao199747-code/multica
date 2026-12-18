@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createRef, type ReactNode } from "react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { workspaceKeys } from "@multica/core/workspace/queries";
@@ -1211,6 +1211,115 @@ describe("createMentionSuggestion", () => {
 // merges its local cache AHEAD of the server results and only then truncates to
 // MAX_ITEMS — so a cached cancelled row could both outrank and crowd out live
 // work the backend had deliberately ranked above it.
+describe("group room @ mention picker", () => {
+  const roomItems: MentionItem[] = [
+    { id: "agent-lead", label: "队长甲", type: "agent", badge: "队长" },
+    { id: "agent-2", label: "成员乙", type: "agent", badge: "成员" },
+  ];
+
+  beforeEach(() => {
+    searchIssuesMock.mockReset();
+    searchProjectsMock.mockReset();
+    searchProjectsMock.mockResolvedValue({ projects: [], total: 0 });
+    Element.prototype.scrollIntoView = vi.fn();
+  });
+
+  it("filters only the supplied room members and never calls workspace search", () => {
+    const qc = fakeQc({
+      members: [{ user_id: "u1", name: "工作区成员" }],
+      agents: [{ id: "agent-outside", name: "成员丙", archived_at: null }],
+    });
+    const config = createMentionSuggestion(qc, {
+      mode: "room",
+      getRoomItems: () => roomItems,
+      getRoomListLabels: () => ({
+        ariaLabel: "@成员选择器",
+        emptyLabel: "没有匹配的成员",
+      }),
+    });
+
+    expect(config.items!(itemArgs(""))).toEqual(roomItems);
+    expect(config.items!(itemArgs("成员"))).toEqual([roomItems[1]]);
+    expect(config.items!(itemArgs("不存在"))).toEqual([]);
+    expect(searchIssuesMock).not.toHaveBeenCalled();
+    expect(searchProjectsMock).not.toHaveBeenCalled();
+  });
+
+  it("renders a room member listbox with roles and supports keyboard and tap selection", () => {
+    const command = vi.fn<(item: MentionItem) => void>();
+    const ref = createRef<MentionListRef>();
+    render(
+      <ZhI18nWrapper>
+        <MentionList
+          ref={ref}
+          items={roomItems}
+          query=""
+          command={command}
+          roomOnly
+          roomAriaLabel="@成员选择器"
+          roomEmptyLabel="没有匹配的成员"
+        />
+      </ZhI18nWrapper>,
+    );
+
+    const listbox = screen.getByRole("listbox", { name: "@成员选择器" });
+    const options = within(listbox).getAllByRole("option");
+    expect(options).toHaveLength(2);
+    expect(options[0]).toHaveTextContent("队长甲");
+    expect(options[0]).toHaveTextContent("队长");
+    expect(options[1]).toHaveTextContent("成员乙");
+    expect(options[1]).toHaveTextContent("成员");
+    expect(within(listbox).getByTestId("actor-agent-lead")).toBeInTheDocument();
+    expect(within(listbox).getByTestId("actor-agent-2")).toBeInTheDocument();
+    expect(options[0]).toHaveAttribute("aria-selected", "true");
+
+    act(() => {
+      expect(
+        ref.current?.onKeyDown({
+          event: new KeyboardEvent("keydown", { key: "ArrowDown" }),
+        }),
+      ).toBe(true);
+    });
+    expect(within(listbox).getAllByRole("option")[1]).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    act(() => {
+      expect(
+        ref.current?.onKeyDown({
+          event: new KeyboardEvent("keydown", { key: "Enter" }),
+        }),
+      ).toBe(true);
+    });
+    expect(command).toHaveBeenCalledWith(roomItems[1]);
+
+    fireEvent.click(within(listbox).getAllByRole("option")[0]!);
+    expect(command).toHaveBeenCalledWith(roomItems[0]);
+    expect(searchIssuesMock).not.toHaveBeenCalled();
+  });
+
+  it("renders the localized empty state without remote search", () => {
+    render(
+      <ZhI18nWrapper>
+        <MentionList
+          items={[]}
+          query="不存在"
+          command={vi.fn()}
+          roomOnly
+          roomAriaLabel="@成员选择器"
+          roomEmptyLabel="没有匹配的成员"
+        />
+      </ZhI18nWrapper>,
+    );
+
+    expect(screen.getByRole("listbox", { name: "@成员选择器" })).toHaveTextContent(
+      "没有匹配的成员",
+    );
+    expect(searchIssuesMock).not.toHaveBeenCalled();
+    expect(searchProjectsMock).not.toHaveBeenCalled();
+  });
+});
+
 describe("MentionList cancelled demotion", () => {
   beforeEach(() => {
     searchIssuesMock.mockReset();

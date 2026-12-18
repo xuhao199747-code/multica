@@ -30,7 +30,7 @@ import { CHAT_COLUMN, CHAT_GUTTER } from "./chat-column";
 import { useChatStore, DRAFT_NEW_SESSION } from "@multica/core/chat";
 import { attachmentToDraftUpload, type DraftUpload } from "@multica/core/drafts";
 import { createLogger } from "@multica/core/logger";
-import { useShortcut, type ShortcutChord } from "@multica/core/shortcuts";
+import { createShortcutChord, useShortcut, type ShortcutChord } from "@multica/core/shortcuts";
 import { ShortcutKeycaps } from "../../common/shortcut-keycaps";
 import type { MentionItem } from "../../editor/extensions/mention-suggestion";
 import { escapeMarkdownLabel } from "../../editor/utils/escape-markdown-label";
@@ -141,8 +141,28 @@ interface ChatInputProps {
   /** Rendered at the bottom-right of the input bar, before the mic/send
    *  controls — the per-chat model + reasoning-effort picker. */
   rightAdornment?: ReactNode;
+  /** Optional content rendered inside the composer surface above the project
+   *  pill (e.g. group room reply/quoted-message preview). */
+  topSlot?: ReactNode;
   /** Chat @ suggestions: current/recent issue/project entries. */
   contextItems?: MentionItem[];
+  /** Override the @ suggestion source. `room` offers only roomMentionItems
+   *  (group chat member roster) and never contacts the workspace search. */
+  mentionMode?: "default" | "context" | "room";
+  roomMentionItems?: MentionItem[];
+  roomMentionAriaLabel?: string;
+  roomMentionEmptyLabel?: string;
+  /** Override the editor placeholder (group chat uses its own copy). */
+  placeholderOverride?: string;
+  /** Accessible name for the input editor when the host provides one. */
+  inputAriaLabel?: string;
+  /** Group chat turns voice dictation off: the mic and overlays stay hidden. */
+  voiceEnabled?: boolean;
+  /** Plain Enter sends (Shift+Enter newline), preserving group chat's shortcut. */
+  submitOnEnter?: boolean;
+  /** Optional localized stop copy for non-session hosts (group room tasks). */
+  stopTooltip?: ReactNode;
+  stopAriaLabel?: string;
   /** The issue or project the page behind the composer shows. When set, the
    *  composer offers to send it with the next message (Tab, or the button). */
   pageContext?: MentionItem | null;
@@ -201,7 +221,18 @@ export function ChatInput({
   slashSkills,
   leftAdornment,
   rightAdornment,
+  topSlot,
   contextItems,
+  mentionMode: mentionModeOverride,
+  roomMentionItems,
+  roomMentionAriaLabel,
+  roomMentionEmptyLabel,
+  placeholderOverride,
+  inputAriaLabel,
+  voiceEnabled = true,
+  submitOnEnter = false,
+  stopTooltip: stopTooltipOverride,
+  stopAriaLabel: stopAriaLabelOverride,
   pageContext,
   projects = [],
   projectId,
@@ -217,7 +248,8 @@ export function ChatInput({
   const { t } = useT("chat");
   const { t: tEditor } = useT("editor");
   const { t: tIssues } = useT("issues");
-  const sendShortcut = useShortcut("send");
+  const configuredSendShortcut = useShortcut("send");
+  const sendShortcut = submitOnEnter ? createShortcutChord("Enter") : configuredSendShortcut;
   const editorRef = useRef<ContentEditorRef>(null);
   const editorAreaRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLDivElement>(null);
@@ -738,7 +770,7 @@ export function ChatInput({
     editor.focus("end");
   }, [commitDraft, disabled, draftInsertRequest, draftKey, noAgent, onDraftInsertApplied]);
 
-  const placeholder = agentAccessRevoked
+  const placeholder = placeholderOverride ?? (agentAccessRevoked
     ? t(($) => $.input.placeholder_access_revoked)
     : noAgent
     ? t(($) => $.input.placeholder_no_agent)
@@ -750,7 +782,7 @@ export function ChatInput({
         : t(($) => $.input.placeholder_archived)
       : agentName
         ? t(($) => $.input.placeholder_named, { name: agentName })
-        : t(($) => $.input.placeholder_default);
+        : t(($) => $.input.placeholder_default));
 
   const uploadEnabled = !!uploadAllowed && !disabled && !noAgent;
   // Lock only while the send request itself is creating/resolving the target
@@ -772,8 +804,8 @@ export function ChatInput({
     // The editor is shared across sessions and agents; a switch must not
     // carry a transcript (or its send) over to the new conversation.
     scope: draftKeyOverride ?? `${draftKey}:${selectedAgentId ?? ""}`,
-    hidden,
-    disabled: !!disabled || !!noAgent,
+    hidden: hidden || !voiceEnabled,
+    disabled: !!disabled || !!noAgent || !voiceEnabled,
   });
 
   // New drafts keep attachments only in the tray. Legacy drafts may still carry
@@ -863,6 +895,7 @@ export function ChatInput({
           togglePageContext();
         }}
       >
+        {topSlot}
         {showRunHint && (
           <p role="status" className={cn("px-3 pt-2 text-caption", willSteer ? "text-brand" : "text-muted-foreground")}>
             {willSteer
@@ -945,6 +978,7 @@ export function ChatInput({
             key={editorKey}
             ref={editorRef}
             value={inputDraft}
+            ariaLabel={inputAriaLabel}
             placeholder={placeholder}
             onUpdate={(md) => {
               setIsEmpty(!md.trim());
@@ -959,8 +993,12 @@ export function ChatInput({
             onUploadingChange={uploadGate.onUploadingChange}
             attachments={draftAttachments}
             debounceMs={100}
-            mentionMode={contextItems ? "context" : "default"}
+            submitOnPlainEnter={submitOnEnter}
+            mentionMode={mentionModeOverride ?? (contextItems ? "context" : "default")}
             mentionContextItems={contextItems}
+            mentionRoomItems={roomMentionItems}
+            mentionRoomAriaLabel={roomMentionAriaLabel}
+            mentionRoomEmptyLabel={roomMentionEmptyLabel}
             enableSlashCommands={slashSkills !== undefined}
             slashSkills={slashSkills}
             // The bubble menu carries the only affordance that can strip
@@ -972,9 +1010,13 @@ export function ChatInput({
             showBubbleMenu
           />
         </div>
-        <VoiceHud voice={voice} />
-        <VoiceSetupDialog voice={voice} />
-        <VoiceErrorRow voice={voice} className="mx-2 mb-1" />
+        {voiceEnabled && (
+          <>
+            <VoiceHud voice={voice} />
+            <VoiceSetupDialog voice={voice} />
+            <VoiceErrorRow voice={voice} className="mx-2 mb-1" />
+          </>
+        )}
         {storageRefusal && (
           <StorageLimitNotice
             refusal={storageRefusal}
@@ -982,7 +1024,7 @@ export function ChatInput({
             className="mx-2 mb-1"
           />
         )}
-        <ChatInputVoiceOverlay voice={voice} />
+        {voiceEnabled && <ChatInputVoiceOverlay voice={voice} />}
         {(uploadEnabled || projectSelectionEnabled || leftAdornment) && (
           <div
             aria-hidden={voice.showStrip || undefined}
@@ -1015,7 +1057,7 @@ export function ChatInput({
           )}
         >
           {rightAdornment}
-          <VoiceMicButton voice={voice} />
+          {voiceEnabled && <VoiceMicButton voice={voice} />}
           {pageContext && (
             <IconButton
               type="button"
@@ -1063,8 +1105,8 @@ export function ChatInput({
             ariaLabel={uploading
               ? tEditor(($) => $.upload.in_progress)
               : t(($) => $.input.send_tooltip)}
-            stopTooltip={t(($) => $.input.stop_tooltip)}
-            stopAriaLabel={t(($) => $.input.stop_tooltip)}
+            stopTooltip={stopTooltipOverride ?? t(($) => $.input.stop_tooltip)}
+            stopAriaLabel={stopAriaLabelOverride ?? t(($) => $.input.stop_tooltip)}
           />
         </div>
         {uploadEnabled && isDragOver && <FileDropOverlay />}

@@ -110,6 +110,8 @@ export interface MentionItem {
   matchSource?: SearchIssueResult["match_source"];
   /** Present when the target should remain discoverable but cannot be selected. */
   disabledReason?: "agent_runtime_required";
+  /** Optional pre-translated role/context badge (e.g. group room leader/member). */
+  badge?: string;
 }
 
 interface MentionListProps {
@@ -118,6 +120,10 @@ interface MentionListProps {
   command: (item: MentionItem) => void;
   /** Chat context picker: fewer server issues, all server matches under "Search". */
   contextSearch?: boolean;
+  /** Group room picker: only the supplied room members, no remote search. */
+  roomOnly?: boolean;
+  roomAriaLabel?: string;
+  roomEmptyLabel?: string;
 }
 
 export interface MentionListRef {
@@ -377,7 +383,18 @@ function truncateMentionItems(
 }
 
 export const MentionList = forwardRef<MentionListRef, MentionListProps>(
-  function MentionList({ items, query, command, contextSearch = false }, ref) {
+  function MentionList(
+    {
+      items,
+      query,
+      command,
+      contextSearch = false,
+      roomOnly = false,
+      roomAriaLabel,
+      roomEmptyLabel,
+    },
+    ref,
+  ) {
     const { t } = useT("editor");
     const wsId = getCurrentWsId() ?? "";
     const { colorOf: statusColorOf, iconOf: statusIconOf } = useIssueStatuses(wsId);
@@ -403,6 +420,12 @@ export const MentionList = forwardRef<MentionListRef, MentionListProps>(
     useEffect(() => {
       const q = normalizedQuery;
       setServerItems([]);
+
+      if (roomOnly) {
+        setIsSearching(false);
+        setSearchedQuery("");
+        return;
+      }
 
       if (!q) {
         setIsSearching(false);
@@ -467,9 +490,10 @@ export const MentionList = forwardRef<MentionListRef, MentionListProps>(
         clearTimeout(timer);
         controller.abort();
       };
-    }, [contextSearch, normalizedQuery]);
+    }, [contextSearch, normalizedQuery, roomOnly]);
 
     const displayItems = useMemo(() => {
+      if (roomOnly) return items;
       const currentServerItems = searchedQuery === normalizedQuery ? serverItems : [];
       if (!normalizedQuery) {
         return truncateMentionItems(
@@ -508,7 +532,7 @@ export const MentionList = forwardRef<MentionListRef, MentionListProps>(
       // Apply lightweight client-side recent-visit boost to live non-context issues.
       const boosted = boostMentionIssueRows(demoted, recentIssueIds, normalizedQuery);
       return truncateMentionItems(boosted, normalizedQuery, selectedKey);
-    }, [contextSearch, items, normalizedQuery, recentIssueIds, searchedQuery, selectedKey, serverItems]);
+    }, [contextSearch, items, normalizedQuery, recentIssueIds, roomOnly, searchedQuery, selectedKey, serverItems]);
 
     // The single index space for selection. groupItems() re-buckets displayItems
     // (current → recent → search → users → issues); orderedItems is exactly what
@@ -516,8 +540,13 @@ export const MentionList = forwardRef<MentionListRef, MentionListProps>(
     // and scroll all index THIS, so the highlighted row always equals the
     // committed item — there is no second "data order" to drift against.
     const groups = useMemo(
-      () => groupItems(displayItems, normalizedQuery),
-      [displayItems, normalizedQuery],
+      () =>
+        roomOnly
+          ? displayItems.length > 0
+            ? [{ label: "__room", items: displayItems }]
+            : []
+          : groupItems(displayItems, normalizedQuery),
+      [displayItems, normalizedQuery, roomOnly],
     );
     const orderedItems = useMemo(() => groups.flatMap((g) => g.items), [groups]);
 
@@ -543,11 +572,13 @@ export const MentionList = forwardRef<MentionListRef, MentionListProps>(
     const selectItem = useCallback(
       (item: MentionItem | undefined) => {
         if (!item || item.disabledReason) return;
-        const wsId = getCurrentWsId();
-        if (wsId) recordMentionUsage(wsId, item);
+        if (!roomOnly) {
+          const wsId = getCurrentWsId();
+          if (wsId) recordMentionUsage(wsId, item);
+        }
         command(item);
       },
-      [command],
+      [command, roomOnly],
     );
 
     useImperativeHandle(ref, () => ({
@@ -596,6 +627,19 @@ export const MentionList = forwardRef<MentionListRef, MentionListProps>(
     }));
 
     if (orderedItems.length === 0) {
+      if (roomOnly) {
+        return (
+          <div
+            role="listbox"
+            aria-label={roomAriaLabel}
+            data-mc="editor-menu"
+            data-kind="mention"
+            className="rounded-lg border bg-popover p-2 text-caption text-muted-foreground shadow-menu"
+          >
+            {roomEmptyLabel ?? t(($) => $.mention.no_results)}
+          </div>
+        );
+      }
       const isWaitingForServer =
         normalizedQuery !== "" &&
         (isSearching || searchedQuery !== normalizedQuery);
@@ -640,6 +684,7 @@ export const MentionList = forwardRef<MentionListRef, MentionListProps>(
                 : null
             }
             selected={idx === selectedIndex}
+            roomOption={roomOnly}
             onSelect={() => selectItem(item)}
             buttonRef={(el) => { itemRefs.current[idx] = el; }}
           />
@@ -655,6 +700,8 @@ export const MentionList = forwardRef<MentionListRef, MentionListProps>(
     // variant only differs in width / max-height / chrome.
     return (
       <div
+        role={roomOnly ? "listbox" : undefined}
+        aria-label={roomOnly ? roomAriaLabel : undefined}
         data-mc="editor-menu"
         data-kind="mention"
         className={cn(
@@ -667,14 +714,18 @@ export const MentionList = forwardRef<MentionListRef, MentionListProps>(
           // fixed max-height above it or the list can overflow the viewport.
           contextLayout
             ? "max-h-[min(420px,var(--suggestion-available-height,420px))] w-96 rounded-lg shadow-floating"
-            : "max-h-[min(300px,var(--suggestion-available-height,300px))] w-72 rounded-md shadow-menu",
+            : roomOnly
+              ? "max-h-[min(300px,var(--suggestion-available-height,300px))] w-64 rounded-lg shadow-menu"
+              : "max-h-[min(300px,var(--suggestion-available-height,300px))] w-72 rounded-md shadow-menu",
         )}
       >
         {groups.map((group) => (
           <div key={group.label}>
-            <div className="px-3 py-2 text-micro font-semibold uppercase tracking-wide text-muted-foreground">
-              {groupLabel(group.label)}
-            </div>
+            {!roomOnly && (
+              <div className="px-3 py-2 text-micro font-semibold uppercase tracking-wide text-muted-foreground">
+                {groupLabel(group.label)}
+              </div>
+            )}
             {renderRows(group)}
           </div>
         ))}
@@ -690,6 +741,7 @@ function MentionRow({
   statusColor,
   statusIcon,
   selected,
+  roomOption = false,
   onSelect,
   buttonRef,
 }: {
@@ -697,6 +749,7 @@ function MentionRow({
   statusColor?: string | null;
   statusIcon?: string | null;
   selected: boolean;
+  roomOption?: boolean;
   onSelect: () => void;
   buttonRef: (el: HTMLButtonElement | null) => void;
 }) {
@@ -802,6 +855,8 @@ function MentionRow({
     <button
       type="button"
       ref={buttonRef}
+      role={roomOption ? "option" : undefined}
+      aria-selected={roomOption ? selected : undefined}
       aria-disabled={disabledMessage ? true : undefined}
       aria-label={
         disabledMessage ? `${item.label}: ${disabledMessage}` : undefined
@@ -809,18 +864,25 @@ function MentionRow({
       className={`flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-caption transition-colors ${
         selected ? "bg-accent" : disabledMessage ? "" : "hover:bg-accent/50"
       } ${disabledMessage ? "cursor-not-allowed opacity-50" : ""}`}
+      onMouseDown={roomOption ? (event) => event.preventDefault() : undefined}
       onClick={onSelect}
     >
       <ActorAvatar
         actorType={item.type === "all" ? "member" : item.type}
         actorId={item.id}
+        name={item.label}
         size="sm"
-        showStatusDot
+        showStatusDot={!roomOption}
       />
       <span className="truncate font-medium">
         {item.type === "all" ? t(($) => $.mention.all_members) : item.label}
       </span>
-      {item.type === "agent" && (
+      {item.badge && (
+        <Badge variant="outline" className="ml-auto h-4 px-1.5 text-micro">
+          {item.badge}
+        </Badge>
+      )}
+      {item.type === "agent" && !item.badge && (
         <Badge variant="outline" className="ml-auto text-micro h-4 px-1.5">
           {t(($) => $.mention.agent_badge)}
         </Badge>
@@ -989,8 +1051,11 @@ function matchesMentionQuery(item: MentionItem, query: string): boolean {
 }
 
 interface MentionSuggestionOptions {
-  mode?: "default" | "context";
+  mode?: "default" | "context" | "room";
   getContextItems?: () => MentionItem[];
+  /** Group room @ picker: only current room members, supplied by the host. */
+  getRoomItems?: () => MentionItem[];
+  getRoomListLabels?: () => { ariaLabel: string; emptyLabel: string };
   /** Leave guests out of the member list, where the mention leads somewhere they cannot open. */
   hideGuests?: boolean;
   /** Leave squads out, where a squad cannot be asked (doc discussions). */
@@ -1174,6 +1239,11 @@ export function createMentionSuggestion(
       isTriggerArmedAt(editor, range.from) &&
       isMentionBoundary(transaction.doc, range.from),
     items: ({ query }) => {
+      if (options.mode === "room") {
+        return (options.getRoomItems?.() ?? []).filter((item) =>
+          matchesMentionQuery(item, query),
+        );
+      }
       if (options.mode === "context") {
         const normalizedQuery = query.trim();
         const contextItems = (options.getContextItems?.() ?? []).filter((item) => matchesMentionQuery(item, query));
@@ -1190,6 +1260,7 @@ export function createMentionSuggestion(
       // buildSyncItems); re-render the open menu once it lands so the docs
       // appear without another keystroke.
       subscribe: (refresh) => {
+        if (options.mode === "room") return () => {};
         const wsId = getCurrentWsId();
         const cache = qc.getQueryCache?.();
         if (!wsId || !cache) return () => {};
@@ -1198,12 +1269,22 @@ export function createMentionSuggestion(
           if (event.type === "updated" && JSON.stringify(event.query.queryKey) === treeKey) refresh();
         });
       },
-      getProps: (props) => ({
-        items: withCachedDocs(props.items, props.query),
-        query: props.query,
-        command: props.command,
-        contextSearch: options.mode === "context",
-      }),
+      getProps: (props) => {
+        const roomLabels = options.mode === "room"
+          ? options.getRoomListLabels?.()
+          : undefined;
+        return {
+          items: options.mode === "room"
+            ? props.items
+            : withCachedDocs(props.items, props.query),
+          query: props.query,
+          command: props.command,
+          contextSearch: options.mode === "context",
+          roomOnly: options.mode === "room",
+          roomAriaLabel: roomLabels?.ariaLabel,
+          roomEmptyLabel: roomLabels?.emptyLabel,
+        };
+      },
       onKeyDown: (ref, props) => ref?.onKeyDown(props) ?? false,
     }),
   };
