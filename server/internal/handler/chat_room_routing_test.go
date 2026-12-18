@@ -131,8 +131,8 @@ func TestManualRoomMentionsWithoutPicker(t *testing.T) {
 	design := roomMemberInfo{Member: db.ChatRoomMember{AgentID: parseUUID("00000000-0000-0000-0000-000000000003"), Role: "member"}, Agent: db.Agent{Name: "设计同学"}}
 	infos := []roomMemberInfo{lead, dev, design}
 
-	// Hand-typed plain-text mentions must route even though the composer has no
-	// mention picker or auto-completion.
+	// Hand-typed plain-text mentions must route as well as picker-selected
+	// canonical markdown mention links.
 	if targets, all := matchRoomMentions("@研发同学 看下接口报错", infos); all || len(targets) != 1 || targets[0].Agent.Name != "研发同学" {
 		t.Fatalf("plain @member match = %+v all=%v", targets, all)
 	}
@@ -140,6 +140,20 @@ func TestManualRoomMentionsWithoutPicker(t *testing.T) {
 		if targets, all := matchRoomMentions(content, infos); !all || len(targets) != len(infos) {
 			t.Fatalf("%q match = %+v all=%v, want all members", content, targets, all)
 		}
+	}
+}
+
+func TestPickerMentionLinkRoutesAgent(t *testing.T) {
+	lead := roomMemberInfo{Member: db.ChatRoomMember{AgentID: parseUUID("00000000-0000-0000-0000-000000000001"), Role: "leader"}, Agent: db.Agent{Name: "产品队长"}}
+	dev := roomMemberInfo{Member: db.ChatRoomMember{AgentID: parseUUID("00000000-0000-0000-0000-000000000002"), Role: "member"}, Agent: db.Agent{Name: "研发同学"}}
+	design := roomMemberInfo{Member: db.ChatRoomMember{AgentID: parseUUID("00000000-0000-0000-0000-000000000003"), Role: "member"}, Agent: db.Agent{Name: "设计同学"}}
+	infos := []roomMemberInfo{lead, dev, design}
+
+	// The group mention picker inserts `[@Name](mention://agent/<uuid>)`.
+	content := "[@研发同学](mention://agent/00000000-0000-0000-0000-000000000002) 看下接口报错"
+	targets, all := matchRoomMentions(content, infos)
+	if all || len(targets) != 1 || targets[0].Agent.Name != "研发同学" {
+		t.Fatalf("picker mention link match = %+v all=%v, want only 研发同学", targets, all)
 	}
 }
 

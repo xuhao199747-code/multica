@@ -480,6 +480,8 @@
       "load_older_failed": "Échec du chargement des messages plus anciens"
     },
     "composer": {
+      "mention_aria": "Sélecteur de mentions @",
+      "mention_empty": "Aucun membre correspondant",
       "input_aria": "Message de la discussion de groupe",
       "placeholder": "Écrivez au groupe…",
       "send": "Envoyer",
