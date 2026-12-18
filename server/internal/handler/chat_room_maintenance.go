@@ -424,6 +424,15 @@ func (h *Handler) scheduleDutyChatRoomMaintenance(ctx context.Context, room db.C
 	if err != nil || now.Sub(lastActivity) < quiet {
 		return false
 	}
+	// Defer background upkeep while the room still has an active visible reply
+	// or an active hidden route: creating maintenance work now would compete
+	// with the request that still needs the duty runtime's slots.
+	if visible, verr := h.Queries.CountActiveVisibleChatRoomTasks(ctx, room.ID); verr == nil && visible > 0 {
+		return false
+	}
+	if routing, rerr := h.Queries.HasActiveChatRoomTaskByKind(ctx, room.ID, service.ChatRoomInternalKindRoute); rerr == nil && routing {
+		return false
+	}
 	roomKey := uuidToString(room.ID)
 	recent, err := h.Queries.ListRecentChatRoomInternalTasks(ctx, room.ID, 40)
 	if err != nil {

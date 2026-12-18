@@ -26,7 +26,7 @@ func runChatRoomSweeper(ctx context.Context, h *handler.Handler, timeout time.Du
 	})
 }
 
-// runChatRoomRouteSweeper enforces the hard route-fallback deadline (<= 15s)
+// runChatRoomRouteSweeper enforces the hard route-fallback deadline (~32s)
 // with a dedicated short sweep interval instead of waiting for the 30s sweeper.
 func runChatRoomRouteSweeper(ctx context.Context, h *handler.Handler, timeout time.Duration) {
 	runPeriodicSweep(ctx, chatRoomRouteSweepInterval, func() {

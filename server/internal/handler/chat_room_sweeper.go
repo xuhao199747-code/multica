@@ -19,17 +19,17 @@ const (
 	// normal daemon completion path still finishes tasks long before this.
 	DefaultChatRoomTaskTimeout = 15 * time.Minute
 	// DefaultChatRoomInternalTaskTimeout bounds hidden memory_review /
-	// room_summary tasks much more tightly than visible user tasks so a stuck
-	// background task releases the runtime quickly.
-	DefaultChatRoomInternalTaskTimeout = 2 * time.Minute
-	// DefaultChatRoomRouteTaskTimeout bounds the hidden routing turn.
-	// Routing must stay short; a timed-out route falls back to a visible leader
-	// reply instead of leaving the user waiting. Together with the dedicated
-	// 2s route sweeper this keeps worst-case fallback <= 14s (contract: <= 15s).
-	DefaultChatRoomRouteTaskTimeout = 12 * time.Second
+	// room_summary tasks. Real model runs (especially concurrent ones) can take
+	// around two minutes, so 5 minutes leaves room for normal completion while
+	// still releasing a truly stuck runtime.
+	DefaultChatRoomInternalTaskTimeout = 5 * time.Minute
+	// DefaultChatRoomRouteTaskTimeout bounds the hidden routing turn. Real
+	// runtime routing can take ~11s+, so 30s leaves headroom; together with the
+	// dedicated 2s route sweeper worst-case fallback is about 32s.
+	DefaultChatRoomRouteTaskTimeout = 30 * time.Second
 	// ChatRoomRouteSweepInterval is the dedicated short sweep cadence for
 	// hidden route tasks. It is independent from the 30s visible-task sweeper
-	// so a 12s timeout is actually enforced within the 15s SLA.
+	// so the 30s deadline is enforced within about 32s.
 	ChatRoomRouteSweepInterval = 2 * time.Second
 	chatRoomSweepBatchSize     = 100
 )

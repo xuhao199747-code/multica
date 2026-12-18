@@ -168,9 +168,10 @@ func TestChatRoomDuty_OfflineAndTimeoutFallbackWithinSLA(t *testing.T) {
 	ctx := context.Background()
 	fx, _, dutyRuntimeID := setupDutyRouteRoom(t)
 
-	// Contract: route deadline + sweep cadence must stay inside 15s.
-	if got := DefaultChatRoomRouteTaskTimeout + ChatRoomRouteSweepInterval; got > 15*time.Second {
-		t.Fatalf("route worst-case fallback = %s, want <= 15s", got)
+	// Contract: route deadline is 30s and the 2s sweep cadence bounds the
+	// worst-case fallback to about 32s.
+	if got := DefaultChatRoomRouteTaskTimeout + ChatRoomRouteSweepInterval; got > 32*time.Second {
+		t.Fatalf("route worst-case fallback = %s, want <= 32s", got)
 	}
 
 	// Runtime offline before send: immediate leader fallback, no hidden route.
@@ -197,8 +198,16 @@ func TestChatRoomDuty_OfflineAndTimeoutFallbackWithinSLA(t *testing.T) {
 		t.Fatalf("online duty route returned visible tasks too early: %+v", routedTasks)
 	}
 	route := roomTaskByKind(t, fx2.RoomID, service.ChatRoomInternalKindRoute)
+	// A route aged 13s must now survive (the previous 12s timeout cut real ~11s
+	// model runs off right at the boundary).
 	if _, err := testPool.Exec(ctx, `UPDATE chat_room_task SET created_at = now() - interval '13 seconds' WHERE id = $1`, uuidToString(route.ID)); err != nil {
 		t.Fatalf("age route task: %v", err)
+	}
+	if n := testHandler.SweepStaleChatRoomRouteTasks(ctx, DefaultChatRoomRouteTaskTimeout, 100); n != 0 {
+		t.Fatalf("30s route timeout swept route aged 13s: %d", n)
+	}
+	if _, err := testPool.Exec(ctx, `UPDATE chat_room_task SET created_at = now() - interval '31 seconds' WHERE id = $1`, uuidToString(route.ID)); err != nil {
+		t.Fatalf("age route task past timeout: %v", err)
 	}
 	if n := testHandler.SweepStaleChatRoomRouteTasks(ctx, DefaultChatRoomRouteTaskTimeout, 100); n == 0 {
 		t.Fatal("route sweeper did not fail stale route task")
@@ -236,7 +245,7 @@ func TestChatRoomDuty_BusyRuntimeFallsBackWithoutPreempting(t *testing.T) {
 		t.Fatalf("busy runtime route returned visible tasks immediately: %+v", tasks)
 	}
 	route := roomTaskByKind(t, fx.RoomID, service.ChatRoomInternalKindRoute)
-	if _, err := testPool.Exec(ctx, `UPDATE chat_room_task SET created_at = now() - interval '13 seconds' WHERE id = $1`, uuidToString(route.ID)); err != nil {
+	if _, err := testPool.Exec(ctx, `UPDATE chat_room_task SET created_at = now() - interval '31 seconds' WHERE id = $1`, uuidToString(route.ID)); err != nil {
 		t.Fatalf("age route task: %v", err)
 	}
 	if n := testHandler.SweepStaleChatRoomRouteTasks(ctx, DefaultChatRoomRouteTaskTimeout, 100); n == 0 {
@@ -616,6 +625,61 @@ func TestChatRoomDuty_GenericWorkspaceUpdatePreservesDutySettings(t *testing.T) 
 	}
 	if settings["github_enabled"] != false {
 		t.Fatalf("generic settings update did not save unrelated key: %s", raw)
+	}
+}
+
+func TestChatRoomDuty_TimeoutThresholds(t *testing.T) {
+	if DefaultChatRoomRouteTaskTimeout != 30*time.Second {
+		t.Fatalf("route timeout = %s, want 30s", DefaultChatRoomRouteTaskTimeout)
+	}
+	if ChatRoomRouteSweepInterval != 2*time.Second {
+		t.Fatalf("route sweep interval = %s, want 2s", ChatRoomRouteSweepInterval)
+	}
+	if got := DefaultChatRoomRouteTaskTimeout + ChatRoomRouteSweepInterval; got != 32*time.Second {
+		t.Fatalf("route worst-case fallback = %s, want 32s", got)
+	}
+	if DefaultChatRoomInternalTaskTimeout != 5*time.Minute {
+		t.Fatalf("internal maintenance timeout = %s, want 5m", DefaultChatRoomInternalTaskTimeout)
+	}
+}
+
+func TestChatRoomDuty_MaintenanceDefersWhileRouteOrVisibleTaskActive(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	// Active visible task: deterministic @mention creates a queued visible root.
+	fx, _, _ := setupDutyRouteRoom(t)
+	seedRoomMessage(t, fx.RoomID, "历史消息")
+	makeRoomQuiet(t, fx.RoomID)
+	_, tasks := sendRoomMessage(t, fx.RoomID, "@"+fx.Names[fx.Members[1]]+" 请回答一下")
+	if len(tasks) == 0 {
+		t.Fatal("deterministic mention did not create a visible task")
+	}
+	makeRoomQuiet(t, fx.RoomID)
+	if testHandler.scheduleChatRoomInternalMaintenance(ctx, parseUUID(fx.RoomID), time.Now(), ChatRoomInternalQuietPeriod) {
+		t.Fatal("maintenance scheduled while a visible task is active")
+	}
+	if got := len(roomInternalTasks(t, fx.RoomID)); got != 0 {
+		t.Fatalf("active visible task did not defer maintenance: %d internal tasks", got)
+	}
+
+	// Active hidden route task: ambiguous message creates a queued route.
+	fx2 := newChatRoomTestFixture(t, "", 2)
+	setRoomAgentProfile(t, fx2.Members[1], "负责视觉设计、海报和界面配色", "")
+	setRoomAgentProfile(t, fx2.Members[2], "负责运营推广、市场活动和内容策划", "")
+	seedRoomMessage(t, fx2.RoomID, "历史消息")
+	makeRoomQuiet(t, fx2.RoomID)
+	_, routed := sendRoomMessage(t, fx2.RoomID, "这个合作方案想请两位都出出主意")
+	if len(routed) != 0 || roomTaskCountByKind(t, fx2.RoomID, service.ChatRoomInternalKindRoute) != 1 {
+		t.Fatalf("expected one active hidden route task, routes=%d visible=%+v", roomTaskCountByKind(t, fx2.RoomID, service.ChatRoomInternalKindRoute), routed)
+	}
+	makeRoomQuiet(t, fx2.RoomID)
+	if testHandler.scheduleChatRoomInternalMaintenance(ctx, parseUUID(fx2.RoomID), time.Now(), ChatRoomInternalQuietPeriod) {
+		t.Fatal("maintenance scheduled while a hidden route task is active")
+	}
+	for _, task := range roomInternalTasks(t, fx2.RoomID) {
+		if task.Kind != service.ChatRoomInternalKindRoute {
+			t.Fatalf("active route did not defer maintenance: %+v", task)
+		}
 	}
 }
 
