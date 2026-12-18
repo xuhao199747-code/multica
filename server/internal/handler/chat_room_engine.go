@@ -777,7 +777,7 @@ func (h *Handler) populateChatRoomClaim(ctx context.Context, task *db.AgentTaskQ
 		resp.ChatRoom = &ChatRoomRunContext{
 			RoomID:          uuidToString(room.ID),
 			Title:           room.Title,
-			Instructions:    room.Instructions,
+			Instructions:    "",
 			Role:            "leader",
 			IsLeader:        true,
 			RoomTaskID:      uuidToString(roomTask.ID),

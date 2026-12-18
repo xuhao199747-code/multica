@@ -51,10 +51,24 @@ func runtimeSupportsChatRoomInternal(metadata []byte) bool {
 }
 
 // runtimeSupportsChatRoomDuty gates the workspace-level duty-agent path. It
-// requires the explicit capability advertised by a runtime that understands the
-// hidden-duty contract; a legacy phase number alone is never enough.
+// requires the explicit isolated-duty capability advertised by a runtime that
+// executes hidden tasks with no persona/skills/MCP and provider-level tool
+// blocking; a legacy phase number or the old unisolated duty capability alone
+// is never enough.
 func runtimeSupportsChatRoomDuty(metadata []byte) bool {
-	return runtimeHasCapability(metadata, protocol.DaemonCapabilityChatRoomDutyV1)
+	return runtimeHasCapability(metadata, protocol.DaemonCapabilityChatRoomDutyIsolatedV1)
+}
+
+// dutyProviderSupported mirrors the daemon's fail-closed provider allowlist:
+// only providers that can hard-disable tools for hidden duty runs can host a
+// duty agent.
+func dutyProviderSupported(provider string) bool {
+	switch provider {
+	case "opencode", "claude", "codex":
+		return true
+	default:
+		return false
+	}
 }
 
 func chatRoomRunContextView(m ChatRoomMessageView) string {

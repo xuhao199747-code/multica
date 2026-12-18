@@ -426,6 +426,9 @@ func loadSquadMemberSkillNames(ctx context.Context, q *db.Queries, members []db.
 // can't be resolved or should be skipped (e.g. archived agent).
 func renderMemberRow(ctx context.Context, q *db.Queries, m db.SquadMember, skillNamesByAgentID map[string][]string, skillsLoaded bool) string {
 	id := util.UUIDToString(m.MemberID)
+	if m.MemberType == "agent" && agentIsDutyQuery(ctx, q, m.MemberID) {
+		return ""
+	}
 	role := strings.TrimSpace(m.Role)
 	switch m.MemberType {
 	case "agent":

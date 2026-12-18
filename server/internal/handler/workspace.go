@@ -1784,6 +1784,13 @@ func (h *Handler) deleteWorkspaceDataTimed(ctx context.Context, wsID pgtype.UUID
 			},
 		},
 		{
+			name: "delete duty agent bindings",
+			run: func() error {
+				_, err := tx.Exec(ctx, `DELETE FROM agent_duty_binding WHERE workspace_id = $1`, wsID)
+				return err
+			},
+		},
+		{
 			name: "delete chat room data",
 			run: func() error {
 				for _, stmt := range []string{

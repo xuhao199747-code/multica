@@ -438,7 +438,7 @@ export function ChatRoomView({
     [activeTasks, persistedTaskIds, persistedMessageIds],
   );
   const availableToAdd = agents.filter(
-    (a) => !a.archived_at && !memberById.has(a.id),
+    (a) => !a.archived_at && !a.is_duty_agent && !memberById.has(a.id),
   );
   const linkedProject = projects.find((p) => p.id === room?.project_id);
 
@@ -450,7 +450,7 @@ export function ChatRoomView({
       return aLeader - bLeader;
     });
     return ordered
-      .filter((member) => !member.archived)
+      .filter((member) => !member.archived && !agentById.get(member.agent_id)?.is_duty_agent)
       .map((member) => {
         const isLeader =
           member.role === "leader" || member.agent_id === room?.lead_agent_id;

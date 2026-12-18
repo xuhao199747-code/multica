@@ -254,6 +254,9 @@ type TaskContextForEnv struct {
 	// Initiator* carry the run's authorization human through the existing
 	// daemon claim fields. The name and email are per-turn context, not part of
 	// the runtime brief. Empty when the run has no originator. See GH-8674.
+	// InternalDuty marks a hidden group-chat duty run. It gets only the fixed
+	// duty brief and no agent/workspace/project/skill prompt material.
+	InternalDuty   bool
 	InitiatorType  string
 	InitiatorID    string
 	InitiatorName  string

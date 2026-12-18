@@ -1060,16 +1060,113 @@ func (q *Queries) ListStaleChatRoomRouteTasks(ctx context.Context, routeBefore t
 	return scanChatRoomTasks(rows)
 }
 
+// DutyAgentBinding marks a user agent as the platform-level hidden duty agent.
+// A runtime can hold at most one duty agent (enforced by
+// idx_agent_duty_binding_runtime); the workspace settings keep pointing at the
+// active selection for compatibility with existing installations.
+type DutyAgentBinding struct {
+	AgentID     pgtype.UUID
+	WorkspaceID pgtype.UUID
+	RuntimeID   pgtype.UUID
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+}
+
 // SetWorkspaceChatRoomDutyAgent updates the workspace's duty-agent settings
-// atomically without replacing unrelated settings keys.
+// and keeps the platform-level duty identity in sync. Selecting a new agent
+// replaces the workspace's previous duty binding so a runtime never keeps two
+// duty agents; clearing the selection removes the binding as well.
 func (q *Queries) SetWorkspaceChatRoomDutyAgent(ctx context.Context, workspaceID pgtype.UUID, agentID string, enabled bool) error {
-	_, err := q.db.Exec(ctx, `
+	if _, err := q.db.Exec(ctx, `
 		UPDATE workspace
 		SET settings = jsonb_set(
 		        jsonb_set(COALESCE(settings, '{}'::jsonb), '{chat_room_duty_agent_id}', to_jsonb($2::text), true),
 		        '{chat_room_duty_agent_enabled}', to_jsonb($3::boolean), true),
 		    updated_at = now()
-		WHERE id = $1`, workspaceID, agentID, enabled)
+		WHERE id = $1`, workspaceID, agentID, enabled); err != nil {
+		return err
+	}
+	if _, err := q.db.Exec(ctx, `DELETE FROM agent_duty_binding WHERE workspace_id = $1`, workspaceID); err != nil {
+		return err
+	}
+	if agentID == "" {
+		return nil
+	}
+	_, err := q.db.Exec(ctx, `
+		INSERT INTO agent_duty_binding (agent_id, workspace_id, runtime_id)
+		SELECT a.id, a.workspace_id, a.runtime_id
+		FROM agent a
+		WHERE a.id = $2::uuid
+		  AND a.workspace_id = $1
+		  AND a.kind = 'user'
+		  AND a.archived_at IS NULL
+		  AND a.runtime_id IS NOT NULL
+		ON CONFLICT (agent_id) DO UPDATE
+		SET workspace_id = EXCLUDED.workspace_id,
+		    runtime_id = EXCLUDED.runtime_id,
+		    updated_at = now()`, workspaceID, agentID)
+	return err
+}
+
+func scanDutyAgentBinding(row pgx.Row) (DutyAgentBinding, error) {
+	var b DutyAgentBinding
+	err := row.Scan(&b.AgentID, &b.WorkspaceID, &b.RuntimeID, &b.CreatedAt, &b.UpdatedAt)
+	return b, err
+}
+
+func (q *Queries) GetDutyAgentBinding(ctx context.Context, agentID pgtype.UUID) (DutyAgentBinding, error) {
+	return scanDutyAgentBinding(q.db.QueryRow(ctx, `
+		SELECT agent_id, workspace_id, runtime_id, created_at, updated_at
+		FROM agent_duty_binding WHERE agent_id = $1`, agentID))
+}
+
+func (q *Queries) ListDutyAgentBindingsByWorkspace(ctx context.Context, workspaceID pgtype.UUID) ([]DutyAgentBinding, error) {
+	rows, err := q.db.Query(ctx, `
+		SELECT agent_id, workspace_id, runtime_id, created_at, updated_at
+		FROM agent_duty_binding WHERE workspace_id = $1 ORDER BY created_at ASC`, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DutyAgentBinding
+	for rows.Next() {
+		var b DutyAgentBinding
+		if err := rows.Scan(&b.AgentID, &b.WorkspaceID, &b.RuntimeID, &b.CreatedAt, &b.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+// AgentIsDuty reports whether the agent is currently bound as a duty agent.
+func (q *Queries) AgentIsDuty(ctx context.Context, agentID pgtype.UUID) (bool, error) {
+	var exists bool
+	err := q.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM agent_duty_binding WHERE agent_id = $1)`, agentID).Scan(&exists)
+	return exists, err
+}
+
+// ListDutyAgentIDsByWorkspace returns the workspace's duty agent ids.
+func (q *Queries) ListDutyAgentIDsByWorkspace(ctx context.Context, workspaceID pgtype.UUID) ([]pgtype.UUID, error) {
+	rows, err := q.db.Query(ctx, `SELECT agent_id FROM agent_duty_binding WHERE workspace_id = $1`, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []pgtype.UUID
+	for rows.Next() {
+		var id pgtype.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// DeleteDutyAgentBindingForAgent removes the duty marker for one agent.
+func (q *Queries) DeleteDutyAgentBindingForAgent(ctx context.Context, agentID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, `DELETE FROM agent_duty_binding WHERE agent_id = $1`, agentID)
 	return err
 }
 

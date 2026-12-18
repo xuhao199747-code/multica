@@ -40,20 +40,35 @@ type chatRoomDutyAgentState struct {
 	Reason        string
 }
 
+type ChatRoomDutyBindingResponse struct {
+	AgentID       string `json:"agent_id"`
+	AgentName     string `json:"agent_name"`
+	RuntimeID     string `json:"runtime_id"`
+	RuntimeName   string `json:"runtime_name"`
+	RuntimeStatus string `json:"runtime_status"`
+	RuntimeOnline bool   `json:"runtime_online"`
+	RuntimeBusy   bool   `json:"runtime_busy"`
+	SupportsDuty  bool   `json:"supports_duty"`
+	Available     bool   `json:"available"`
+	Selected      bool   `json:"selected"`
+}
+
 type ChatRoomDutyAgentResponse struct {
-	AgentID            string `json:"agent_id"`
-	AgentName          string `json:"agent_name"`
-	Enabled            bool   `json:"enabled"`
-	RuntimeID          string `json:"runtime_id"`
-	RuntimeName        string `json:"runtime_name"`
-	RuntimeStatus      string `json:"runtime_status"`
-	RuntimeOnline      bool   `json:"runtime_online"`
-	RuntimeBusy        bool   `json:"runtime_busy"`
-	AgentActiveTasks   int64  `json:"agent_active_tasks"`
-	RuntimeActiveTasks int64  `json:"runtime_active_tasks"`
-	SupportsDuty       bool   `json:"supports_duty"`
-	Available          bool   `json:"available"`
-	FallbackReason     string `json:"fallback_reason,omitempty"`
+	AgentID            string                        `json:"agent_id"`
+	AgentName          string                        `json:"agent_name"`
+	IsDutyAgent        bool                          `json:"is_duty_agent"`
+	Enabled            bool                          `json:"enabled"`
+	RuntimeID          string                        `json:"runtime_id"`
+	RuntimeName        string                        `json:"runtime_name"`
+	RuntimeStatus      string                        `json:"runtime_status"`
+	RuntimeOnline      bool                          `json:"runtime_online"`
+	RuntimeBusy        bool                          `json:"runtime_busy"`
+	AgentActiveTasks   int64                         `json:"agent_active_tasks"`
+	RuntimeActiveTasks int64                         `json:"runtime_active_tasks"`
+	SupportsDuty       bool                          `json:"supports_duty"`
+	Available          bool                          `json:"available"`
+	FallbackReason     string                        `json:"fallback_reason,omitempty"`
+	Bindings           []ChatRoomDutyBindingResponse `json:"bindings"`
 }
 
 func parseChatRoomDutyConfig(raw []byte) chatRoomDutyConfig {
@@ -121,6 +136,11 @@ func (h *Handler) resolveChatRoomDutyAgent(ctx context.Context, workspaceID pgty
 		state.Reason = "no_runtime"
 		return state, nil
 	}
+	binding, berr := h.Queries.GetDutyAgentBinding(ctx, agent.ID)
+	if berr != nil || binding.WorkspaceID != workspaceID || binding.RuntimeID != agent.RuntimeID {
+		state.Reason = "agent_unavailable"
+		return state, nil
+	}
 	runtime, err := h.Queries.GetAgentRuntime(ctx, agent.RuntimeID)
 	if err != nil || runtime.WorkspaceID != workspaceID {
 		state.Reason = "no_runtime"
@@ -129,7 +149,7 @@ func (h *Handler) resolveChatRoomDutyAgent(ctx context.Context, workspaceID pgty
 	state.Runtime = runtime
 	state.HasRuntime = true
 	state.RuntimeOnline = runtime.Status == "online"
-	state.SupportsDuty = runtimeSupportsChatRoomDuty(runtime.Metadata)
+	state.SupportsDuty = runtimeSupportsChatRoomDuty(runtime.Metadata) && dutyProviderSupported(runtime.Provider)
 	switch {
 	case !state.Config.Enabled:
 		state.Reason = "disabled"
@@ -147,11 +167,13 @@ func (h *Handler) resolveChatRoomDutyAgent(ctx context.Context, workspaceID pgty
 func (h *Handler) chatRoomDutyStatusResponse(ctx context.Context, state chatRoomDutyAgentState) ChatRoomDutyAgentResponse {
 	resp := ChatRoomDutyAgentResponse{
 		AgentID:        state.Config.AgentID,
+		IsDutyAgent:    state.HasAgent,
 		Enabled:        state.Config.Enabled,
 		SupportsDuty:   state.SupportsDuty,
 		Available:      state.Available,
 		FallbackReason: state.Reason,
 		RuntimeOnline:  state.RuntimeOnline,
+		Bindings:       []ChatRoomDutyBindingResponse{},
 	}
 	if state.HasAgent {
 		resp.AgentName = state.Agent.Name
@@ -171,6 +193,34 @@ func (h *Handler) chatRoomDutyStatusResponse(ctx context.Context, state chatRoom
 			resp.RuntimeActiveTasks = active
 			if active > 0 {
 				resp.RuntimeBusy = true
+			}
+		}
+	}
+	if state.WorkspaceID.Valid {
+		if bindings, berr := h.Queries.ListDutyAgentBindingsByWorkspace(ctx, state.WorkspaceID); berr == nil {
+			for _, b := range bindings {
+				item := ChatRoomDutyBindingResponse{
+					AgentID:   uuidToString(b.AgentID),
+					RuntimeID: uuidToString(b.RuntimeID),
+					Selected:  state.HasAgent && b.AgentID == state.Agent.ID,
+				}
+				if agent, aerr := h.Queries.GetAgent(ctx, b.AgentID); aerr == nil {
+					item.AgentName = agent.Name
+				}
+				if runtime, rerr := h.Queries.GetAgentRuntime(ctx, b.RuntimeID); rerr == nil {
+					item.RuntimeStatus = runtime.Status
+					item.RuntimeOnline = runtime.Status == "online"
+					item.RuntimeName = runtime.Name
+					if strings.TrimSpace(runtime.CustomName.String) != "" {
+						item.RuntimeName = runtime.CustomName.String
+					}
+					item.SupportsDuty = runtimeSupportsChatRoomDuty(runtime.Metadata) && dutyProviderSupported(runtime.Provider)
+					item.Available = item.RuntimeOnline && item.SupportsDuty
+					if active, cerr := h.Queries.CountActiveTasksByRuntime(ctx, runtime.ID); cerr == nil && active > 0 {
+						item.RuntimeBusy = true
+					}
+				}
+				resp.Bindings = append(resp.Bindings, item)
 			}
 		}
 	}
@@ -253,13 +303,28 @@ func (h *Handler) UpdateChatRoomDutyAgent(w http.ResponseWriter, r *http.Request
 			writeError(w, http.StatusBadRequest, "agent runtime is not available in this workspace")
 			return
 		}
-		if !runtimeSupportsChatRoomDuty(runtime.Metadata) {
-			writeError(w, http.StatusBadRequest, "agent runtime does not support chat-room-duty-v1; update the runtime first")
+		if !runtimeSupportsChatRoomDuty(runtime.Metadata) || !dutyProviderSupported(runtime.Provider) {
+			writeError(w, http.StatusBadRequest, "agent runtime does not support chat-room-duty-isolated-v1; update the runtime first")
 			return
 		}
 		agentID = uuidToString(agent.ID)
 	}
-	if err := h.Queries.SetWorkspaceChatRoomDutyAgent(r.Context(), wsUUID, agentID, enabled); err != nil {
+	if err := func() error {
+		tx, err := h.TxStarter.Begin(r.Context())
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback(r.Context())
+		qtx := h.Queries.WithTx(tx)
+		if err := qtx.SetWorkspaceChatRoomDutyAgent(r.Context(), wsUUID, agentID, enabled); err != nil {
+			return err
+		}
+		return tx.Commit(r.Context())
+	}(); err != nil {
+		if isUniqueViolation(err) {
+			writeError(w, http.StatusConflict, "this runtime is already bound to another duty agent")
+			return
+		}
 		slog.Warn("update chat room duty agent failed", "workspace_id", wsID, "error", err)
 		writeError(w, http.StatusInternalServerError, "failed to update chat room duty agent")
 		return

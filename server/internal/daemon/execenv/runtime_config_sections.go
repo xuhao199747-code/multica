@@ -1276,6 +1276,9 @@ type briefSegment struct {
 // buildMetaSkillSegments builds the brief and reports, in order, the spans
 // that make it up. The spans concatenate to the brief.
 func buildMetaSkillSegments(provider string, ctx TaskContextForEnv) (string, []briefSegment) {
+	if ctx.InternalDuty {
+		return internalDutyRuntimeBrief, []briefSegment{{kind: briefSegmentRules, text: internalDutyRuntimeBrief}}
+	}
 	var b strings.Builder
 	var segments []briefSegment
 	start, kind := 0, briefSegmentRules

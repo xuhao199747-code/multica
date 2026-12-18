@@ -308,6 +308,9 @@ func (h *Handler) buildChatRoomResponse(ctx context.Context, room db.ChatRoom, d
 	}
 	resp.Members = make([]ChatRoomMemberResponse, 0, len(members))
 	for _, m := range members {
+		if h.agentIsDuty(ctx, m.AgentID) {
+			continue
+		}
 		item := ChatRoomMemberResponse{
 			AgentID:   uuidToString(m.AgentID),
 			Role:      m.Role,
@@ -449,6 +452,10 @@ func (h *Handler) CreateChatRoom(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "squad leader is unavailable")
 		return
 	}
+	if h.agentIsDuty(r.Context(), lead.ID) {
+		writeError(w, http.StatusBadRequest, "duty agent cannot lead or join an ordinary group chat room")
+		return
+	}
 	if !h.canInvokeAgent(r.Context(), lead, actorType, actorID, h.invokeOriginatorFromRequest(r, actorType, actorID), workspaceID) {
 		writeError(w, http.StatusForbidden, "you do not have access to the squad leader")
 		return
@@ -476,7 +483,7 @@ func (h *Handler) CreateChatRoom(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		agent, aerr := h.Queries.GetAgentInWorkspace(r.Context(), db.GetAgentInWorkspaceParams{ID: m.MemberID, WorkspaceID: wsUUID})
-		if aerr != nil || agent.ArchivedAt.Valid {
+		if aerr != nil || agent.ArchivedAt.Valid || h.agentIsDuty(r.Context(), agent.ID) {
 			continue
 		}
 		if !h.canInvokeAgent(r.Context(), agent, actorType, actorID, h.invokeOriginatorFromRequest(r, actorType, actorID), workspaceID) {
@@ -785,6 +792,10 @@ func (h *Handler) AddChatRoomMember(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "agent not found")
 		return
 	}
+	if h.agentIsDuty(r.Context(), agent.ID) {
+		writeError(w, http.StatusBadRequest, "duty agent cannot join group chat rooms")
+		return
+	}
 	actorType, actorID := h.resolveActor(r, userID, workspaceID)
 	if !h.canInvokeAgent(r.Context(), agent, actorType, actorID, h.invokeOriginatorFromRequest(r, actorType, actorID), workspaceID) {
 		writeError(w, http.StatusForbidden, "you do not have access to this agent")
@@ -860,8 +871,10 @@ func (h *Handler) SyncChatRoomMembers(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "squad not found")
 		return
 	}
-	if _, err := h.Queries.AddChatRoomMember(r.Context(), dbid.NewV7(), room.ID, squad.LeaderID, "leader"); err != nil {
-		slog.Warn("sync room squad leader failed", "room_id", uuidToString(room.ID), "error", err)
+	if !h.agentIsDuty(r.Context(), squad.LeaderID) {
+		if _, err := h.Queries.AddChatRoomMember(r.Context(), dbid.NewV7(), room.ID, squad.LeaderID, "leader"); err != nil {
+			slog.Warn("sync room squad leader failed", "room_id", uuidToString(room.ID), "error", err)
+		}
 	}
 	squadMembers, err := h.Queries.ListSquadMembers(r.Context(), squad.ID)
 	if err != nil {
@@ -874,7 +887,7 @@ func (h *Handler) SyncChatRoomMembers(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		agent, aerr := h.Queries.GetAgentInWorkspace(r.Context(), db.GetAgentInWorkspaceParams{ID: m.MemberID, WorkspaceID: room.WorkspaceID})
-		if aerr != nil || agent.ArchivedAt.Valid {
+		if aerr != nil || agent.ArchivedAt.Valid || h.agentIsDuty(r.Context(), agent.ID) {
 			continue
 		}
 		if !h.canInvokeAgent(r.Context(), agent, actorType, actorID, h.invokeOriginatorFromRequest(r, actorType, actorID), workspaceID) {

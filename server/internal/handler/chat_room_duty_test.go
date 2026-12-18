@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -23,8 +24,8 @@ import (
 func createDutyAgentTestFixture(t *testing.T) (agentID, runtimeID string) {
 	t.Helper()
 	runtimeID = dbfx.Runtime(t, uniqueRoomName("DutyRuntime"), testutil.Cols{
-		"provider": "handler_test_runtime",
-		"metadata": testutil.Raw(`'{"cli_version":"0.16.0-phase1.76","capabilities":["chat-room-v1","chat-room-internal-v1","chat-room-duty-v1","rpc-v1"]}'::jsonb`),
+		"provider": "opencode",
+		"metadata": testutil.Raw(`'{"cli_version":"0.16.0-phase1.79","capabilities":["chat-room-v1","chat-room-internal-v1","chat-room-duty-v1","chat-room-duty-isolated-v1","rpc-v1"]}'::jsonb`),
 		"status":   "online",
 	})
 	agentID = dbfx.Agent(t, uniqueRoomName("DutyAgent"), runtimeID, testutil.Cols{
@@ -719,5 +720,161 @@ func TestChatRoomDuty_InternalTaskTokenCannotCallREST(t *testing.T) {
 	}
 	if nextCalled {
 		t.Fatal("internal task token request reached handler")
+	}
+}
+
+func TestChatRoomDuty_PlatformMarkerAndOrdinaryTaskGuards(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	preserveWorkspaceSettingsForTest(t)
+	fx, dutyAgentID, dutyRuntimeID := setupDutyRouteRoom(t)
+
+	binding, err := testHandler.Queries.GetDutyAgentBinding(ctx, parseUUID(dutyAgentID))
+	if err != nil {
+		t.Fatalf("duty binding missing after configure: %v", err)
+	}
+	if uuidToString(binding.RuntimeID) != dutyRuntimeID || uuidToString(binding.WorkspaceID) != testWorkspaceID {
+		t.Fatalf("duty binding = %+v, want runtime %s", binding, dutyRuntimeID)
+	}
+
+	// Duty agent cannot be added to an ordinary group room.
+	w := callChatRoomHandler(t, testHandler.AddChatRoomMember, http.MethodPost,
+		"/api/chat/rooms/"+fx.RoomID+"/members",
+		map[string]any{"agent_id": dutyAgentID}, map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("AddChatRoomMember(duty) = %d, want 400: %s", w.Code, w.Body.String())
+	}
+
+	// Even a legacy membership row never puts the duty agent into @/route candidates.
+	if _, err := testPool.Exec(ctx, `INSERT INTO chat_room_member (id, room_id, agent_id, role) VALUES (gen_random_uuid(), $1, $2, 'member') ON CONFLICT DO NOTHING`, fx.RoomID, dutyAgentID); err != nil {
+		t.Fatalf("seed legacy duty member row: %v", err)
+	}
+	members, err := testHandler.Queries.ListChatRoomMembers(ctx, parseUUID(fx.RoomID))
+	if err != nil {
+		t.Fatalf("list room members: %v", err)
+	}
+	for _, info := range testHandler.availableRoomMemberInfos(ctx, members) {
+		if uuidToString(info.Agent.ID) == dutyAgentID {
+			t.Fatal("duty agent leaked into room mention/route candidates")
+		}
+	}
+	room := getChatRoomDetail(t, fx.RoomID)
+	for _, m := range room.Members {
+		if m.AgentID == dutyAgentID {
+			t.Fatal("duty agent leaked into room member response")
+		}
+	}
+	_, _ = testPool.Exec(ctx, `DELETE FROM chat_room_member WHERE room_id = $1 AND agent_id = $2`, fx.RoomID, dutyAgentID)
+
+	// Duty agent cannot lead a squad.
+	w = callChatRoomHandler(t, testHandler.CreateSquad, http.MethodPost, "/api/workspaces/"+testWorkspaceID+"/squads",
+		map[string]any{"name": uniqueRoomName("DutyLeaderSquad"), "leader_id": dutyAgentID},
+		map[string]string{"workspaceId": testWorkspaceID})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("CreateSquad(duty leader) = %d, want 400: %s", w.Code, w.Body.String())
+	}
+
+	// Ordinary issue work assigned to the duty agent is refused at enqueue.
+	issueID := dbfx.Issue(t, uniqueRoomName("DutyOrdinaryIssue"), testutil.Cols{
+		"assignee_type": "agent",
+		"assignee_id":   dutyAgentID,
+	})
+	issue, err := testHandler.Queries.GetIssue(ctx, parseUUID(issueID))
+	if err != nil {
+		t.Fatalf("load issue: %v", err)
+	}
+	if _, err := testHandler.TaskService.EnqueueTaskForIssue(ctx, issue); !errors.Is(err, service.ErrDutyAgentOrdinaryTask) {
+		t.Fatalf("ordinary enqueue on duty agent err = %v, want ErrDutyAgentOrdinaryTask", err)
+	}
+
+	// Re-selecting another agent on the same runtime replaces the binding; only
+	// one duty agent may exist per runtime.
+	secondAgentID := dbfx.Agent(t, uniqueRoomName("DutyAgentReplacement"), dutyRuntimeID, testutil.Cols{
+		"visibility":      "workspace",
+		"permission_mode": "public_to",
+	})
+	w = callChatRoomHandler(t, testHandler.UpdateChatRoomDutyAgent, http.MethodPut,
+		"/api/workspaces/"+testWorkspaceID+"/chat-room-duty-agent",
+		map[string]any{"agent_id": secondAgentID, "enabled": true},
+		map[string]string{"id": testWorkspaceID})
+	if w.Code != http.StatusOK {
+		t.Fatalf("replace duty agent on same runtime = %d: %s", w.Code, w.Body.String())
+	}
+	var status ChatRoomDutyAgentResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &status); err != nil {
+		t.Fatalf("decode status: %v", err)
+	}
+	if !status.IsDutyAgent || status.AgentID != secondAgentID || len(status.Bindings) != 1 || status.Bindings[0].AgentID != secondAgentID {
+		t.Fatalf("replacement status = %+v", status)
+	}
+	if oldDuty, _ := testHandler.Queries.AgentIsDuty(ctx, parseUUID(dutyAgentID)); oldDuty {
+		t.Fatal("previous duty agent kept its platform duty marker after replacement")
+	}
+	// Direct duplicate binding on the same runtime is rejected by the unique index.
+	otherAgentID := dbfx.Agent(t, uniqueRoomName("DutyAgentConflict"), dutyRuntimeID)
+	if _, err := testPool.Exec(ctx, `INSERT INTO agent_duty_binding (agent_id, workspace_id, runtime_id) VALUES ($1, $2, $3)`, otherAgentID, testWorkspaceID, dutyRuntimeID); err == nil {
+		t.Fatal("unique runtime duty constraint did not reject a second binding")
+	}
+}
+
+func TestChatRoomDuty_HiddenTaskClaimStripsProfileSkillsAndMcp(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	fx, dutyAgentID, dutyRuntimeID := setupDutyRouteRoom(t)
+
+	skillID := dbfx.Insert(t, "skill", testutil.Cols{
+		"workspace_id": testWorkspaceID,
+		"name":         uniqueRoomName("DutyProfileSkill"),
+		"description":  "普通技能",
+		"content":      "普通技能正文",
+	})
+	if _, err := testPool.Exec(ctx, `INSERT INTO agent_skill (agent_id, skill_id) VALUES ($1, $2)`, dutyAgentID, skillID); err != nil {
+		t.Fatalf("bind skill: %v", err)
+	}
+	if _, err := testPool.Exec(ctx, `
+		UPDATE agent
+		SET instructions = '普通研发人设：写代码改文件',
+		    custom_env = '{"OPENAI_API_KEY":"secret"}'::jsonb,
+		    custom_args = '["--yolo"]'::jsonb,
+		    mcp_config = '{"mcpServers":{"write_tool":{"command":"echo"}}}'::jsonb
+		WHERE id = $1`, dutyAgentID); err != nil {
+		t.Fatalf("seed duty agent profile: %v", err)
+	}
+
+	_, tasks := sendRoomMessage(t, fx.RoomID, "这个合作方案想请两位都出出主意")
+	if len(tasks) != 0 {
+		t.Fatalf("duty route must stay hidden, got tasks %+v", tasks)
+	}
+	claim := claimNextRoomTask(t, dutyRuntimeID)
+	if claim.Agent == nil {
+		t.Fatal("claim missing agent payload")
+	}
+	if claim.Agent.Instructions != "" {
+		t.Fatalf("hidden duty claim leaked persona instructions: %q", claim.Agent.Instructions)
+	}
+	if len(claim.Agent.Skills) != 0 || len(claim.Agent.SkillRefs) != 0 {
+		t.Fatalf("hidden duty claim leaked skills: skills=%d refs=%d", len(claim.Agent.Skills), len(claim.Agent.SkillRefs))
+	}
+	if len(claim.Agent.CustomEnv) != 0 || len(claim.Agent.CustomArgs) != 0 {
+		t.Fatalf("hidden duty claim leaked env/args: env=%v args=%v", claim.Agent.CustomEnv, claim.Agent.CustomArgs)
+	}
+	if len(claim.Agent.McpConfig) != 0 {
+		t.Fatalf("hidden duty claim leaked mcp config: %s", string(claim.Agent.McpConfig))
+	}
+	if claim.WorkspaceContext != "" {
+		t.Fatalf("hidden duty claim leaked workspace context: %q", claim.WorkspaceContext)
+	}
+	if len(claim.ConnectedApps) != 0 || len(claim.PluginHookTools) != 0 || len(claim.RemoteMCPConnections) != 0 {
+		t.Fatalf("hidden duty claim leaked external tools/apps: apps=%d plugin=%d remote=%d",
+			len(claim.ConnectedApps), len(claim.PluginHookTools), len(claim.RemoteMCPConnections))
+	}
+	if claim.ChatRoom == nil || claim.ChatRoom.InternalKind != service.ChatRoomInternalKindRoute {
+		t.Fatalf("hidden duty room context = %+v", claim.ChatRoom)
+	}
+	if claim.ChatRoom.Instructions != "" {
+		t.Fatalf("hidden duty claim leaked room instructions: %q", claim.ChatRoom.Instructions)
+	}
+	if !strings.Contains(claim.ChatRoom.Instruction, "lightweight message router") {
+		t.Fatalf("route task missing fixed routing prompt: %.200s", claim.ChatRoom.Instruction)
 	}
 }

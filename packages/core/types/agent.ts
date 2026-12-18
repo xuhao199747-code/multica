@@ -709,6 +709,8 @@ export interface Agent {
    */
   invocation_targets: AgentInvocationTarget[];
   status: AgentStatus;
+  /** Platform-level hidden duty agent identity. Older backends omit it. */
+  is_duty_agent?: boolean;
   max_concurrent_tasks: number;
   model: string;
   /**

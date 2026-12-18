@@ -178,6 +178,20 @@ func Auth(queries *db.Queries, patCache *auth.PATCache, cfSigner *auth.CloudFron
 				// payload. Refuse every REST call made with such a token rather than
 				// relying on prompt instructions or per-handler checks.
 				if isInternalChatRoomKind(tt.InternalKind) {
+					// Hidden duty task tokens are minted only so the provider can
+					// boot; their context comes from the claim prompt and their
+					// result is submitted through the daemon completion callback.
+					// Every REST call (group message, room assign/reply/result,
+					// issue/comment, upload, MCP/write API) is refused here and
+					// recorded for audit.
+					slog.Warn("auth: hidden duty task token REST call rejected",
+						"method", r.Method,
+						"path", r.URL.Path,
+						"internal_kind", tt.InternalKind,
+						"task_id", uuidToString(tt.TaskID),
+						"agent_id", uuidToString(tt.AgentID),
+						"workspace_id", uuidToString(tt.WorkspaceID),
+					)
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(http.StatusForbidden)
 					_, _ = w.Write([]byte(`{"error":"task token is restricted to internal background work"}`))

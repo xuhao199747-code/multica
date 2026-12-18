@@ -526,10 +526,10 @@ type repoCacheBackend interface {
 
 // Daemon is the local agent runtime that polls for and executes tasks.
 type Daemon struct {
-	cfg        Config
-	client     *Client
-	repoCache  repoCacheBackend
-	skillCache *SkillBundleCache
+	cfg              Config
+	client           *Client
+	repoCache        repoCacheBackend
+	skillCache       *SkillBundleCache
 	warmPool         *agent.WarmSessionPool
 	larkCLIInstaller *larkCLIInstaller
 	logger           *slog.Logger
@@ -8851,6 +8851,13 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	if task.WorkspaceID == "" {
 		return TaskResult{}, fmt.Errorf("refusing to spawn agent: task has no workspace_id (task_id=%s)", task.ID)
 	}
+	internalDuty := isInternalDutyTask(task)
+	if internalDuty {
+		if !supportsInternalDutyProvider(provider) {
+			return TaskResult{}, fmt.Errorf("hidden duty task provider %q is not supported with tool isolation", provider)
+		}
+		task = sanitizeInternalDutyTask(task)
+	}
 
 	prepareTimeout := d.effectiveTaskPrepareTimeout()
 	prepareCtx, cancelPrepare := context.WithTimeoutCause(ctx, prepareTimeout, errTaskPrepareTimeout)
@@ -8928,17 +8935,26 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		stopPrepareLease()
 	}()
 
-	if err := d.ensureTaskSkillBundles(prepareCtx, &task); err != nil {
-		return TaskResult{}, err
+	if !internalDuty {
+		if err := d.ensureTaskSkillBundles(prepareCtx, &task); err != nil {
+			return TaskResult{}, err
+		}
+		phaseRecorder.Mark(taskPhaseSkillsReady)
 	}
-	phaseRecorder.Mark(taskPhaseSkillsReady)
 
 	agentName := "agent"
 	var skills []SkillData
 	var instructions string
-	agentName = task.Agent.Name
-	skills = task.Agent.Skills
-	instructions = task.Agent.Instructions
+	if task.Agent != nil {
+		agentName = task.Agent.Name
+		skills = task.Agent.Skills
+		instructions = task.Agent.Instructions
+	}
+	if internalDuty {
+		agentName = ""
+		skills = nil
+		instructions = ""
+	}
 
 	// Prepare isolated execution environment.
 	// Repos are passed as metadata only — the agent checks them out on demand
@@ -8992,6 +9008,15 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		HasProjectWorkflow:               taskHasProjectWorkflow(task),
 		ProjectWorkflowStatusMap:         taskHasProjectWorkflow(task) && task.ProjectWorkflow.StatusMap,
 		ConnectedApps:                    task.ConnectedApps,
+	}
+	if internalDuty {
+		// Hidden duty runs receive only the fixed duty brief; no agent
+		// identity, skills, repos, project/workspace context, initiator or
+		// connected apps are rendered into the environment.
+		taskCtx = execenv.TaskContextForEnv{
+			InternalDuty: true,
+			AgentID:      task.AgentID,
+		}
 	}
 
 	// A local_directory task gets a fresh CODEX_HOME but mounts the same
@@ -9158,7 +9183,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			remoteMCPConfig = merged
 		}
 	}
-	if task.Agent != nil {
+	if !internalDuty && task.Agent != nil {
 		agentMcpConfig = task.Agent.McpConfig
 		effectiveMcpConfig = agentMcpConfig
 		if merged, mergeErr := mergeRuntimeAndAgentMcpConfig(provider, resolvedVersion, agentMcpConfig, sanitizeAgentEnv(task.Agent.CustomEnv)); mergeErr != nil {
@@ -9216,6 +9241,9 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		// still on codex's argv, and a `-c windows.sandbox=...` written there
 		// must still be visible to the sandbox decision.
 		extraArgs := append(append([]string{}, profileFixedArgs...), defaultArgsForProvider(d.cfg, provider)...)
+		if internalDuty {
+			extraArgs = append(extraArgs, "-c", `sandbox_mode="read-only"`)
+		}
 		codexSandboxArgs = agent.NormalizeCodexLaunchArgs(extraArgs, agentCustomArgs, effectiveMcpConfig, d.logger)
 	}
 	// Hermes: resolve the overlay source home through one resolver contract —
@@ -9997,6 +10025,9 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		agentEnv["DSH_TELEMETRY_DISABLED"] = "1"
 	}
 	taskWarmPool := selectTaskWarmPool(d.warmPool, usesCustomProfileCommand, env.LocalWorktree != nil, larkSidecar != nil)
+	if internalDuty {
+		taskWarmPool = nil
+	}
 	codexShellEnv := agentEnv
 	if provider == "codex" && taskWarmPool != nil {
 		// Ensure Codex's managed shell_environment_policy allowlist permits
@@ -10127,6 +10158,9 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	// the ones that do — so a wrapper's subcommand was either dropped on the
 	// floor or spliced in behind `-p` (GH #7046).
 	extraArgs := defaultArgsForProvider(d.cfg, provider)
+	if internalDuty && provider == "codex" {
+		extraArgs = append(extraArgs, "-c", `sandbox_mode="read-only"`)
+	}
 	var mcpConfig json.RawMessage
 	if task.Agent != nil {
 		customArgs = task.Agent.CustomArgs
@@ -10194,6 +10228,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		ClaudeSettingsPath:     env.ClaudeSettingsPath,
 		QwenpawWorkspace:       env.QwenpawWorkspace,
 		WarmPoolBriefHash:      agent.HashWarmBrief(runtimeBrief),
+		DisableTools:           internalDuty,
 	}
 	// Some providers do not reliably load the per-task runtime config files we
 	// write into the task workdir:
@@ -10355,6 +10390,12 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	result, tools, err := d.executeAndDrain(ctx, backend, prompt, execOpts, taskLog, task.ID, env.CodexHome, &msgSeq)
 	if err != nil {
 		return TaskResult{}, err
+	}
+	if internalDuty && tools > 0 {
+		taskLog.Warn("hidden duty task attempted tool calls; failing closed", "tools", tools)
+		result.Status = "failed"
+		result.Error = "hidden duty task cannot execute tools"
+		result.Output = ""
 	}
 	if result.Status == "cleanup_unconfirmed" {
 		if env.LocalWorktree != nil {

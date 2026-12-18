@@ -10,9 +10,23 @@ export interface WorkspaceRepo {
   sparse_paths?: string[];
 }
 
+export interface ChatRoomDutyAgentBindingStatus {
+  agent_id: string;
+  agent_name: string;
+  runtime_id: string;
+  runtime_name: string;
+  runtime_status: string;
+  runtime_online: boolean;
+  runtime_busy: boolean;
+  supports_duty: boolean;
+  available: boolean;
+  selected: boolean;
+}
+
 export interface ChatRoomDutyAgentStatus {
   agent_id: string;
   agent_name: string;
+  is_duty_agent?: boolean;
   enabled: boolean;
   runtime_id: string;
   runtime_name: string;
@@ -24,6 +38,7 @@ export interface ChatRoomDutyAgentStatus {
   supports_duty: boolean;
   available: boolean;
   fallback_reason?: string;
+  bindings?: ChatRoomDutyAgentBindingStatus[];
 }
 
 export interface Workspace {

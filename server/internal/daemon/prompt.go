@@ -354,6 +354,12 @@ func BuildPrompt(task Task, provider string, options ...PromptOption) string {
 		apply(&opts)
 	}
 	body := buildPromptBodyWithOptions(task, provider, opts)
+	if isInternalDutyTask(task) {
+		// Hidden duty tasks receive ONLY the fixed duty prompt and task
+		// instruction: no per-turn identity/initiator/git/connected-app/
+		// workflow blocks.
+		return body
+	}
 	// Run-scoped context is appended, never prepended: everything ahead of it
 	// is stable across runs of a resumed session, and appending keeps it after
 	// the cached prefix (MUL-5377).

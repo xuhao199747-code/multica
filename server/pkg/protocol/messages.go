@@ -125,6 +125,10 @@ const (
 	// hidden duty-agent tasks (route / memory_review / room_summary) on behalf
 	// of a workspace-level duty agent without polluting its own sessions.
 	DaemonCapabilityChatRoomDutyV1 = "chat-room-duty-v1"
+	// DaemonCapabilityChatRoomDutyIsolatedV1 advertises that hidden duty tasks
+	// run with the fixed duty prompt only, no agent persona/skills/MCP, and
+	// provider-level tool restrictions that hard-block write side effects.
+	DaemonCapabilityChatRoomDutyIsolatedV1 = "chat-room-duty-isolated-v1"
 
 	TaskSupplementFailureTurnNotStarted   = "turn_not_started"
 	TaskSupplementFailureProviderRejected = "provider_rejected"

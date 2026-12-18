@@ -68,7 +68,7 @@ func (h *Handler) availableRoomMemberInfos(ctx context.Context, members []db.Cha
 	out := make([]roomMemberInfo, 0, len(members))
 	for _, m := range members {
 		agent, err := h.Queries.GetAgent(ctx, m.AgentID)
-		if err != nil || agent.ArchivedAt.Valid {
+		if err != nil || agent.ArchivedAt.Valid || h.agentIsDuty(ctx, agent.ID) {
 			continue
 		}
 		out = append(out, roomMemberInfo{Member: m, Agent: agent})
