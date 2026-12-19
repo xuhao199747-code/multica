@@ -494,7 +494,8 @@
       "load_older": "Загрузить более ранние сообщения",
       "load_older_loading": "Загрузка…",
       "load_older_failed": "Не удалось загрузить более ранние сообщения",
-      "routine_label": "Scheduled routine"
+      "routine_label": "Scheduled routine",
+      "reminder_label": "Напоминание"
     },
     "composer": {
       "mention_aria": "Выбор упоминания @",

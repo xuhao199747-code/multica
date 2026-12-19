@@ -1944,6 +1944,9 @@ function RoomMessageRow({
   if (message.message_kind === "routine") {
     const routineName =
       typeof message.metadata?.routine_name === "string" ? message.metadata.routine_name : "";
+    const isReminder =
+      message.metadata?.source === "reminder_set" || routineName.startsWith("提醒：");
+    const displayRoutineName = isReminder ? routineName.replace(/^提醒：/, "") : routineName;
     return (
       <div
         id={`room-message-${message.id}`}
@@ -1955,8 +1958,8 @@ function RoomMessageRow({
       >
         <div className="flex items-center gap-1.5 text-micro font-medium text-foreground/80">
           <Clock className="size-3.5 text-brand" aria-hidden="true" />
-          {t(($) => $.room.messages.routine_label)}
-          {routineName ? ` · ${routineName}` : ""}
+          {isReminder ? t(($) => $.room.messages.reminder_label) : t(($) => $.room.messages.routine_label)}
+          {displayRoutineName ? ` · ${displayRoutineName}` : ""}
           <span className="ml-auto font-normal text-muted-foreground">
             {timeLabel(message.created_at, locale)}
           </span>

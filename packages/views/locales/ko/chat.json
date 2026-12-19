@@ -470,7 +470,8 @@
       "load_older": "이전 메시지 불러오기",
       "load_older_loading": "불러오는 중…",
       "load_older_failed": "이전 메시지를 불러오지 못했습니다",
-      "routine_label": "Scheduled routine"
+      "routine_label": "Scheduled routine",
+      "reminder_label": "알림"
     },
     "composer": {
       "mention_aria": "@멘션 선택기",

@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -561,14 +562,19 @@ func (h *Handler) buildRoomRoutingInstruction(ctx context.Context, room db.ChatR
 	b.WriteString("你是群聊的消息路由器，现在需要做一次很轻量的消息路由判断：只决定这条群消息应该由谁来回应，不要自己回答问题，不要调用任何工具或房间命令。\n\n")
 	b.WriteString("返回严格 JSON 对象，只能包含 action 和 agents 两个字段（不要 markdown 代码块、不要额外字段）：\n")
 	b.WriteString(`{"action":"reply","agents":["成员名字"]}` + "\n")
-	b.WriteString("可用 action：reply（回复，agents 填 1–4 个相关成员的名字或 id）、leader（只用队长自然接一句，agents 填 []）、continue（延续之前未完成的事，agents 填 []）。\n")
-	b.WriteString("不要输出 all、idle 或其他 action；这些会被视为非法输出并回退队长。\n\n")
+	b.WriteString("可用 action：reply（回复，agents 填 1–4 个相关成员的名字或 id）、leader（只用队长自然接一句，agents 填 []）、continue（延续之前未完成的事，agents 填 []）、remind（大王明确要求未来定时提醒或到点发消息时使用；agents 填 []，reminder 填 {\"text\":\"提醒内容\",\"fire_at\":\"RFC3339 时间\",\"timezone\":\"Asia/Shanghai\"}）。\n")
+	b.WriteString("不要输出 all、idle 或其他 action；这些会被视为非法输出并回退队长。\n")
+	if loc, err := time.LoadLocation(chatRoomReminderDefaultTimezone); err == nil {
+		now := time.Now()
+		fmt.Fprintf(&b, "当前时间：UTC %s；%s %s。相对时间以当前时间为基准计算，fire_at 必须是未来时间并带明确时区偏移。\n\n", now.UTC().Format(time.RFC3339), chatRoomReminderDefaultTimezone, now.In(loc).Format(time.RFC3339))
+	}
 	b.WriteString("路由规则：\n")
 	b.WriteString("- 根据成员职责/简介、最近群消息、未完成任务和当前消息判断，按职责匹配而不是按字面关键词机械匹配。\n")
 	b.WriteString("- 只选角色或职责真正相关的成员，而且只选这些人；不确定就少选，最多 4 人。\n")
 	b.WriteString("- 实际动手的研发任务（如「改一下代码吧」）交给负责研发/实际动手的成员，验收/审核角色不能抢这类任务；设计需求（如「给我一个样式」）交给设计成员。\n")
 	b.WriteString("- 一个成员的领域能覆盖的，只给该成员，不要什么都让队长自己答。\n")
 	b.WriteString("- 如果大王要求某人找其他人协作再汇总，只给该成员，由它自己分派。\n")
+	b.WriteString("- 只有大王明确要求未来某个时间提醒、到点发消息/定时提醒时才用 action=remind；准确计算未来时间与提醒内容（text 1–500 字），不是明确提醒请求时不要用 remind；时间不明确/已过去/超过 180 天则回退 leader。\n")
 	b.WriteString("- 问候、寒暄、日常闲聊、口语搭话和模糊消息也必须有人自然接话：选最合适的成员或让队长回应，不要因为像寒暄就判定无需回复，不要输出 idle。\n")
 	b.WriteString("- 问群/频道本身、说不清、没人对口 → action=leader，让队长自然接一句。\n")
 	b.WriteString("- 征求意见/反馈 → 给观点或职责不同的相关成员（1–4 人）。\n")
@@ -730,15 +736,23 @@ func (h *Handler) enqueueDutyRoomRouteTask(
 	return enqueued, true, nil
 }
 
+type roomRouteReminder struct {
+	Text     string `json:"text"`
+	FireAt   string `json:"fire_at"`
+	Timezone string `json:"timezone,omitempty"`
+}
+
 type roomRouteDecision struct {
-	Action string   `json:"action"`
-	Agents []string `json:"agents"`
+	Action   string             `json:"action"`
+	Agents   []string           `json:"agents"`
+	Reminder *roomRouteReminder `json:"reminder,omitempty"`
 }
 
 // parseRoomRouteDecision accepts only the strict JSON contract from the duty
-// routing prompt: action plus optional agents. Unknown fields, all/idle,
-// unsupported actions, or an out-of-range reply target list are rejected so
-// the caller falls back to the leader instead of guessing.
+// routing prompt: action plus optional agents, and for `remind` a reminder
+// object. Unknown fields, all/idle, unsupported actions, or an out-of-range
+// reply target list are rejected so the caller falls back to the leader
+// instead of guessing.
 func parseRoomRouteDecision(raw string) (roomRouteDecision, error) {
 	var d roomRouteDecision
 	trimmed := strings.TrimSpace(raw)
@@ -766,9 +780,31 @@ func parseRoomRouteDecision(raw string) (roomRouteDecision, error) {
 		if len(d.Agents) < 1 || len(d.Agents) > chatRoomRouteMaxTargets {
 			return d, fmt.Errorf("reply agents must contain 1-%d members", chatRoomRouteMaxTargets)
 		}
+		if d.Reminder != nil {
+			return d, fmt.Errorf("reply action must not include reminder")
+		}
 	case "leader", "continue":
 		if len(d.Agents) > 0 {
 			return d, fmt.Errorf("%s action must not include agents", d.Action)
+		}
+		if d.Reminder != nil {
+			return d, fmt.Errorf("%s action must not include reminder", d.Action)
+		}
+	case "remind":
+		if len(d.Agents) > 0 {
+			return d, fmt.Errorf("remind action must not include agents")
+		}
+		if d.Reminder == nil {
+			return d, fmt.Errorf("remind action requires reminder")
+		}
+		d.Reminder.Text = strings.TrimSpace(d.Reminder.Text)
+		d.Reminder.FireAt = strings.TrimSpace(d.Reminder.FireAt)
+		d.Reminder.Timezone = strings.TrimSpace(d.Reminder.Timezone)
+		if d.Reminder.Text == "" || utf8.RuneCountInString(d.Reminder.Text) > 500 {
+			return d, fmt.Errorf("remind text must be 1-500 characters")
+		}
+		if _, _, _, err := parseRoomReminderFireAt(*d.Reminder); err != nil {
+			return d, err
 		}
 	default:
 		return d, fmt.Errorf("unsupported route action %q", d.Action)
@@ -886,6 +922,29 @@ func (h *Handler) chatRoomRouteTaskTerminal(ctx context.Context, room db.ChatRoo
 	}
 
 	switch decision.Action {
+	case "remind":
+		if decision.Reminder == nil {
+			fallback("invalid_reminder", map[string]any{"route_decision": decision})
+			return
+		}
+		routine, localFireAt, tz, cerr := h.createRoomReminderFromRoute(ctx, room, rt, triggerMsg, *decision.Reminder)
+		if cerr != nil {
+			slog.Warn("chat room route: create reminder failed",
+				"room_id", uuidToString(room.ID), "room_task_id", uuidToString(rt.ID), "error", cerr)
+			fallback("reminder_create_failed", map[string]any{"route_decision": decision})
+			return
+		}
+		h.mergeRoomRouteTaskMetadata(ctx, rt, map[string]any{
+			"route_source":       "duty_route",
+			"route_decision":     decision,
+			"reminder_id":        uuidToString(routine.ID),
+			"reminder_fire_at":   localFireAt.Format(time.RFC3339),
+			"reminder_timezone":  tz,
+			"route_target_ids":   []string{},
+			"route_target_names": []string{},
+		})
+		h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{"room_id": uuidToString(room.ID)})
+		return
 	case "continue":
 		if owner, ok := roomLatestTaskOwner(ctx, h, room, infos); ok {
 			created := h.dispatchRoomMessageTargets(ctx, room, triggerMsg, requestedBy, []roomMemberInfo{owner}, "route_continue", false)
