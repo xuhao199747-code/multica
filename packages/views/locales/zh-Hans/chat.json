@@ -470,7 +470,8 @@
       "load_older": "加载更早消息",
       "load_older_loading": "加载中…",
       "load_older_failed": "加载更早消息失败",
-      "routine_label": "定时任务"
+      "routine_label": "定时任务",
+      "reminder_label": "提醒"
     },
     "composer": {
       "mention_aria": "@成员选择器",

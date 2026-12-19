@@ -177,6 +177,13 @@ func buildChatRoomPrompt(task Task, opts promptOpts) string {
 	b.WriteString("  - `multica room history [--after-sequence N] [--before-sequence N] [--limit N]` — 查看更早的群聊记录\n")
 	b.WriteString("  - `multica room remember --text <text>` — 记住一条群共享事实（一条 <=500 字，最多 32 条）\n")
 	b.WriteString("  - `multica room forget --memory-id <id>` or `--query <text>` — 忘记一条自动记忆\n")
+	b.WriteString("  - `multica room routine list/create/update/pause/resume/delete/runs` — 管理当前群的定时任务；只有大王在本群明确要求提醒/定时任务时才可以创建或修改\n")
+	b.WriteString("- 大王明确要求在群里定时提醒、到点发消息或定时任务时（如「10分钟后提醒我喝水」「明天早上 9 点提醒大家写日报」），用 `multica room routine create` 创建：\n")
+	b.WriteString("  - 先运行 `date '+%Y-%m-%d %H:%M:%S %Z'` 或等价的系统时间命令确认当前日期/时间/时区，按目标未来时间算准 5 段 cron（分 时 日 月 *）；\n")
+	b.WriteString("  - 一次性提醒：`--schedule cron --cron \"<分> <时> <日> <月> *\" --timezone \"Asia/Shanghai\" --max-runs 1 --name \"提醒：<简短主题>\" --instruction \"提醒：<要提醒大王的内容>\" --target-mode route`；到点群里会出现「定时任务 · 提醒：…」的卡片，并按群规则有人接一句；\n")
+	b.WriteString("  - 周期性提醒：去掉 `--max-runs 1`，用 cron 或 `--schedule interval --interval <秒>`（最小 180 秒）；\n")
+	b.WriteString("  - 若命令失败（如 cron 无效/时间已过/权限被拒），不要谎称已设置，直接把失败原因告诉大王；创建成功后告诉大王已设置的时间、时区和提醒内容；\n")
+	b.WriteString("  - 只有大王明确请求时才能创建/修改/暂停/恢复/删除提醒；routine 触发的消息里不能再创建 routine（服务端会拒绝）。\n")
 	if room.ParallelAgents != nil && len(room.ParallelAgents) > 0 {
 		fmt.Fprintf(&b, "- Other members are answering in parallel right now (%s). Give your own perspective; do not answer on their behalf and do not wait for them.\n", strings.Join(room.ParallelAgents, ", "))
 	}

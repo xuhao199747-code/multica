@@ -478,7 +478,8 @@
       "load_older": "Load older messages",
       "load_older_loading": "Loading…",
       "load_older_failed": "Failed to load older messages",
-      "routine_label": "Scheduled routine"
+      "routine_label": "Scheduled routine",
+      "reminder_label": "Reminder"
     },
     "composer": {
       "mention_aria": "@mention picker",
