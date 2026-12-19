@@ -14,6 +14,7 @@ import {
 } from "@multica/ui/icons";
 import { cn } from "@multica/ui/lib/utils";
 import { copyText } from "@multica/ui/lib/clipboard";
+import { Spinner } from "@multica/ui/components/ui/spinner";
 import { paths, useWorkspaceSlug } from "@multica/core/paths";
 import { resolveClickIntent, useOptionalNavigation } from "../../navigation";
 import { createLogger } from "@multica/core/logger";
@@ -120,6 +121,7 @@ export function ChatRoomListRow({
   const last = room.last_message;
   const unread = active || archivedView ? 0 : (room.unread_count ?? 0);
   const pending = room.pending_approvals ?? 0;
+  const routing = room.routing === true;
   const running = (room.active_tasks ?? 0) > 0;
   const pendingLabel = t(($) => $.room.list.pending_approvals, { count: pending });
   const unreadLabel = t(($) => $.room.list.unread, { count: unread });
@@ -344,15 +346,23 @@ export function ChatRoomListRow({
             ) : (
               <>
                 <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-caption">
-                  {running && (
+                  {routing ? (
                     <span
-                      role="img"
-                      aria-label={t(($) => $.room.list.running)}
-                      title={t(($) => $.room.list.running)}
-                      className="size-1.5 shrink-0 rounded-full bg-success"
-                    />
-                  )}
-                  {last?.content ? (
+                      data-room-list-routing="true"
+                      className="flex min-w-0 flex-1 items-center gap-1.5 text-muted-foreground"
+                    >
+                      <Spinner aria-hidden className="size-3 shrink-0" />
+                      <span className="truncate">{t(($) => $.room.list.assigning)}</span>
+                    </span>
+                  ) : running ? (
+                    <span
+                      data-room-list-typing="true"
+                      className="flex min-w-0 flex-1 items-center gap-1.5 text-success"
+                    >
+                      <Spinner aria-hidden className="size-3 shrink-0" />
+                      <span className="truncate">{t(($) => $.list.typing)}</span>
+                    </span>
+                  ) : last?.content ? (
                     <span
                       className={cn(
                         "block min-w-0 flex-1 truncate",

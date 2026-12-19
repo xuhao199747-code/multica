@@ -330,6 +330,7 @@
     "new_group_chat": "New group chat",
     "list": {
       "running": "Replying",
+      "assigning": "Assigning...",
       "pending_approvals_one": "{{count}} pending approval",
       "pending_approvals_other": "{{count}} pending approvals",
       "unread_one": "{{count}} unread message",

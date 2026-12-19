@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/logger"
+	"github.com/multica-ai/multica/server/internal/service"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/dbid"
 	"github.com/multica-ai/multica/server/pkg/protocol"
@@ -65,6 +66,7 @@ type ChatRoomResponse struct {
 	Pinned           bool                         `json:"pinned"`
 	PendingApprovals int                          `json:"pending_approvals"`
 	ActiveTasks      int                          `json:"active_tasks"`
+	Routing          bool                         `json:"routing"`
 	Members          []ChatRoomMemberResponse     `json:"members,omitempty"`
 	LastMessage      *ChatRoomLastMessageResponse `json:"last_message,omitempty"`
 	Summary          *ChatRoomSummaryResponse     `json:"summary,omitempty"`
@@ -347,6 +349,9 @@ func (h *Handler) buildChatRoomResponse(ctx context.Context, room db.ChatRoom, d
 	}
 	if active, aerr := h.Queries.CountChatRoomActiveTasks(ctx, room.ID); aerr == nil {
 		resp.ActiveTasks = int(active)
+	}
+	if routing, rerr := h.Queries.HasActiveChatRoomTaskByKind(ctx, room.ID, service.ChatRoomInternalKindRoute); rerr == nil {
+		resp.Routing = routing
 	}
 	if detail {
 		if summary, serr := h.Queries.GetChatRoomSummary(ctx, room.ID); serr == nil {
@@ -1123,6 +1128,7 @@ func (h *Handler) SendChatRoomMessage(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusCreated, map[string]any{
 			"message": messageResp,
 			"tasks":   chatRoomTasksToResponse(nil),
+			"routing": false,
 		})
 		return
 	}
@@ -1148,9 +1154,15 @@ func (h *Handler) SendChatRoomMessage(w http.ResponseWriter, r *http.Request) {
 				// Hidden routing is asynchronous: return immediately, never block
 				// the send on a duty-agent run. The route task's completion
 				// dispatches the selected member(s) or falls back to the leader.
+				// Announce the start so lists and the room view can show the
+				// assigning state right away.
+				h.publishChatRoom(protocol.EventChatRoomListChanged, workspaceID, userID, uuidToString(room.ID), map[string]any{
+					"room_id": uuidToString(room.ID),
+				})
 				writeJSON(w, http.StatusCreated, map[string]any{
 					"message": messageResp,
 					"tasks":   chatRoomTasksToResponse(nil),
+					"routing": true,
 				})
 				return
 			}
@@ -1164,6 +1176,7 @@ func (h *Handler) SendChatRoomMessage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"message": messageResp,
 		"tasks":   chatRoomTasksToResponse(created),
+		"routing": false,
 	})
 }
 

@@ -155,6 +155,8 @@ export function useCreateChatRoom() {
 }
 
 export function useSendChatRoomMessage(roomId: string) {
+  const qc = useQueryClient();
+  const wsId = useWorkspaceId();
   const invalidate = useInvalidateRoom(roomId);
   return useMutation({
     mutationFn: (
@@ -168,6 +170,17 @@ export function useSendChatRoomMessage(roomId: string) {
             input.replyToMessageId,
             input.attachmentIds,
           ),
+    onSuccess: (result) => {
+      // The backend marks duty-routed sends immediately; mirror it into the
+      // caches so the list row and in-room hint light up before the refetch.
+      if (!wsId || !result?.routing) return;
+      qc.setQueryData<ChatRoom>(chatRoomKeys.room(wsId, roomId), (current) =>
+        current ? { ...current, routing: true } : current,
+      );
+      qc.setQueryData<ChatRoom[]>(chatRoomKeys.rooms(wsId), (current) =>
+        current?.map((room) => (room.id === roomId ? { ...room, routing: true } : room)),
+      );
+    },
     onSettled: invalidate,
   });
 }

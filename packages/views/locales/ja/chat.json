@@ -325,6 +325,7 @@
     "new_group_chat": "新しいグループチャット",
     "list": {
       "running": "返信中",
+      "assigning": "割り当て中…",
       "pending_approvals_other": "承認待ち {{count}} 件",
       "unread_other": "未読メッセージ {{count}} 件",
       "no_messages": "メッセージはまだありません",

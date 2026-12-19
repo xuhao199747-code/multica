@@ -95,6 +95,9 @@ func (h *Handler) SweepStaleChatRoomRouteTasks(ctx context.Context, routeTimeout
 				"route_fallback_reason": "timeout",
 			})
 			h.applyRoomRouteFallback(ctx, room, updated)
+			h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
+				"room_id": uuidToString(room.ID),
+			})
 		}
 	}
 	return changed
@@ -191,6 +194,9 @@ func (h *Handler) SweepStaleChatRoomTasksWithTimeouts(ctx context.Context, timeo
 				})
 				h.applyRoomRouteFallback(ctx, room, updated)
 			}
+			h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
+				"room_id": uuidToString(room.ID),
+			})
 			continue
 		}
 		if internal {

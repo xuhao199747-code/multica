@@ -330,6 +330,7 @@
     "new_group_chat": "Nouvelle discussion de groupe",
     "list": {
       "running": "Réponse en cours",
+      "assigning": "Affectation…",
       "pending_approvals_one": "{{count}} approbation en attente",
       "pending_approvals_other": "{{count}} approbations en attente",
       "unread_one": "{{count}} message non lu",

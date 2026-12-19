@@ -325,6 +325,7 @@
     "new_group_chat": "새 그룹 채팅",
     "list": {
       "running": "답변 중",
+      "assigning": "배정 중…",
       "pending_approvals_other": "승인 대기 {{count}}건",
       "unread_other": "읽지 않은 메시지 {{count}}개",
       "no_messages": "아직 메시지가 없습니다",

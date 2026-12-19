@@ -1452,6 +1452,12 @@ func cleanChatRoomSummaryOutput(raw string) string {
 func (h *Handler) chatRoomAfterInternalTaskTerminal(ctx context.Context, room db.ChatRoom, rt db.ChatRoomTask, status string, agentTaskID pgtype.UUID) {
 	if rt.Kind == service.ChatRoomInternalKindRoute {
 		h.chatRoomRouteTaskTerminal(ctx, room, rt, status, agentTaskID)
+		// The hidden route task is now terminal (completed or failed), so the
+		// assigning state must clear in every open list/room view even if the
+		// terminal handler fell back without creating a visible task.
+		h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
+			"room_id": uuidToString(room.ID),
+		})
 		return
 	}
 	if status == "failed" {

@@ -1006,6 +1006,14 @@ export function ChatRoomView({
               }}
             />
           ))}
+          {room?.routing && (
+            <div className="flex justify-end" data-room-routing-hint="">
+              <div className="flex items-center gap-1.5 text-caption text-muted-foreground">
+                <Spinner aria-hidden className="size-3 shrink-0" />
+                <span>{t(($) => $.room.list.assigning)}</span>
+              </div>
+            </div>
+          )}
           {liveTasks.map((task) => (
             <LiveTaskMessageRow
               key={`live:${task.id}`}

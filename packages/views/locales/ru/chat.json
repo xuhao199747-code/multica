@@ -340,6 +340,7 @@
     "new_group_chat": "Новый групповой чат",
     "list": {
       "running": "Отвечает",
+      "assigning": "Назначение…",
       "pending_approvals_one": "{{count}} ожидает одобрения",
       "pending_approvals_other": "{{count}} ожидают одобрения",
       "unread_one": "{{count}} непрочитанное сообщение",

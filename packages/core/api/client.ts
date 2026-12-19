@@ -4937,7 +4937,7 @@ export class ApiClient {
     content: string,
     replyToMessageId?: string,
     attachmentIds?: string[],
-  ): Promise<{ message: ChatRoomMessage; tasks: ChatRoomTask[] }> {
+  ): Promise<{ message: ChatRoomMessage; tasks: ChatRoomTask[]; routing?: boolean }> {
     return this.fetch(`/api/chat/rooms/${id}/messages`, {
       method: "POST",
       body: JSON.stringify({

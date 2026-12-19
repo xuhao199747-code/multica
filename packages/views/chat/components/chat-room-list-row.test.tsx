@@ -67,6 +67,79 @@ beforeEach(() => {
   copyTextMock.mockResolvedValue(true);
 });
 
+function renderListRow(overrides: Partial<ChatRoom> = {}) {
+  return render(
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <I18nProvider locale="en" resources={TEST_RESOURCES}>
+        <ChatRoomListRow room={{ ...room, ...overrides }} active={false} onSelect={vi.fn()} />
+      </I18nProvider>
+    </QueryClientProvider>,
+  );
+}
+
+describe("ChatRoomListRow status preview", () => {
+  it("shows a spinner and assigning copy while a hidden route task is in flight", () => {
+    renderListRow({
+      routing: true,
+      active_tasks: 0,
+      unread_count: 2,
+      pending_approvals: 1,
+      last_message: {
+        content: "帮我看看这个方案",
+        sender_type: "member",
+        created_at: "2026-12-16T10:00:00Z",
+      },
+    });
+    const assigning = screen.getByText(enChat.room.list.assigning);
+    const status = document.querySelector('[data-room-list-routing="true"]');
+    expect(status).not.toBeNull();
+    expect(status).toContainElement(assigning);
+    expect(status?.querySelector('[data-slot="spinner"]')).not.toBeNull();
+    expect(screen.queryByText(/帮我看看这个方案/)).not.toBeInTheDocument();
+    // The old green dot is gone; unread and approval badges stay.
+    expect(screen.queryByRole("img", { name: enChat.room.list.running })).not.toBeInTheDocument();
+    expect(screen.getByLabelText("2 unread messages")).toBeInTheDocument();
+    expect(screen.getByLabelText("1 pending approval")).toBeInTheDocument();
+  });
+
+  it("shows a green spinner and typing copy while visible tasks are active", () => {
+    renderListRow({
+      routing: false,
+      active_tasks: 1,
+      last_message: {
+        content: "帮我看看这个方案",
+        sender_type: "member",
+        created_at: "2026-12-16T10:00:00Z",
+      },
+    });
+    const typing = screen.getByText(enChat.list.typing);
+    const status = document.querySelector('[data-room-list-typing="true"]');
+    expect(status).not.toBeNull();
+    expect(status).toContainElement(typing);
+    expect(status).toHaveClass("text-success");
+    expect(status?.querySelector('[data-slot="spinner"]')).not.toBeNull();
+    expect(screen.queryByText(/帮我看看这个方案/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("img", { name: enChat.room.list.running })).not.toBeInTheDocument();
+  });
+
+  it("keeps the last-message preview for an idle room", () => {
+    renderListRow({
+      routing: false,
+      active_tasks: 0,
+      last_message: {
+        content: "最后一条消息",
+        sender_type: "member",
+        created_at: "2026-12-16T10:00:00Z",
+      },
+    });
+    expect(screen.getByText(/最后一条消息/)).toBeInTheDocument();
+    expect(screen.queryByText(enChat.room.list.assigning)).not.toBeInTheDocument();
+    expect(screen.queryByText(enChat.list.typing)).not.toBeInTheDocument();
+    expect(document.querySelector('[data-room-list-routing="true"]')).toBeNull();
+    expect(document.querySelector('[data-room-list-typing="true"]')).toBeNull();
+  });
+});
+
 describe("ChatRoomListRow copy link", () => {
   it("copies a shareable ?room= URL from the row menu", async () => {
     const navigation: NavigationAdapter = {

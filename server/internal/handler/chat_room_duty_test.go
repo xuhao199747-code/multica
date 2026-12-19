@@ -199,6 +199,12 @@ func TestChatRoomDuty_OfflineAndTimeoutFallbackWithinSLA(t *testing.T) {
 		t.Fatalf("online duty route returned visible tasks too early: %+v", routedTasks)
 	}
 	route := roomTaskByKind(t, fx2.RoomID, service.ChatRoomInternalKindRoute)
+	if detail := getChatRoomDetail(t, fx2.RoomID); !detail.Routing || detail.ActiveTasks != 0 {
+		t.Fatalf("detail while routing = routing:%v active_tasks:%d, want routing:true active_tasks:0", detail.Routing, detail.ActiveTasks)
+	}
+	if listed := findListedRoom(t, listChatRoomsViaHandler(t), fx2.RoomID); !listed.Routing || listed.ActiveTasks != 0 {
+		t.Fatalf("list while routing = routing:%v active_tasks:%d, want routing:true active_tasks:0", listed.Routing, listed.ActiveTasks)
+	}
 	// A route aged 13s must now survive (the previous 12s timeout cut real ~11s
 	// model runs off right at the boundary).
 	if _, err := testPool.Exec(ctx, `UPDATE chat_room_task SET created_at = now() - interval '13 seconds' WHERE id = $1`, uuidToString(route.ID)); err != nil {
@@ -223,8 +229,84 @@ func TestChatRoomDuty_OfflineAndTimeoutFallbackWithinSLA(t *testing.T) {
 	if got := roomTaskByID(t, uuidToString(route.ID)).State; got != "failed" {
 		t.Fatalf("stale route state = %q, want failed", got)
 	}
+	if detail := getChatRoomDetail(t, fx2.RoomID); detail.Routing || detail.ActiveTasks != 1 {
+		t.Fatalf("detail after timeout fallback = routing:%v active_tasks:%d, want routing:false active_tasks:1", detail.Routing, detail.ActiveTasks)
+	}
+	if listed := findListedRoom(t, listChatRoomsViaHandler(t), fx2.RoomID); listed.Routing || listed.ActiveTasks != 1 {
+		t.Fatalf("list after timeout fallback = routing:%v active_tasks:%d, want routing:false active_tasks:1", listed.Routing, listed.ActiveTasks)
+	}
 	if n := testHandler.SweepStaleChatRoomRouteTasks(ctx, DefaultChatRoomRouteTaskTimeout, 100); n != 0 {
 		t.Fatalf("second route sweep changed %d tasks, want 0", n)
+	}
+}
+
+func TestChatRoomDuty_RoutingStateSignalThroughSendAndCompletion(t *testing.T) {
+	requireDB(t)
+	fx, _, dutyRuntimeID := setupDutyRouteRoom(t)
+	memberID := fx.Members[1]
+	memberName := fx.Names[memberID]
+
+	w := callChatRoomHandler(t, testHandler.SendChatRoomMessage, http.MethodPost, "/api/chat/rooms/"+fx.RoomID+"/messages",
+		map[string]any{"content": "这个合作方案想请两位都出出主意"}, map[string]string{"roomId": fx.RoomID})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("SendChatRoomMessage: expected 201, got %d: %s", w.Code, w.Body.String())
+	}
+	var sendResp struct {
+		Routing bool                   `json:"routing"`
+		Tasks   []ChatRoomTaskResponse `json:"tasks"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &sendResp); err != nil {
+		t.Fatalf("decode send response: %v", err)
+	}
+	if !sendResp.Routing || len(sendResp.Tasks) != 0 {
+		t.Fatalf("duty route send response = routing:%v tasks:%+v, want routing:true and no visible tasks", sendResp.Routing, sendResp.Tasks)
+	}
+	if detail := getChatRoomDetail(t, fx.RoomID); !detail.Routing || detail.ActiveTasks != 0 {
+		t.Fatalf("detail while routing = routing:%v active_tasks:%d, want routing:true active_tasks:0", detail.Routing, detail.ActiveTasks)
+	}
+	if listed := findListedRoom(t, listChatRoomsViaHandler(t), fx.RoomID); !listed.Routing || listed.ActiveTasks != 0 {
+		t.Fatalf("list while routing = routing:%v active_tasks:%d, want routing:true active_tasks:0", listed.Routing, listed.ActiveTasks)
+	}
+
+	claim := claimNextRoomTask(t, dutyRuntimeID)
+	if claim.ChatRoom == nil || claim.ChatRoom.InternalKind != service.ChatRoomInternalKindRoute {
+		t.Fatalf("duty claim = %+v, want hidden route context", claim)
+	}
+	startRoomAgentTask(t, claim.ID)
+	out, _ := json.Marshal(map[string]any{"action": "reply", "agents": []string{memberName}})
+	completeRoomAgentTask(t, claim.ID, string(out), "")
+
+	if detail := getChatRoomDetail(t, fx.RoomID); detail.Routing || detail.ActiveTasks != 1 {
+		t.Fatalf("detail after dispatch = routing:%v active_tasks:%d, want routing:false active_tasks:1", detail.Routing, detail.ActiveTasks)
+	}
+	if listed := findListedRoom(t, listChatRoomsViaHandler(t), fx.RoomID); listed.Routing || listed.ActiveTasks != 1 {
+		t.Fatalf("list after dispatch = routing:%v active_tasks:%d, want routing:false active_tasks:1", listed.Routing, listed.ActiveTasks)
+	}
+
+	// A failed routing turn must also clear the assigning state via leader fallback.
+	fx2 := newChatRoomTestFixture(t, "", 2)
+	setRoomAgentProfile(t, fx2.Members[1], "负责视觉设计、海报和界面配色", "")
+	setRoomAgentProfile(t, fx2.Members[2], "负责运营推广、市场活动和内容策划", "")
+	w = callChatRoomHandler(t, testHandler.SendChatRoomMessage, http.MethodPost, "/api/chat/rooms/"+fx2.RoomID+"/messages",
+		map[string]any{"content": "这个合作方案想请两位都出出主意"}, map[string]string{"roomId": fx2.RoomID})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("second SendChatRoomMessage: expected 201, got %d: %s", w.Code, w.Body.String())
+	}
+	if detail := getChatRoomDetail(t, fx2.RoomID); !detail.Routing {
+		t.Fatal("second room did not report routing before failure")
+	}
+	failed := claimNextRoomTask(t, dutyRuntimeID)
+	if failed.ChatRoom == nil || failed.ChatRoom.InternalKind != service.ChatRoomInternalKindRoute {
+		t.Fatalf("second duty claim = %+v, want hidden route context", failed)
+	}
+	startRoomAgentTask(t, failed.ID)
+	failReq := withURLParam(newOwnerDaemonRequest(http.MethodPost, "/fail", map[string]any{"error": "route failed"}), "taskId", failed.ID)
+	testutil.Call(t, testHandler.FailTask, failReq).Want(http.StatusOK)
+	if detail := getChatRoomDetail(t, fx2.RoomID); detail.Routing || detail.ActiveTasks != 1 {
+		t.Fatalf("detail after failed route = routing:%v active_tasks:%d, want routing:false active_tasks:1", detail.Routing, detail.ActiveTasks)
+	}
+	if listed := findListedRoom(t, listChatRoomsViaHandler(t), fx2.RoomID); listed.Routing || listed.ActiveTasks != 1 {
+		t.Fatalf("list after failed route = routing:%v active_tasks:%d, want routing:false active_tasks:1", listed.Routing, listed.ActiveTasks)
 	}
 }
 

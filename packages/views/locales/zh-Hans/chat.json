@@ -325,6 +325,7 @@
     "new_group_chat": "新建群聊",
     "list": {
       "running": "正在回复",
+      "assigning": "正在分配...",
       "pending_approvals_other": "{{count}} 项待审批",
       "unread_other": "{{count}} 条未读消息",
       "no_messages": "还没有消息",

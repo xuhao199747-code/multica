@@ -1121,6 +1121,94 @@ describe("ChatRoomView", () => {
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("同步小队成员失败"));
   });
 
+  it("shows the assigning hint while duty routing is in flight and swaps to the live task row", async () => {
+    state.messages = [
+      {
+        id: "m1",
+        room_id: "room-1",
+        sequence: 1,
+        sender_type: "member",
+        sender_id: "user-1",
+        content: "这个合作方案想请两位都出出主意",
+        message_kind: "message",
+        created_at: NOW,
+      },
+    ];
+    state.room = makeRoom({ routing: true, active_tasks: 0, tasks: [] });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderRoom({}, client);
+
+    expect(await screen.findByText(zhChat.room.list.assigning)).toBeInTheDocument();
+    const hint = document.querySelector("[data-room-routing-hint]");
+    expect(hint).not.toBeNull();
+    expect(hint?.querySelector('[data-slot="spinner"]')).not.toBeNull();
+    // The hint never names an agent.
+    expect(hint).not.toHaveTextContent("队长甲");
+    expect(hint).not.toHaveTextContent("成员乙");
+    expect(screen.queryByText("成员乙 正在输入…")).not.toBeInTheDocument();
+
+    // Dispatch completed: routing clears and the target member's live row appears.
+    const agentTaskId = "33333333-3333-4333-8333-333333333333";
+    listTaskMessages.mockResolvedValue([]);
+    state.room = makeRoom({
+      routing: false,
+      active_tasks: 1,
+      tasks: [
+        {
+          id: "task-routed",
+          room_id: "room-1",
+          root_task_id: "task-routed",
+          owner_agent_id: "agent-2",
+          agent_task_id: agentTaskId,
+          kind: "root",
+          state: "queued",
+          instruction: "这个合作方案想请两位都出出主意",
+          requested_by_type: "member",
+          assignment_count: 0,
+          reply_count: 0,
+          created_at: NOW,
+          updated_at: NOW,
+        },
+      ],
+    });
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["test-room"] });
+    });
+    await waitFor(() => expect(document.querySelector("[data-room-routing-hint]")).toBeNull());
+    const live = await waitFor(() => {
+      const node = document.querySelector(`[data-room-live-task="${agentTaskId}"]`);
+      expect(node).not.toBeNull();
+      return node as HTMLElement;
+    });
+    expect(within(live).getByText("成员乙")).toBeInTheDocument();
+  });
+
+  it("clears the assigning hint when routing falls back without a visible task", async () => {
+    state.messages = [
+      {
+        id: "m1",
+        room_id: "room-1",
+        sequence: 1,
+        sender_type: "member",
+        sender_id: "user-1",
+        content: "这个合作方案想请两位都出出主意",
+        message_kind: "message",
+        created_at: NOW,
+      },
+    ];
+    state.room = makeRoom({ routing: true, active_tasks: 0, tasks: [] });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderRoom({}, client);
+    expect(await screen.findByText(zhChat.room.list.assigning)).toBeInTheDocument();
+
+    state.room = makeRoom({ routing: false, active_tasks: 0, tasks: [] });
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["test-room"] });
+    });
+    await waitFor(() => expect(document.querySelector("[data-room-routing-hint]")).toBeNull());
+    expect(screen.queryByText(zhChat.room.list.assigning)).not.toBeInTheDocument();
+  });
+
   it("streams a running room task timeline and replaces it with the persisted reply without duplicates", async () => {
     const agentTaskId = "11111111-1111-4111-8111-111111111111";
     listTaskMessages.mockResolvedValue([
