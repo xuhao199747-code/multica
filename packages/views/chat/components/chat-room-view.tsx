@@ -19,10 +19,7 @@ import {
   CornerUpLeft,
   FolderKanban,
   MoreHorizontal,
-  Pause,
   Pencil,
-  Play,
-  Plus,
   RefreshCw,
   Search,
   Settings2,
@@ -74,8 +71,6 @@ import type {
   ChatRoomApproval,
   ChatRoomMessage,
   ChatRoomMessageSearchResult,
-  ChatRoomRoutine,
-  ChatRoomRoutineRun,
   Project,
   Squad,
 } from "@multica/core/types";
@@ -83,9 +78,7 @@ import {
   chatRoomDetailOptions,
   chatRoomMemoriesOptions,
   chatRoomMessagesOptions,
-  chatRoomRoutinesOptions,
   useChatRoomMemoryMutations,
-  useChatRoomRoutineMutations,
   useChatRoomMemberMutations,
   useChatRoomTaskControls,
   useDeleteChatRoom,
@@ -96,6 +89,7 @@ import {
 import { ActorAvatar } from "../../common/actor-avatar";
 import { RichContent } from "../../rich-content";
 import { ChatRoomAvatar } from "./chat-room-avatar";
+import { ChatRoomRoutinesDialog } from "./chat-room-routines-dialog";
 import { LiveTaskMessageRow } from "./chat-message-list";
 import { BreadcrumbHeader } from "../../layout/breadcrumb-header";
 import { useLocale, useT } from "../../i18n";
@@ -184,13 +178,8 @@ export function ChatRoomView({
   const memberOps = useChatRoomMemberMutations(roomId);
   const memoryOps = useChatRoomMemoryMutations(roomId);
   const taskControls = useChatRoomTaskControls(roomId);
-  const routineOps = useChatRoomRoutineMutations(roomId);
   const { mutate: markRead } = useMarkChatRoomRead(roomId);
   const [dialog, setDialog] = useState<RoomDialog>("none");
-  const routinesQuery = useQuery({
-    ...chatRoomRoutinesOptions(wsId, roomId),
-    enabled: !!wsId && !!roomId && dialog === "routines",
-  });
 
   const draftKey = `room:${roomId}`;
   const [replyTo, setReplyTo] = useState<ChatRoomMessage | null>(null);
@@ -259,19 +248,6 @@ export function ChatRoomView({
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchRan, setSearchRan] = useState(false);
   const [highlightMessageId, setHighlightMessageId] = useState<string | null>(null);
-  const [editingRoutineId, setEditingRoutineId] = useState<string | null>(null);
-  const [routineName, setRoutineName] = useState("");
-  const [routineInstruction, setRoutineInstruction] = useState("");
-  const [routineScheduleType, setRoutineScheduleType] = useState<"interval" | "cron">("interval");
-  const [routineCron, setRoutineCron] = useState("0 9 * * *");
-  const [routineInterval, setRoutineInterval] = useState("300");
-  const [routineTimezone, setRoutineTimezone] = useState("UTC");
-  const [routineTargetMode, setRoutineTargetMode] = useState<"route" | "members">("route");
-  const [routineAgents, setRoutineAgents] = useState<string[]>([]);
-  const [routineMaxRuns, setRoutineMaxRuns] = useState("");
-  const [routineMaxRunsPerDay, setRoutineMaxRunsPerDay] = useState("");
-  const [routineMissedPolicy, setRoutineMissedPolicy] = useState<"skip" | "catch_up">("skip");
-  const [routineRuns, setRoutineRuns] = useState<Record<string, ChatRoomRoutineRun[]>>({});
 
   const pinToBottom = useCallback((el: HTMLElement | null) => {
     if (!el || el.clientHeight <= 0 || el.scrollHeight <= 0) return false;
@@ -318,8 +294,6 @@ export function ChatRoomView({
     setSearchNextBefore(undefined);
     setSearchRan(false);
     setHighlightMessageId(null);
-    setEditingRoutineId(null);
-    setRoutineRuns({});
   }, [roomId]);
 
   useLayoutEffect(() => {
@@ -795,107 +769,6 @@ export function ChatRoomView({
     window.setTimeout(() => {
       setHighlightMessageId((current) => (current === message.id ? null : current));
     }, 3000);
-  };
-
-  const resetRoutineForm = () => {
-    setEditingRoutineId(null);
-    setRoutineName("");
-    setRoutineInstruction("");
-    setRoutineScheduleType("interval");
-    setRoutineCron("0 9 * * *");
-    setRoutineInterval("300");
-    setRoutineTimezone(routinesQuery.data?.default_timezone ?? "UTC");
-    setRoutineTargetMode("route");
-    setRoutineAgents([]);
-    setRoutineMaxRuns("");
-    setRoutineMaxRunsPerDay("");
-    setRoutineMissedPolicy("skip");
-  };
-
-  const startEditRoutine = (routine: ChatRoomRoutine) => {
-    setEditingRoutineId(routine.id);
-    setRoutineName(routine.name);
-    setRoutineInstruction(routine.instruction);
-    setRoutineScheduleType(routine.schedule_type === "cron" ? "cron" : "interval");
-    setRoutineCron(routine.cron_expression ?? "0 9 * * *");
-    setRoutineInterval(String(routine.interval_seconds ?? 300));
-    setRoutineTimezone(routine.timezone || "UTC");
-    setRoutineTargetMode(routine.target_mode === "members" ? "members" : "route");
-    setRoutineAgents(routine.target_agent_ids ?? []);
-    setRoutineMaxRuns(routine.max_runs ? String(routine.max_runs) : "");
-    setRoutineMaxRunsPerDay(routine.max_runs_per_day ? String(routine.max_runs_per_day) : "");
-    setRoutineMissedPolicy(routine.missed_policy === "catch_up" ? "catch_up" : "skip");
-  };
-
-  const handleSaveRoutine = async () => {
-    if (!routineInstruction.trim()) {
-      toast.error(t(($) => $.room.routines.instruction_required));
-      return;
-    }
-    const payload = {
-      name: routineName.trim() || undefined,
-      instruction: routineInstruction.trim(),
-      schedule_type: routineScheduleType,
-      ...(routineScheduleType === "cron"
-        ? { cron_expression: routineCron.trim() }
-        : { interval_seconds: Number(routineInterval) }),
-      timezone: routineTimezone.trim() || "UTC",
-      target_mode: routineTargetMode,
-      target_agent_ids: routineTargetMode === "members" ? routineAgents : [],
-      max_runs: routineMaxRuns.trim() ? Number(routineMaxRuns) : null,
-      max_runs_per_day: routineMaxRunsPerDay.trim() ? Number(routineMaxRunsPerDay) : null,
-      missed_policy: routineMissedPolicy,
-    };
-    try {
-      if (editingRoutineId) {
-        await routineOps.update.mutateAsync({ routineId: editingRoutineId, data: payload });
-        toast.success(t(($) => $.room.routines.update_success));
-      } else {
-        await routineOps.create.mutateAsync(payload as Parameters<typeof api.createChatRoomRoutine>[1]);
-        toast.success(t(($) => $.room.routines.create_success));
-      }
-      resetRoutineForm();
-    } catch (err) {
-      toastError(err, t(($) => $.room.routines.save_failed));
-    }
-  };
-
-  const handleToggleRoutine = async (routine: ChatRoomRoutine) => {
-    try {
-      if (routine.status === "active") {
-        await routineOps.pause.mutateAsync(routine.id);
-      } else {
-        await routineOps.resume.mutateAsync(routine.id);
-      }
-    } catch (err) {
-      toastError(err, t(($) => $.room.routines.toggle_failed));
-    }
-  };
-
-  const handleDeleteRoutine = async (routine: ChatRoomRoutine) => {
-    try {
-      await routineOps.remove.mutateAsync(routine.id);
-      toast.success(t(($) => $.room.routines.delete_success));
-    } catch (err) {
-      toastError(err, t(($) => $.room.routines.delete_failed));
-    }
-  };
-
-  const handleLoadRoutineRuns = async (routineId: string) => {
-    if (routineRuns[routineId]) {
-      setRoutineRuns((prev) => {
-        const next = { ...prev };
-        delete next[routineId];
-        return next;
-      });
-      return;
-    }
-    try {
-      const runs = await api.listChatRoomRoutineRuns(roomId, routineId);
-      setRoutineRuns((prev) => ({ ...prev, [routineId]: runs }));
-    } catch (err) {
-      toastError(err, t(($) => $.room.routines.runs_failed));
-    }
   };
 
   if (!room) {
@@ -1832,254 +1705,15 @@ export function ChatRoomView({
         </DialogContent>
       </Dialog>
 
-      <Dialog
+      <ChatRoomRoutinesDialog
         open={dialog === "routines"}
         onOpenChange={(open) => {
           if (!open) setDialog("none");
         }}
-      >
-        <DialogContent className="sm:max-w-2xl">
-          <DialogHeader>
-            <DialogTitle>{t(($) => $.room.routines.title)}</DialogTitle>
-            <DialogDescription>{t(($) => $.room.routines.description)}</DialogDescription>
-          </DialogHeader>
-          <div className="max-h-[68vh] space-y-3 overflow-y-auto pr-1">
-            <div className="space-y-2 rounded-lg border border-surface-border bg-surface-raised p-3">
-              <div className="text-caption font-medium">
-                {editingRoutineId ? t(($) => $.room.routines.edit_title) : t(($) => $.room.routines.create_title)}
-              </div>
-              <div className="grid gap-2 sm:grid-cols-2">
-                <Input
-                  aria-label={t(($) => $.room.routines.name_label)}
-                  placeholder={t(($) => $.room.routines.name_placeholder)}
-                  value={routineName}
-                  onChange={(e) => setRoutineName(e.target.value)}
-                />
-                <Input
-                  aria-label={t(($) => $.room.routines.timezone_label)}
-                  placeholder={t(($) => $.room.routines.timezone_placeholder)}
-                  value={routineTimezone}
-                  onChange={(e) => setRoutineTimezone(e.target.value)}
-                />
-              </div>
-              <Textarea
-                aria-label={t(($) => $.room.routines.instruction_label)}
-                placeholder={t(($) => $.room.routines.instruction_placeholder)}
-                className="min-h-16"
-                value={routineInstruction}
-                onChange={(e) => setRoutineInstruction(e.target.value)}
-              />
-              <div className="grid gap-2 sm:grid-cols-3">
-                <select
-                  aria-label={t(($) => $.room.routines.schedule_label)}
-                  className={cn(roomSelectClassName, "w-full")}
-                  value={routineScheduleType}
-                  onChange={(e) => setRoutineScheduleType(e.target.value === "cron" ? "cron" : "interval")}
-                >
-                  <option value="interval">{t(($) => $.room.routines.schedule_interval)}</option>
-                  <option value="cron">{t(($) => $.room.routines.schedule_cron)}</option>
-                </select>
-                {routineScheduleType === "cron" ? (
-                  <Input
-                    aria-label={t(($) => $.room.routines.cron_label)}
-                    placeholder="0 9 * * *"
-                    value={routineCron}
-                    onChange={(e) => setRoutineCron(e.target.value)}
-                  />
-                ) : (
-                  <Input
-                    type="number"
-                    min={180}
-                    aria-label={t(($) => $.room.routines.interval_label)}
-                    value={routineInterval}
-                    onChange={(e) => setRoutineInterval(e.target.value)}
-                  />
-                )}
-                <select
-                  aria-label={t(($) => $.room.routines.missed_label)}
-                  className={cn(roomSelectClassName, "w-full")}
-                  value={routineMissedPolicy}
-                  onChange={(e) => setRoutineMissedPolicy(e.target.value === "catch_up" ? "catch_up" : "skip")}
-                >
-                  <option value="skip">{t(($) => $.room.routines.missed_skip)}</option>
-                  <option value="catch_up">{t(($) => $.room.routines.missed_catch_up)}</option>
-                </select>
-              </div>
-              <div className="grid gap-2 sm:grid-cols-3">
-                <select
-                  aria-label={t(($) => $.room.routines.target_label)}
-                  className={cn(roomSelectClassName, "w-full")}
-                  value={routineTargetMode}
-                  onChange={(e) => setRoutineTargetMode(e.target.value === "members" ? "members" : "route")}
-                >
-                  <option value="route">{t(($) => $.room.routines.target_route)}</option>
-                  <option value="members">{t(($) => $.room.routines.target_members)}</option>
-                </select>
-                <Input
-                  type="number"
-                  min={1}
-                  aria-label={t(($) => $.room.routines.max_runs_label)}
-                  placeholder={t(($) => $.room.routines.max_runs_placeholder)}
-                  value={routineMaxRuns}
-                  onChange={(e) => setRoutineMaxRuns(e.target.value)}
-                />
-                <Input
-                  type="number"
-                  min={1}
-                  aria-label={t(($) => $.room.routines.max_per_day_label)}
-                  placeholder={t(($) => $.room.routines.max_per_day_placeholder)}
-                  value={routineMaxRunsPerDay}
-                  onChange={(e) => setRoutineMaxRunsPerDay(e.target.value)}
-                />
-              </div>
-              {routineTargetMode === "members" && (
-                <div className="flex flex-wrap gap-2">
-                  {(room.members ?? []).map((m) => {
-                    const checked = routineAgents.includes(m.agent_id);
-                    return (
-                      <label key={m.agent_id} className="flex items-center gap-1.5 text-caption">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={(e) =>
-                            setRoutineAgents((prev) =>
-                              e.target.checked
-                                ? [...prev, m.agent_id]
-                                : prev.filter((id) => id !== m.agent_id),
-                            )
-                          }
-                        />
-                        {m.name ?? m.agent_id.slice(0, 8)}
-                      </label>
-                    );
-                  })}
-                </div>
-              )}
-              <div className="flex justify-end gap-2">
-                {editingRoutineId && (
-                  <Button variant="outline" size="sm" onClick={resetRoutineForm}>
-                    {t(($) => $.room.routines.cancel)}
-                  </Button>
-                )}
-                <Button size="sm" onClick={() => void handleSaveRoutine()}>
-                  <Plus className="size-3" />
-                  {editingRoutineId ? t(($) => $.room.routines.save) : t(($) => $.room.routines.create_action)}
-                </Button>
-              </div>
-            </div>
-
-            {(routinesQuery.data?.routines ?? []).length === 0 && (
-              <p className="py-4 text-center text-caption text-muted-foreground">
-                {t(($) => $.room.routines.empty)}
-              </p>
-            )}
-            {(routinesQuery.data?.routines ?? []).map((routine) => (
-              <div
-                key={routine.id}
-                data-testid={`room-routine-${routine.id}`}
-                className="space-y-2 rounded-lg border border-surface-border bg-surface px-3 py-2"
-              >
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-medium">{routine.name}</span>
-                  <span className="rounded-sm bg-muted px-1.5 py-0.5 text-micro text-muted-foreground">
-                    {routine.status === "active"
-                      ? t(($) => $.room.routines.status_active)
-                      : t(($) => $.room.routines.status_paused)}
-                  </span>
-                  <span className="text-micro text-muted-foreground">
-                    {routine.schedule_type === "cron"
-                      ? `${routine.cron_expression} · ${routine.timezone}`
-                      : t(($) => $.room.routines.every_seconds, {
-                          seconds: routine.interval_seconds ?? 0,
-                        })}
-                  </span>
-                </div>
-                <p className="whitespace-pre-wrap break-words text-caption text-muted-foreground">
-                  {routine.instruction}
-                </p>
-                <div className="flex flex-wrap items-center gap-1.5 text-micro text-muted-foreground">
-                  <span>
-                    {routine.target_mode === "members"
-                      ? t(($) => $.room.routines.target_summary_members, {
-                          names: (routine.target_agent_ids ?? [])
-                            .map((id) => memberName(id))
-                            .join("、"),
-                        })
-                      : t(($) => $.room.routines.target_summary_route)}
-                  </span>
-                  {routine.next_run_at && (
-                    <span>
-                      {t(($) => $.room.routines.next_run, { time: routine.next_run_at })}
-                    </span>
-                  )}
-                  <span>{t(($) => $.room.routines.run_count, { count: routine.run_count })}</span>
-                  {routine.max_runs ? (
-                    <span>
-                      {t(($) => $.room.routines.max_runs_summary, { count: routine.max_runs })}
-                    </span>
-                  ) : null}
-                  {routine.max_runs_per_day ? (
-                    <span>
-                      {t(($) => $.room.routines.max_per_day_summary, {
-                        count: routine.max_runs_per_day,
-                      })}
-                    </span>
-                  ) : null}
-                  <span>
-                    {routine.missed_policy === "catch_up"
-                      ? t(($) => $.room.routines.missed_summary_catch_up)
-                      : t(($) => $.room.routines.missed_summary_skip)}
-                  </span>
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  <Button variant="outline" size="sm" onClick={() => void handleToggleRoutine(routine)}>
-                    {routine.status === "active" ? (
-                      <>
-                        <Pause className="size-3" />
-                        {t(($) => $.room.routines.pause)}
-                      </>
-                    ) : (
-                      <>
-                        <Play className="size-3" />
-                        {t(($) => $.room.routines.resume)}
-                      </>
-                    )}
-                  </Button>
-                  <Button variant="outline" size="sm" onClick={() => startEditRoutine(routine)}>
-                    <Pencil className="size-3" />
-                    {t(($) => $.room.routines.edit)}
-                  </Button>
-                  <Button variant="outline" size="sm" onClick={() => void handleLoadRoutineRuns(routine.id)}>
-                    <RefreshCw className="size-3" />
-                    {t(($) => $.room.routines.runs)}
-                  </Button>
-                  <Button variant="ghost" size="sm" onClick={() => void handleDeleteRoutine(routine)}>
-                    <Trash2 className="size-3" />
-                    {t(($) => $.room.routines.delete)}
-                  </Button>
-                </div>
-                {routineRuns[routine.id] && (
-                  <div className="space-y-1 rounded-md bg-muted/50 p-2 text-micro">
-                    {routineRuns[routine.id]!.length === 0 && (
-                      <div>{t(($) => $.room.routines.no_runs)}</div>
-                    )}
-                    {routineRuns[routine.id]!.map((run) => (
-                      <div key={run.id} className="flex flex-wrap gap-2">
-                        <span>{run.planned_at}</span>
-                        <span>{run.status}</span>
-                        <span>
-                          {t(($) => $.room.routines.run_tasks, { count: run.task_count })}
-                        </span>
-                        {run.error && <span>{run.error}</span>}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-        </DialogContent>
-      </Dialog>
+        wsId={wsId}
+        roomId={roomId}
+        room={room}
+      />
 
       <AlertDialog
         open={!!confirmAction}

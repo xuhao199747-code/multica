@@ -1700,7 +1700,19 @@ describe("ChatRoomView", () => {
     openRoomMenu();
     clickMenuItem("群定时任务");
     await screen.findByText("新建定时任务");
-    fireEvent.change(screen.getByLabelText("定时指令"), { target: { value: "提醒大家写日报" } });
+    // Common fields carry visible labels and hints, while advanced settings
+    // stay folded until asked for.
+    expect(screen.getByLabelText("到点后让群里做什么")).toBeInTheDocument();
+    expect(screen.getByLabelText("多久执行一次")).toBeInTheDocument();
+    expect(screen.getByLabelText("由谁回复")).toBeInTheDocument();
+    expect(screen.getByText("更多设置")).toBeInTheDocument();
+    expect(screen.queryByLabelText("任务名称")).not.toBeInTheDocument();
+    expect(screen.getByText("每 5 分钟执行一次", { exact: false })).toBeInTheDocument();
+    expect(screen.queryByDisplayValue("300")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("多久执行一次")).toHaveDisplayValue("固定间隔");
+    fireEvent.change(screen.getByLabelText("到点后让群里做什么"), {
+      target: { value: "提醒大家写日报" },
+    });
     fireEvent.click(screen.getByRole("button", { name: "创建定时任务" }));
     await waitFor(() =>
       expect(mocks.createRoutine).toHaveBeenCalledWith(
@@ -1708,9 +1720,64 @@ describe("ChatRoomView", () => {
           instruction: "提醒大家写日报",
           schedule_type: "interval",
           interval_seconds: 300,
-          timezone: "UTC",
+          timezone: "Asia/Shanghai",
           target_mode: "route",
           missed_policy: "skip",
+        }),
+      ),
+    );
+  });
+
+  it("creates a daily routine and a member-targeted routine from human-readable controls", async () => {
+    renderRoom();
+    await screen.findByText("产品小队");
+    openRoomMenu();
+    clickMenuItem("群定时任务");
+    await screen.findByText("新建定时任务");
+    fireEvent.change(screen.getByLabelText("到点后让群里做什么"), {
+      target: { value: "每天晚上汇总进度" },
+    });
+    fireEvent.change(screen.getByLabelText("多久执行一次"), { target: { value: "daily" } });
+    fireEvent.change(screen.getByLabelText("时间"), { target: { value: "18:30" } });
+    fireEvent.click(screen.getByRole("button", { name: "更多设置" }));
+    expect(screen.getByLabelText("时区")).toHaveDisplayValue(/北京时间/);
+    fireEvent.change(screen.getByLabelText("任务名称"), { target: { value: "晚间汇总" } });
+    fireEvent.change(screen.getByLabelText("由谁回复"), { target: { value: "members" } });
+    fireEvent.click(screen.getByRole("checkbox", { name: "队长甲" }));
+    fireEvent.click(screen.getByRole("button", { name: "创建定时任务" }));
+    await waitFor(() =>
+      expect(mocks.createRoutine).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: "晚间汇总",
+          instruction: "每天晚上汇总进度",
+          schedule_type: "cron",
+          cron_expression: "30 18 * * *",
+          timezone: "Asia/Shanghai",
+          target_mode: "members",
+          target_agent_ids: ["agent-lead"],
+        }),
+      ),
+    );
+  });
+
+  it("keeps weekly and interval unit conversion human-readable", async () => {
+    renderRoom();
+    await screen.findByText("产品小队");
+    openRoomMenu();
+    clickMenuItem("群定时任务");
+    await screen.findByText("新建定时任务");
+    fireEvent.change(screen.getByLabelText("到点后让群里做什么"), {
+      target: { value: "每周一提醒写周报" },
+    });
+    fireEvent.change(screen.getByLabelText("多久执行一次"), { target: { value: "weekly" } });
+    fireEvent.change(screen.getByLabelText("星期"), { target: { value: "1" } });
+    fireEvent.change(screen.getByLabelText("时间"), { target: { value: "09:00" } });
+    fireEvent.click(screen.getByRole("button", { name: "创建定时任务" }));
+    await waitFor(() =>
+      expect(mocks.createRoutine).toHaveBeenCalledWith(
+        expect.objectContaining({
+          schedule_type: "cron",
+          cron_expression: "0 9 * * 1",
         }),
       ),
     );
@@ -1781,10 +1848,14 @@ describe("ChatRoomView", () => {
     openRoomMenu();
     clickMenuItem("群定时任务");
     await screen.findByText("日报提醒");
+    expect(screen.getAllByText("每 5 分钟执行一次").length).toBeGreaterThan(0);
+    expect(screen.queryByText("300")).not.toBeInTheDocument();
     expect(screen.getByText("最多 5 次")).toBeInTheDocument();
     expect(screen.getByText("每天最多 2 次")).toBeInTheDocument();
     expect(screen.getByText("错过：补跑一次")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /编辑/ }));
+    fireEvent.click(screen.getByRole("button", { name: "更多设置" }));
+    expect(screen.getByLabelText("总次数上限")).toHaveValue(5);
     fireEvent.change(screen.getByLabelText("总次数上限"), { target: { value: "" } });
     fireEvent.click(screen.getByRole("button", { name: "保存定时任务" }));
     await waitFor(() =>
@@ -1795,5 +1866,42 @@ describe("ChatRoomView", () => {
         }),
       ),
     );
+  });
+
+  it("shows readable cron schedules and pauses/resumes/deletes routines", async () => {
+    state.routines = [
+      {
+        id: "routine-2",
+        workspace_id: "ws-1",
+        room_id: "room-1",
+        name: "早会提醒",
+        instruction: "提醒大家开早会",
+        schedule_type: "cron",
+        cron_expression: "0 9 * * 1",
+        interval_seconds: 0,
+        timezone: "Asia/Shanghai",
+        target_mode: "route",
+        target_agent_ids: [],
+        status: "active",
+        missed_policy: "skip",
+        run_count: 0,
+        created_by_type: "member",
+        created_at: NOW,
+        updated_at: NOW,
+      },
+    ];
+    renderRoom();
+    await screen.findByText("产品小队");
+    openRoomMenu();
+    clickMenuItem("群定时任务");
+    const card = await screen.findByTestId("room-routine-routine-2");
+    expect(within(card).getByText("每周一 09:00（北京时间）")).toBeInTheDocument();
+    fireEvent.click(within(card).getByRole("button", { name: "暂停" }));
+    await waitFor(() => expect(mocks.pauseRoutine).toHaveBeenCalledWith("routine-2"));
+    fireEvent.click(within(card).getByRole("button", { name: "运行记录" }));
+    await waitFor(() => expect(listRoutineRunsMock).toHaveBeenCalledWith("room-1", "routine-2"));
+    expect(await within(card).findByText("暂无运行记录")).toBeInTheDocument();
+    fireEvent.click(within(card).getByRole("button", { name: "删除" }));
+    await waitFor(() => expect(mocks.removeRoutine).toHaveBeenCalledWith("routine-2"));
   });
 });
