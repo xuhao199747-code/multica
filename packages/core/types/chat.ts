@@ -359,7 +359,11 @@ export type ChatWakeupStatus =
  */
 export interface ChatWakeup {
   id: string;
+  /** "session" for 1:1 chats, "room" for group chats. Older servers omit it. */
+  scope?: "session" | "room";
   chat_session_id: string;
+  /** Group-chat room id (also mirrored as room_id by room wakeup payloads). */
+  chat_room_id?: string;
   /** Only on the cross-conversation list. */
   chat_session_title?: string;
   agent_id: string;
@@ -384,6 +388,15 @@ export interface ChatWakeup {
   source_message_id: string | null;
   /** The turn that created it; its reply shows the wakeup card. */
   source_task_id: string | null;
+  /** Room reminder routing + delivery bookkeeping. */
+  target_mode?: "route" | "members" | "leader";
+  target_agent_ids?: string[];
+  delivery_attempts?: number;
+  next_retry_at?: string | null;
+  last_delivery_error?: string | null;
+  source_room_task_id?: string | null;
+  source_room_message_id?: string | null;
+  legacy_routine_id?: string | null;
   created_at: string;
   updated_at: string;
 }

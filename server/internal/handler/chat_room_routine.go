@@ -601,6 +601,10 @@ func (h *Handler) resumeRoutineForRoom(w http.ResponseWriter, r *http.Request, r
 		writeError(w, http.StatusNotFound, "routine not found")
 		return
 	}
+	if _, legacyErr := h.Queries.GetChatWakeupByLegacyRoutineID(r.Context(), existing.ID); legacyErr == nil {
+		writeError(w, http.StatusConflict, "this one-shot reminder routine was migrated to chat wakeups")
+		return
+	}
 	now := chatRoomRoutineNow()
 	if existing.MaxRuns.Valid && existing.RunCount >= int64(existing.MaxRuns.Int32) {
 		writeError(w, http.StatusConflict, "routine has reached its max_runs limit")

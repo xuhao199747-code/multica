@@ -711,6 +711,9 @@ func (h *Handler) SetChatRoomArchived(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to update chat room")
 		return
 	}
+	if req.Archived {
+		h.chatWakeups().EndForArchivedRoom(r.Context(), room.ID)
+	}
 	resp, err := h.buildChatRoomResponse(r.Context(), updated, false)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load chat room")
@@ -744,6 +747,9 @@ func (h *Handler) DeleteChatRoom(w http.ResponseWriter, r *http.Request) {
 	attachmentURLs, aerr := h.Queries.DeleteChatRoomAttachments(r.Context(), room.ID)
 	if aerr != nil {
 		slog.Warn("chat room delete: attachment cleanup failed", "room_id", uuidToString(room.ID), "error", aerr)
+	}
+	if derr := h.chatWakeups().DeleteForRoom(r.Context(), room.ID); derr != nil {
+		slog.Warn("chat room delete: delete room wakeups failed", "room_id", uuidToString(room.ID), "error", derr)
 	}
 	if err := h.Queries.DeleteChatRoomRows(r.Context(), room.ID,
 		"chat_room_member", "chat_room_message", "chat_room_task", "chat_room_memory",

@@ -308,7 +308,8 @@
     "failure": {
       "permission_revoked": "The person who asked can no longer run this agent",
       "access_lost": "What it watched moved to a private project",
-      "dispatch_failed": "The agent couldn't run"
+      "dispatch_failed": "The agent couldn't run",
+      "room_delivery_failed": "Couldn't deliver the group reminder"
     },
     "kind": {
       "condition": "When it happens",

@@ -3039,6 +3039,10 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 					r.Post("/routines/{routineId}/resume", h.ResumeChatRoomRoutine)
 					r.Delete("/routines/{routineId}", h.DeleteChatRoomRoutine)
 					r.Get("/routines/{routineId}/runs", h.ListChatRoomRoutineRuns)
+					r.Get("/wakeups", h.ListChatRoomWakeups)
+					r.Post("/wakeups", h.CreateChatRoomWakeup)
+					r.Patch("/wakeups/{wakeupId}", h.RescheduleChatRoomWakeup)
+					r.Post("/wakeups/{wakeupId}/cancel", h.CancelChatRoomWakeup)
 				})
 			})
 			// Agent-facing group-room commands, scoped to the calling task token.

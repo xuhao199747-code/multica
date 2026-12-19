@@ -197,6 +197,9 @@ func (h *Handler) SweepStaleChatRoomTasksWithTimeouts(ctx context.Context, timeo
 			// Hidden maintenance failures stay silent and never refresh the UI.
 			continue
 		}
+		if h.fallbackReminderTask(ctx, room, updated) {
+			continue
+		}
 		agentName := "该 Agent"
 		if agent, aerr := h.Queries.GetAgent(ctx, updated.OwnerAgentID); aerr == nil && agent.Name != "" {
 			agentName = agent.Name

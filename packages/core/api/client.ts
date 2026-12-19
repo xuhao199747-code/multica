@@ -5445,6 +5445,55 @@ export class ApiClient {
     });
   }
 
+  /** Room-scoped unified reminders use the same response shape as session wakeups. */
+  async listChatRoomWakeups(roomId: string): Promise<ChatWakeup[]> {
+    let raw: unknown;
+    try {
+      raw = await this.fetch<unknown>(`/api/chat/rooms/${roomId}/wakeups`);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) return [];
+      throw err;
+    }
+    return parseWithFallback(raw, ChatWakeupListSchema, EMPTY_CHAT_WAKEUP_LIST, {
+      endpoint: "GET /api/chat/rooms/{id}/wakeups",
+    });
+  }
+
+  async createChatRoomWakeup(
+    roomId: string,
+    input: {
+      title: string;
+      instruction?: string;
+      at?: string;
+      after_seconds?: number;
+      interval_seconds?: number;
+      expires_at?: string;
+      expires_in_seconds?: number;
+      condition?: Record<string, unknown>;
+      target_mode?: string;
+      target_agent_ids?: string[];
+      timezone?: string;
+    },
+  ): Promise<void> {
+    await this.fetch(`/api/chat/rooms/${roomId}/wakeups`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  async rescheduleChatRoomWakeup(roomId: string, wakeupId: string, timing: ChatWakeupTiming): Promise<void> {
+    await this.fetch(`/api/chat/rooms/${roomId}/wakeups/${wakeupId}`, {
+      method: "PATCH",
+      body: JSON.stringify(timing),
+    });
+  }
+
+  async cancelChatRoomWakeup(roomId: string, wakeupId: string): Promise<void> {
+    await this.fetch(`/api/chat/rooms/${roomId}/wakeups/${wakeupId}/cancel`, {
+      method: "POST",
+    });
+  }
+
   async listMyChatWakeups(): Promise<ChatWakeup[]> {
     let raw: unknown;
     try {

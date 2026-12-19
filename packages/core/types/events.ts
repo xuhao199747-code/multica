@@ -618,7 +618,11 @@ export interface ChatQuickActionsPayload {
  * Delivered only to the conversation's owner.
  */
 export interface ChatWakeupChangedPayload {
-  chat_session_id: string;
+  /** Added for unified room reminders; older private payloads omit it. */
+  scope?: "session" | "room";
+  chat_session_id?: string;
+  chat_room_id?: string;
+  room_id?: string;
   wakeup_id: string;
   status: string;
   task_id?: string;

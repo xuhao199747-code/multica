@@ -16,59 +16,89 @@ import (
 
 // ChatWakeupResponse is one chat wakeup as clients and the CLI see it.
 type ChatWakeupResponse struct {
-	ID               string          `json:"id"`
-	ChatSessionID    string          `json:"chat_session_id"`
-	ChatSessionTitle string          `json:"chat_session_title,omitempty"`
-	AgentID          string          `json:"agent_id"`
-	Title            string          `json:"title"`
-	Instruction      string          `json:"instruction"`
-	Kind             string          `json:"kind"`
-	Condition        json.RawMessage `json:"condition,omitempty"`
-	IntervalSeconds  *int64          `json:"interval_seconds"`
-	FireAt           *string         `json:"fire_at"`
-	NextEvalAt       string          `json:"next_eval_at"`
-	ExpiresAt        string          `json:"expires_at"`
-	Status           string          `json:"status"`
-	EndReason        *string         `json:"end_reason"`
-	EndedAt          *string         `json:"ended_at"`
-	CheckCount       int32           `json:"check_count"`
-	LastCheckNote    *string         `json:"last_check_note"`
-	LastCheckedAt    *string         `json:"last_checked_at"`
-	LastTaskID       *string         `json:"last_task_id"`
-	LastTaskStatus   string          `json:"last_task_status,omitempty"`
-	LastFiredAt      *string         `json:"last_fired_at"`
-	LastError        *string         `json:"last_error"`
-	SourceMessageID  *string         `json:"source_message_id"`
-	SourceTaskID     *string         `json:"source_task_id"`
-	CreatedAt        string          `json:"created_at"`
-	UpdatedAt        string          `json:"updated_at"`
+	ID                  string          `json:"id"`
+	Scope               string          `json:"scope"`
+	ChatSessionID       string          `json:"chat_session_id"`
+	ChatRoomID          string          `json:"chat_room_id,omitempty"`
+	RoomID              string          `json:"room_id,omitempty"`
+	ChatSessionTitle    string          `json:"chat_session_title,omitempty"`
+	AgentID             string          `json:"agent_id"`
+	Title               string          `json:"title"`
+	Instruction         string          `json:"instruction"`
+	Kind                string          `json:"kind"`
+	Condition           json.RawMessage `json:"condition,omitempty"`
+	IntervalSeconds     *int64          `json:"interval_seconds"`
+	FireAt              *string         `json:"fire_at"`
+	NextEvalAt          string          `json:"next_eval_at"`
+	ExpiresAt           string          `json:"expires_at"`
+	Status              string          `json:"status"`
+	EndReason           *string         `json:"end_reason"`
+	EndedAt             *string         `json:"ended_at"`
+	CheckCount          int32           `json:"check_count"`
+	LastCheckNote       *string         `json:"last_check_note"`
+	LastCheckedAt       *string         `json:"last_checked_at"`
+	LastTaskID          *string         `json:"last_task_id"`
+	LastTaskStatus      string          `json:"last_task_status,omitempty"`
+	LastFiredAt         *string         `json:"last_fired_at"`
+	LastError           *string         `json:"last_error"`
+	SourceMessageID     *string         `json:"source_message_id"`
+	SourceTaskID        *string         `json:"source_task_id"`
+	TargetMode          string          `json:"target_mode,omitempty"`
+	TargetAgentIDs      []string        `json:"target_agent_ids,omitempty"`
+	DeliveryAttempts    int32           `json:"delivery_attempts,omitempty"`
+	NextRetryAt         *string         `json:"next_retry_at,omitempty"`
+	LastDeliveryError   *string         `json:"last_delivery_error,omitempty"`
+	SourceRoomTaskID    *string         `json:"source_room_task_id,omitempty"`
+	SourceRoomMessageID *string         `json:"source_room_message_id,omitempty"`
+	LegacyRoutineID     *string         `json:"legacy_routine_id,omitempty"`
+	CreatedAt           string          `json:"created_at"`
+	UpdatedAt           string          `json:"updated_at"`
 }
 
 func chatWakeupToResponse(w db.ChatWakeup) ChatWakeupResponse {
+	scope := w.Scope
+	if scope == "" {
+		scope = "session"
+	}
 	resp := ChatWakeupResponse{
-		ID:              uuidToString(w.ID),
-		ChatSessionID:   uuidToString(w.ChatSessionID),
-		AgentID:         uuidToString(w.AgentID),
-		Title:           w.Title,
-		Instruction:     w.Instruction,
-		Kind:            w.Kind,
-		IntervalSeconds: int8ToPtr(w.IntervalSeconds),
-		FireAt:          timestampToPtr(w.FireAt),
-		NextEvalAt:      timestampToString(w.NextEvalAt),
-		ExpiresAt:       timestampToString(w.ExpiresAt),
-		Status:          w.Status,
-		EndReason:       textToPtr(w.EndReason),
-		EndedAt:         timestampToPtr(w.EndedAt),
-		CheckCount:      w.CheckCount,
-		LastCheckNote:   textToPtr(w.LastCheckNote),
-		LastCheckedAt:   timestampToPtr(w.LastCheckedAt),
-		LastTaskID:      uuidToPtr(w.LastTaskID),
-		LastFiredAt:     timestampToPtr(w.LastFiredAt),
-		LastError:       textToPtr(w.LastError),
-		SourceMessageID: uuidToPtr(w.SourceMessageID),
-		SourceTaskID:    uuidToPtr(w.SourceTaskID),
-		CreatedAt:       timestampToString(w.CreatedAt),
-		UpdatedAt:       timestampToString(w.UpdatedAt),
+		ID:                  uuidToString(w.ID),
+		Scope:               scope,
+		ChatSessionID:       uuidToString(w.ChatSessionID),
+		ChatRoomID:          uuidToString(w.ChatRoomID),
+		AgentID:             uuidToString(w.AgentID),
+		Title:               w.Title,
+		Instruction:         w.Instruction,
+		Kind:                w.Kind,
+		IntervalSeconds:     int8ToPtr(w.IntervalSeconds),
+		FireAt:              timestampToPtr(w.FireAt),
+		NextEvalAt:          timestampToString(w.NextEvalAt),
+		ExpiresAt:           timestampToString(w.ExpiresAt),
+		Status:              w.Status,
+		EndReason:           textToPtr(w.EndReason),
+		EndedAt:             timestampToPtr(w.EndedAt),
+		CheckCount:          w.CheckCount,
+		LastCheckNote:       textToPtr(w.LastCheckNote),
+		LastCheckedAt:       timestampToPtr(w.LastCheckedAt),
+		LastTaskID:          uuidToPtr(w.LastTaskID),
+		LastFiredAt:         timestampToPtr(w.LastFiredAt),
+		LastError:           textToPtr(w.LastError),
+		SourceMessageID:     uuidToPtr(w.SourceMessageID),
+		SourceTaskID:        uuidToPtr(w.SourceTaskID),
+		TargetMode:          w.TargetMode,
+		TargetAgentIDs:      parseRoutineTargetAgentIDs(w.TargetAgentIds),
+		DeliveryAttempts:    w.DeliveryAttempts,
+		NextRetryAt:         timestampToPtr(w.NextRetryAt),
+		LastDeliveryError:   textToPtr(w.LastDeliveryError),
+		SourceRoomTaskID:    uuidToPtr(w.SourceRoomTaskID),
+		SourceRoomMessageID: uuidToPtr(w.SourceRoomMessageID),
+		LegacyRoutineID:     uuidToPtr(w.LegacyRoutineID),
+		CreatedAt:           timestampToString(w.CreatedAt),
+		UpdatedAt:           timestampToString(w.UpdatedAt),
+	}
+	if scope == "room" {
+		roomID := uuidToString(w.ChatRoomID)
+		resp.ChatRoomID = roomID
+		resp.RoomID = roomID
 	}
 	if len(w.Condition) > 0 {
 		resp.Condition = w.Condition
@@ -92,7 +122,7 @@ func chatWakeupError(w http.ResponseWriter, err error) {
 }
 
 func (h *Handler) chatWakeups() *service.ChatWakeupService {
-	return &service.ChatWakeupService{Tasks: h.TaskService}
+	return &service.ChatWakeupService{Tasks: h.TaskService, RoomDelivery: h}
 }
 
 // chatTurnTask resolves the chat turn behind an agent's task-scoped token. Like
@@ -145,6 +175,9 @@ func (h *Handler) listChatWakeups(w http.ResponseWriter, r *http.Request, sessio
 			EndedAt: row.EndedAt, CheckCount: row.CheckCount, LastCheckNote: row.LastCheckNote,
 			LastCheckedAt: row.LastCheckedAt, LastCheckinTaskID: row.LastCheckinTaskID, LastTaskID: row.LastTaskID,
 			LastFiredAt: row.LastFiredAt, LastError: row.LastError, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
+			Scope: row.Scope, ChatRoomID: row.ChatRoomID, TargetMode: row.TargetMode, TargetAgentIds: row.TargetAgentIds,
+			DeliveryAttempts: row.DeliveryAttempts, NextRetryAt: row.NextRetryAt, LastDeliveryError: row.LastDeliveryError,
+			SourceRoomTaskID: row.SourceRoomTaskID, SourceRoomMessageID: row.SourceRoomMessageID, LegacyRoutineID: row.LegacyRoutineID,
 		})
 		item.LastTaskStatus = row.LastTaskStatus
 		resp = append(resp, item)
@@ -384,6 +417,112 @@ func (h *Handler) RetryChatSessionWakeup(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, chatWakeupToResponse(retried))
 }
 
+// ---- Unified room reminder endpoints ----
+
+func (h *Handler) ListChatRoomWakeups(w http.ResponseWriter, r *http.Request) {
+	userID, ok := requireUserID(w, r)
+	if !ok {
+		return
+	}
+	workspaceID := ctxWorkspaceID(r.Context())
+	room, ok := h.humanRoomAccess(w, r, userID, workspaceID, chi.URLParam(r, "roomId"), false)
+	if !ok {
+		return
+	}
+	rows, err := h.Queries.ListChatWakeupsForRoom(r.Context(), room.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list room wakeups")
+		return
+	}
+	resp := make([]ChatWakeupResponse, 0, len(rows))
+	for _, row := range rows {
+		resp = append(resp, chatWakeupToResponse(row))
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *Handler) CreateChatRoomWakeup(w http.ResponseWriter, r *http.Request) {
+	userID, ok := requireUserID(w, r)
+	if !ok {
+		return
+	}
+	workspaceID := ctxWorkspaceID(r.Context())
+	room, ok := h.humanRoomAccess(w, r, userID, workspaceID, chi.URLParam(r, "roomId"), true)
+	if !ok {
+		return
+	}
+	var req struct {
+		service.ChatWakeupInput
+		TargetMode     string   `json:"target_mode"`
+		TargetAgentIDs []string `json:"target_agent_ids"`
+		Timezone       string   `json:"timezone"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	created, err := h.chatWakeups().CreateRoom(r.Context(), room.ID, service.RoomWakeupCreate{
+		ChatWakeupInput: req.ChatWakeupInput,
+		RequesterID:     parseUUID(userID),
+		TargetMode:      req.TargetMode,
+		TargetAgentIDs:  req.TargetAgentIDs,
+		Timezone:        req.Timezone,
+	})
+	if err != nil {
+		chatWakeupError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, chatWakeupToResponse(created))
+}
+
+func (h *Handler) chatRoomWakeupTarget(w http.ResponseWriter, r *http.Request) (db.ChatRoom, pgtype.UUID, bool) {
+	userID, ok := requireUserID(w, r)
+	if !ok {
+		return db.ChatRoom{}, pgtype.UUID{}, false
+	}
+	workspaceID := ctxWorkspaceID(r.Context())
+	room, ok := h.humanRoomAccess(w, r, userID, workspaceID, chi.URLParam(r, "roomId"), false)
+	if !ok {
+		return db.ChatRoom{}, pgtype.UUID{}, false
+	}
+	id, ok := parseUUIDOrBadRequest(w, chi.URLParam(r, "wakeupId"), "wakeup id")
+	if !ok {
+		return db.ChatRoom{}, pgtype.UUID{}, false
+	}
+	return room, id, true
+}
+
+func (h *Handler) CancelChatRoomWakeup(w http.ResponseWriter, r *http.Request) {
+	room, id, ok := h.chatRoomWakeupTarget(w, r)
+	if !ok {
+		return
+	}
+	ended, err := h.chatWakeups().CancelInRoom(r.Context(), room.ID, id, "user")
+	if err != nil {
+		chatWakeupError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, chatWakeupToResponse(ended))
+}
+
+func (h *Handler) RescheduleChatRoomWakeup(w http.ResponseWriter, r *http.Request) {
+	room, id, ok := h.chatRoomWakeupTarget(w, r)
+	if !ok {
+		return
+	}
+	var timing service.ChatWakeupTiming
+	if err := json.NewDecoder(r.Body).Decode(&timing); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	updated, err := h.chatWakeups().RescheduleInRoom(r.Context(), room.ID, id, timing)
+	if err != nil {
+		chatWakeupError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, chatWakeupToResponse(updated))
+}
+
 // ListMyChatWakeups lists the wakeups across the caller's conversations in
 // this workspace.
 func (h *Handler) ListMyChatWakeups(w http.ResponseWriter, r *http.Request) {
@@ -419,6 +558,9 @@ func (h *Handler) ListMyChatWakeups(w http.ResponseWriter, r *http.Request) {
 			EndedAt: row.EndedAt, CheckCount: row.CheckCount, LastCheckNote: row.LastCheckNote,
 			LastCheckedAt: row.LastCheckedAt, LastCheckinTaskID: row.LastCheckinTaskID, LastTaskID: row.LastTaskID,
 			LastFiredAt: row.LastFiredAt, LastError: row.LastError, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
+			Scope: row.Scope, ChatRoomID: row.ChatRoomID, TargetMode: row.TargetMode, TargetAgentIds: row.TargetAgentIds,
+			DeliveryAttempts: row.DeliveryAttempts, NextRetryAt: row.NextRetryAt, LastDeliveryError: row.LastDeliveryError,
+			SourceRoomTaskID: row.SourceRoomTaskID, SourceRoomMessageID: row.SourceRoomMessageID, LegacyRoutineID: row.LegacyRoutineID,
 		})
 		item.LastTaskStatus = row.LastTaskStatus
 		item.ChatSessionTitle = row.ChatSessionTitle

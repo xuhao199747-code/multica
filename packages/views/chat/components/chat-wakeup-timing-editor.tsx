@@ -88,10 +88,12 @@ function Line({ label, children }: { label: string; children: ReactNode }) {
 export function WakeupTimingEditor({
   wakeup,
   sessionId,
+  roomId,
   onClose,
 }: {
   wakeup: ChatWakeup;
-  sessionId: string;
+  sessionId?: string;
+  roomId?: string;
   onClose: () => void;
 }) {
   const { t } = useT("chat");
@@ -133,7 +135,11 @@ export function WakeupTimingEditor({
   };
   const save = () => {
     if (!change || reschedule.isPending) return;
-    reschedule.mutateAsync({ sessionId, wakeupId: wakeup.id, timing: change }).then(onClose, () => {
+    const target =
+      roomId !== undefined
+        ? { roomId, wakeupId: wakeup.id, timing: change }
+        : { sessionId: sessionId ?? "", wakeupId: wakeup.id, timing: change };
+    reschedule.mutateAsync(target).then(onClose, () => {
       toast.error(t(($) => $.wakeup.timing_failed));
     });
   };

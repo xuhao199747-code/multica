@@ -308,7 +308,8 @@
     "failure": {
       "permission_revoked": "A pessoa que solicitou não pode mais executar este agente",
       "access_lost": "O item monitorado foi movido para um projeto privado",
-      "dispatch_failed": "O agente não pôde ser executado"
+      "dispatch_failed": "O agente não pôde ser executado",
+      "room_delivery_failed": "Não foi possível entregar o lembrete do grupo"
     },
     "kind": {
       "condition": "Quando acontecer",

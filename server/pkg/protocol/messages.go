@@ -516,10 +516,15 @@ type ChatSessionDeletedPayload struct {
 // patch the session row in their cached list so the dropdown stays in sync
 // without a full refetch.
 // ChatWakeupChangedPayload says one chat wakeup was created, changed, fired or
-// ended. Receivers refetch the session's wakeups; TaskID is set when the
-// change started a turn, so they can also pick up its hidden input row.
+// ended. Receivers refetch the session's (or room's) wakeups; TaskID is set
+// when the change started a turn, so they can also pick up its hidden input
+// row. Scope/ChatRoomID/RoomID were added for the unified room reminders;
+// private wakeups keep the legacy chat_session_id shape.
 type ChatWakeupChangedPayload struct {
-	ChatSessionID string `json:"chat_session_id"`
+	Scope         string `json:"scope,omitempty"`
+	ChatSessionID string `json:"chat_session_id,omitempty"`
+	ChatRoomID    string `json:"chat_room_id,omitempty"`
+	RoomID        string `json:"room_id,omitempty"`
 	WakeupID      string `json:"wakeup_id"`
 	Status        string `json:"status"`
 	TaskID        string `json:"task_id,omitempty"`

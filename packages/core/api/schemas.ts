@@ -2822,7 +2822,9 @@ export const EMPTY_CHAT_PENDING_TASK: ChatPendingTask = {};
 // and panel are status surfaces next to the conversation, not its content.
 const ChatWakeupSchema: z.ZodType<ChatWakeup> = z.object({
   id: z.string().min(1),
-  chat_session_id: z.string().min(1),
+  scope: z.enum(["session", "room"]).optional().catch(undefined),
+  chat_session_id: z.string().default(""),
+  chat_room_id: z.string().nullish().transform((v) => v ?? undefined).catch(undefined),
   chat_session_title: z.string().optional().catch(undefined),
   agent_id: z.string().default(""),
   title: z.string().default(""),
@@ -2845,6 +2847,14 @@ const ChatWakeupSchema: z.ZodType<ChatWakeup> = z.object({
   last_error: z.string().nullable().default(null),
   source_message_id: z.string().nullable().default(null),
   source_task_id: z.string().nullable().default(null),
+  target_mode: z.enum(["route", "members", "leader"]).optional().catch(undefined),
+  target_agent_ids: z.array(z.string()).optional().catch(undefined),
+  delivery_attempts: z.number().optional().catch(undefined),
+  next_retry_at: z.string().nullable().optional().catch(undefined),
+  last_delivery_error: z.string().nullable().optional().catch(undefined),
+  source_room_task_id: z.string().nullable().optional().catch(undefined),
+  source_room_message_id: z.string().nullable().optional().catch(undefined),
+  legacy_routine_id: z.string().nullable().optional().catch(undefined),
   created_at: z.string().default(""),
   updated_at: z.string().default(""),
 }).loose();

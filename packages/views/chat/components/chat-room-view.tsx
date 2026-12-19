@@ -97,6 +97,7 @@ import { roomSelectClassName } from "./chat-room-create-dialog";
 import { SessionRenameInput } from "./session-rename-input";
 import { CHAT_COLUMN, CHAT_GUTTER } from "./chat-column";
 import { ChatInput } from "./chat-input";
+import { ChatWakeupStrip, useChatRoomWakeups } from "./chat-wakeups";
 import type { MentionItem } from "../../editor/extensions/mention-suggestion";
 
 const ROOM_BOTTOM_STICK_THRESHOLD = 80;
@@ -158,6 +159,7 @@ export function ChatRoomView({
   const roomQuery = useQuery(chatRoomDetailOptions(wsId, roomId));
   const messagesQuery = useQuery(chatRoomMessagesOptions(wsId, roomId));
   const memoriesQuery = useQuery(chatRoomMemoriesOptions(wsId, roomId));
+  const wakeups = useChatRoomWakeups(roomId);
   const room = roomQuery.data ?? null;
   const memories = memoriesQuery.data?.memories ?? [];
   const memoryLimit = memoriesQuery.data?.limit ?? 32;
@@ -1019,6 +1021,8 @@ export function ChatRoomView({
           ))}
         </div>
       </div>
+
+      <ChatWakeupStrip roomId={roomId} wakeups={wakeups} />
 
       <ChatInput
         onSend={handleSend}
@@ -1942,11 +1946,20 @@ function RoomMessageRow({
     );
   }
   if (message.message_kind === "routine") {
+    const source = typeof message.metadata?.source === "string" ? message.metadata.source : "";
     const routineName =
       typeof message.metadata?.routine_name === "string" ? message.metadata.routine_name : "";
+    const metaTitle =
+      typeof message.metadata?.title === "string" ? message.metadata.title : "";
     const isReminder =
-      message.metadata?.source === "reminder_set" || routineName.startsWith("提醒：");
-    const displayRoutineName = isReminder ? routineName.replace(/^提醒：/, "") : routineName;
+      source === "reminder_set" || source === "reminder_fire" || routineName.startsWith("提醒：");
+    // Unified fire cards already carry "提醒 · …" in their body, so only the
+    // label appears in the header. Legacy reminder_set/reminder_fire cards
+    // keep their original name in the header and still render unchanged.
+    const displayRoutineName =
+      source === "reminder_fire"
+        ? ""
+        : metaTitle || (isReminder ? routineName.replace(/^提醒：/, "") : routineName);
     return (
       <div
         id={`room-message-${message.id}`}

@@ -10,6 +10,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@multica/ui
 import { Popover, PopoverContent, PopoverTrigger } from "@multica/ui/components/ui/popover";
 import { cn } from "@multica/ui/lib/utils";
 import { chatWakeupsOptions } from "@multica/core/chat/queries";
+import { chatRoomWakeupsOptions } from "@multica/core/chat/rooms";
 import { useCancelChatWakeup, useRetryChatWakeup } from "@multica/core/chat/mutations";
 import type { ChatMessage, ChatWakeup } from "@multica/core/types";
 import { useLocale, useT } from "../../i18n";
@@ -23,6 +24,12 @@ const MINUTE = 60_000;
 export function useChatWakeups(sessionId: string | null | undefined): ChatWakeup[] {
   const { data } = useQuery(chatWakeupsOptions(sessionId ?? ""));
   return sessionId ? data ?? EMPTY : EMPTY;
+}
+
+/** A group room's wakeups, backed by the same unified model and event. */
+export function useChatRoomWakeups(roomId: string | null | undefined): ChatWakeup[] {
+  const { data } = useQuery(chatRoomWakeupsOptions(roomId ?? null));
+  return roomId && data && data.length > 0 ? data : EMPTY;
 }
 
 /** Re-renders on a coarse clock so countdowns stay roughly current. */
@@ -103,7 +110,8 @@ function useWakeupText() {
         case "permission_revoked":
         case "access_lost":
         case "dispatch_failed":
-          return t(($) => $.wakeup.failure[w.end_reason as "permission_revoked" | "access_lost" | "dispatch_failed"]);
+        case "room_delivery_failed":
+          return t(($) => $.wakeup.failure[w.end_reason as "permission_revoked" | "access_lost" | "dispatch_failed" | "room_delivery_failed"]);
       }
       return w.last_error ?? "";
     },
@@ -123,12 +131,14 @@ function useWakeupText() {
   };
 }
 
-function useCancel(sessionId: string) {
+function useCancel(target: { sessionId?: string; roomId?: string }) {
   const { t } = useT("chat");
   const cancel = useCancelChatWakeup();
   return (wakeupId: string) =>
     cancel.mutate(
-      { sessionId, wakeupId },
+      target.roomId !== undefined
+        ? { roomId: target.roomId, wakeupId }
+        : { sessionId: target.sessionId ?? "", wakeupId },
       { onError: () => toast.error(t(($) => $.wakeup.cancel_failed)) },
     );
 }
@@ -166,18 +176,20 @@ function RetryButton({ wakeup, sessionId }: { wakeup: ChatWakeup; sessionId: str
 function WakeupRow({
   wakeup,
   sessionId,
+  roomId,
   now,
   editing = false,
   onEditingChange,
 }: {
   wakeup: ChatWakeup;
-  sessionId: string;
+  sessionId?: string;
+  roomId?: string;
   now: number;
   editing?: boolean;
   onEditingChange?: (editing: boolean) => void;
 }) {
   const text = useWakeupText();
-  const cancel = useCancel(sessionId);
+  const cancel = useCancel(roomId !== undefined ? { roomId } : { sessionId: sessionId ?? "" });
   const urgent = isWakeupRunningOut(wakeup, now);
   const active = wakeup.status === "active";
   const report = wakeupReportState(wakeup);
@@ -214,7 +226,9 @@ function WakeupRow({
           )}
           {failure && <div className="truncate text-caption text-destructive">{failure}</div>}
         </div>
-        {report === "failed" && <RetryButton wakeup={wakeup} sessionId={sessionId} />}
+        {report === "failed" && roomId === undefined && sessionId && (
+          <RetryButton wakeup={wakeup} sessionId={sessionId} />
+        )}
         {active && onEditingChange && (
           <CollapsibleTrigger
             render={
@@ -243,7 +257,7 @@ function WakeupRow({
       </div>
       {active && onEditingChange && (
         <CollapsibleContent>
-          <WakeupTimingEditor wakeup={wakeup} sessionId={sessionId} onClose={() => onEditingChange(false)} />
+          <WakeupTimingEditor wakeup={wakeup} sessionId={sessionId} roomId={roomId} onClose={() => onEditingChange(false)} />
         </CollapsibleContent>
       )}
     </Collapsible>
@@ -251,7 +265,15 @@ function WakeupRow({
 }
 
 /** Every wakeup of the conversation; an active one can change its timing in place. */
-function WakeupPanel({ wakeups, sessionId }: { wakeups: ChatWakeup[]; sessionId: string }) {
+function WakeupPanel({
+  wakeups,
+  sessionId,
+  roomId,
+}: {
+  wakeups: ChatWakeup[];
+  sessionId?: string;
+  roomId?: string;
+}) {
   const { t } = useT("chat");
   const now = useNow();
   const active = activeFirst(wakeups);
@@ -271,6 +293,7 @@ function WakeupPanel({ wakeups, sessionId }: { wakeups: ChatWakeup[]; sessionId:
             key={w.id}
             wakeup={w}
             sessionId={sessionId}
+            roomId={roomId}
             now={now}
             editing={editingId === w.id}
             onEditingChange={(editing) => setEditingId(editing ? w.id : null)}
@@ -279,7 +302,9 @@ function WakeupPanel({ wakeups, sessionId }: { wakeups: ChatWakeup[]; sessionId:
         {ended.length > 0 && (
           <div className="border-t border-surface-border pt-1">
             <div className="px-2 py-1 text-caption text-muted-foreground">{t(($) => $.wakeup.panel_ended)}</div>
-            {ended.map((w) => <WakeupRow key={w.id} wakeup={w} sessionId={sessionId} now={now} />)}
+            {ended.map((w) => (
+              <WakeupRow key={w.id} wakeup={w} sessionId={sessionId} roomId={roomId} now={now} />
+            ))}
           </div>
         )}
       </div>
@@ -293,14 +318,22 @@ const PANEL_CLASS = "max-h-[min(28rem,var(--available-height))] w-80 gap-0 overf
  * What the agent is waiting on, just above the composer: the wait that ends
  * soonest, its deadline, and the rest behind "+N". Hidden with nothing active.
  */
-export function ChatWakeupStrip({ sessionId, wakeups }: { sessionId: string | null; wakeups: ChatWakeup[] }) {
+export function ChatWakeupStrip({
+  sessionId,
+  roomId,
+  wakeups,
+}: {
+  sessionId?: string | null;
+  roomId?: string | null;
+  wakeups: ChatWakeup[];
+}) {
   const text = useWakeupText();
-  const cancel = useCancel(sessionId ?? "");
+  const cancel = useCancel(roomId ? { roomId } : { sessionId: sessionId ?? "" });
   const now = useNow();
   const [open, setOpen] = useState(false);
   const active = activeFirst(wakeups);
   const head = active[0];
-  if (!sessionId || !head) return null;
+  if ((!sessionId && !roomId) || !head) return null;
   const urgent = isWakeupRunningOut(head, now);
   const label = text.t(($) => $.wakeup.panel_title);
   return (
@@ -329,7 +362,7 @@ export function ChatWakeupStrip({ sessionId, wakeups }: { sessionId: string | nu
             )}
           </PopoverTrigger>
           <PopoverContent align="start" side="top" sideOffset={8} aria-label={label} className={PANEL_CLASS}>
-            <WakeupPanel wakeups={wakeups} sessionId={sessionId} />
+            <WakeupPanel wakeups={wakeups} sessionId={sessionId ?? undefined} roomId={roomId ?? undefined} />
           </PopoverContent>
         </Popover>
         <IconButton
@@ -347,7 +380,15 @@ export function ChatWakeupStrip({ sessionId, wakeups }: { sessionId: string | nu
 }
 
 /** Header entry to the conversation's wakeups; hidden when it has none. */
-export function ChatWakeupHeaderButton({ sessionId, wakeups }: { sessionId: string; wakeups: ChatWakeup[] }) {
+export function ChatWakeupHeaderButton({
+  sessionId,
+  roomId,
+  wakeups,
+}: {
+  sessionId?: string;
+  roomId?: string;
+  wakeups: ChatWakeup[];
+}) {
   const { t } = useT("chat");
   const [open, setOpen] = useState(false);
   if (wakeups.length === 0) return null;
@@ -363,7 +404,7 @@ export function ChatWakeupHeaderButton({ sessionId, wakeups }: { sessionId: stri
         {activeCount > 0 && <span>{activeCount}</span>}
       </PopoverTrigger>
       <PopoverContent align="end" side="bottom" sideOffset={6} aria-label={label} className={PANEL_CLASS}>
-        <WakeupPanel wakeups={wakeups} sessionId={sessionId} />
+        <WakeupPanel wakeups={wakeups} sessionId={sessionId} roomId={roomId} />
       </PopoverContent>
     </Popover>
   );
@@ -418,7 +459,9 @@ export function ChatWakeupCards({ wakeups }: { wakeups: ChatWakeup[] }) {
             >
               {active ? text.timing(w, now) : text.status(w)}
             </span>
-            {failed && <RetryButton wakeup={w} sessionId={w.chat_session_id} />}
+            {failed && w.scope !== "room" && !w.chat_room_id && (
+              <RetryButton wakeup={w} sessionId={w.chat_session_id} />
+            )}
           </div>
         );
       })}

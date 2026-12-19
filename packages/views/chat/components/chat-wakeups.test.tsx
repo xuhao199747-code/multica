@@ -114,6 +114,35 @@ describe("ChatWakeupStrip", () => {
     );
   });
 
+  it("uses the room-scoped cancel payload when rendered for a group room", () => {
+    const now = Date.now();
+    cancelMutate.mockReset();
+    renderWithI18n(
+      <ChatWakeupStrip
+        roomId="room-1"
+        wakeups={[
+          wakeup({
+            id: "room-w-1",
+            scope: "room",
+            chat_session_id: "",
+            chat_room_id: "room-1",
+            kind: "at",
+            title: "喝水",
+            fire_at: new Date(now + 10 * 60_000).toISOString(),
+            expires_at: new Date(now + 10 * 60_000).toISOString(),
+          }),
+        ]}
+      />,
+    );
+
+    expect(screen.getByText("Waiting: 喝水")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel wakeup" }));
+    expect(cancelMutate).toHaveBeenCalledWith(
+      { roomId: "room-1", wakeupId: "room-w-1" },
+      expect.anything(),
+    );
+  });
+
   it("renders nothing without an active wakeup", () => {
     const { container } = renderWithI18n(
       <ChatWakeupStrip sessionId="session-1" wakeups={[wakeup({ id: "a", status: "cancelled" })]} />,

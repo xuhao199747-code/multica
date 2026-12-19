@@ -308,7 +308,8 @@
     "failure": {
       "permission_revoked": "Quien lo pidió ya no puede ejecutar este agente",
       "access_lost": "Lo que vigilaba pasó a un proyecto privado",
-      "dispatch_failed": "El agente no pudo ejecutarse"
+      "dispatch_failed": "El agente no pudo ejecutarse",
+      "room_delivery_failed": "No se pudo entregar el recordatorio del grupo"
     },
     "kind": {
       "condition": "Cuando ocurra",

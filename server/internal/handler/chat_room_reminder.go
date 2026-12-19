@@ -2,18 +2,14 @@ package handler
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
 	"unicode/utf8"
 
-	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/service"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
-	"github.com/multica-ai/multica/server/pkg/dbid"
-	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
 const (
@@ -53,87 +49,43 @@ func parseRoomReminderFireAt(rem roomRouteReminder) (time.Time, *time.Location, 
 	return fireAt.UTC(), loc, tz, nil
 }
 
-// createRoomReminderFromRoute materializes a one-shot reminder as an existing
-// group routine: cron fires once (max_runs=1) at the requested local date/time
-// in the selected timezone, posts the routine card and routes the reminder to
-// the room. It also posts an immediate confirmation card in the room.
+// createRoomReminderFromRoute materializes a duty-route "remind" action through
+// the unified ChatWakeupService: one scope='room' row in chat_wakeup, plus the
+// confirmation card (source=reminder_set) emitted by the service. No group
+// routine is created anymore; the old "提醒：" routine path is migration-only.
 func (h *Handler) createRoomReminderFromRoute(
 	ctx context.Context,
 	room db.ChatRoom,
 	rt db.ChatRoomTask,
 	triggerMsg db.ChatRoomMessage,
 	rem roomRouteReminder,
-) (db.ChatRoomRoutine, time.Time, string, error) {
+) (db.ChatWakeup, time.Time, string, error) {
 	fireAtUTC, loc, tz, err := parseRoomReminderFireAt(rem)
 	if err != nil {
-		return db.ChatRoomRoutine{}, time.Time{}, "", err
+		return db.ChatWakeup{}, time.Time{}, "", err
 	}
 	if !triggerMsg.ID.Valid {
-		return db.ChatRoomRoutine{}, time.Time{}, "", errors.New("reminder trigger message is missing")
-	}
-	local := fireAtUTC.In(loc)
-	// A 5-field cron expression can only repeat by month/day; verify the next
-	// occurrence actually agrees with the requested timestamp before creating
-	// a one-shot routine (this also catches the year-boundary edge case).
-	cronExpr := fmt.Sprintf("%d %d %d %d *", local.Minute(), local.Hour(), local.Day(), int(local.Month()))
-	next, nerr := service.NextOccurrenceAfterUTC(cronExpr, tz, time.Now().UTC())
-	if nerr != nil {
-		return db.ChatRoomRoutine{}, time.Time{}, "", nerr
-	}
-	if delta := next.Sub(fireAtUTC); delta < -90*time.Second || delta > 90*time.Second {
-		return db.ChatRoomRoutine{}, time.Time{}, "", fmt.Errorf("reminder cron next occurrence %s does not match fire_at %s", next.Format(time.RFC3339), fireAtUTC.Format(time.RFC3339))
+		return db.ChatWakeup{}, time.Time{}, "", errors.New("reminder trigger message is missing")
 	}
 	text := strings.TrimSpace(rem.Text)
-	name := "提醒：" + truncateRoomRunes(text, 40)
-	instruction := "提醒：" + text
-	created, err := h.Queries.CreateChatRoomRoutine(ctx, db.CreateChatRoomRoutineParams{
-		ID:              dbid.NewV7(),
-		WorkspaceID:     room.WorkspaceID,
-		RoomID:          room.ID,
-		Name:            name,
-		Instruction:     instruction,
-		ScheduleType:    "cron",
-		CronExpression:  pgtype.Text{String: cronExpr, Valid: true},
-		IntervalSeconds: pgtype.Int4{},
-		Timezone:        tz,
-		TargetMode:      "route",
-		TargetAgentIDs:  []byte("[]"),
-		Status:          "active",
-		MaxRuns:         pgtype.Int4{Int32: 1, Valid: true},
-		MaxRunsPerDay:   pgtype.Int4{},
-		MissedPolicy:    "catch_up",
-		NextRunAt:       pgtype.Timestamptz{Time: fireAtUTC, Valid: true},
-		CreatedByType:   "agent",
-		CreatedByID:     rt.OwnerAgentID,
+	requester := rt.RequestedByID
+	if !requester.Valid {
+		requester = room.CreatorID
+	}
+	created, err := h.chatWakeups().CreateRoom(ctx, room.ID, service.RoomWakeupCreate{
+		ChatWakeupInput: service.ChatWakeupInput{
+			Title:       text,
+			Instruction: text,
+			At:          &fireAtUTC,
+		},
+		RequesterID:         requester,
+		SourceRoomTaskID:    rt.ID,
+		SourceRoomMessageID: triggerMsg.ID,
+		TargetMode:          "route",
+		Timezone:            tz,
 	})
 	if err != nil {
-		return db.ChatRoomRoutine{}, time.Time{}, "", fmt.Errorf("create room reminder routine: %w", err)
+		return db.ChatWakeup{}, time.Time{}, "", err
 	}
-	h.publishRoutineUpdate(ctx, room)
-
-	// Immediate confirmation card in the room so the user can see the
-	// reminder was scheduled (like the private-chat wakeup card).
-	if seq, serr := h.Queries.NextChatRoomSequence(ctx, room.ID); serr == nil {
-		meta, _ := json.Marshal(map[string]any{
-			"source":       "reminder_set",
-			"routine_id":   uuidToString(created.ID),
-			"routine_name": created.Name,
-			"fire_at":      fireAtUTC.Format(time.RFC3339),
-		})
-		content := fmt.Sprintf("已设置提醒：%s（%s）· %s", local.Format("01-02 15:04"), tz, text)
-		if msg, merr := h.Queries.CreateChatRoomMessage(ctx, db.CreateChatRoomMessageParams{
-			ID:          dbid.NewV7(),
-			RoomID:      room.ID,
-			Sequence:    seq,
-			SenderType:  "system",
-			Content:     content,
-			MessageKind: "routine",
-			Metadata:    meta,
-		}); merr == nil {
-			h.publishChatRoom(protocol.EventChatRoomMessage, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
-				"room_id": uuidToString(room.ID), "message": chatRoomMessageToResponse(msg),
-			})
-		}
-	}
-	return created, local, tz, nil
+	return created, fireAtUTC.In(loc), tz, nil
 }

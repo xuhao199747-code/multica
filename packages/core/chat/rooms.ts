@@ -1,6 +1,7 @@
 import { queryOptions, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import { useWorkspaceId } from "../hooks";
+import { chatKeys } from "./queries";
 import type {
   ChatRoom,
   ChatRoomApproval,
@@ -20,6 +21,16 @@ export const chatRoomKeys = {
   memories: (wsId: string, roomId: string) => [...chatRoomKeys.all(wsId), "memories", roomId] as const,
   routines: (wsId: string, roomId: string) => [...chatRoomKeys.all(wsId), "routines", roomId] as const,
 };
+
+/** Kept fresh by chat:wakeup_changed; shared with the group reminder strip. */
+export function chatRoomWakeupsOptions(roomId: string | null) {
+  return queryOptions({
+    queryKey: chatKeys.roomWakeups(roomId ?? ""),
+    queryFn: () => api.listChatRoomWakeups(roomId ?? ""),
+    enabled: !!roomId,
+    staleTime: Infinity,
+  });
+}
 
 export function chatRoomRoutinesOptions(wsId: string, roomId: string | null) {
   return queryOptions<{

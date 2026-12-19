@@ -65,6 +65,7 @@ const state = vi.hoisted(() => ({
   maxChars: 500,
   nextSequence: 10,
   routines: [] as ChatRoomRoutine[],
+  wakeups: [] as import("@multica/core/types").ChatWakeup[],
 }));
 
 const listTaskMessages = vi.hoisted(() => vi.fn(async () => [] as TaskMessagePayload[]));
@@ -127,6 +128,12 @@ vi.mock("../../common/actor-avatar", () => ({
   ),
 }));
 
+vi.mock("@multica/core/chat/mutations", () => ({
+  useCancelChatWakeup: () => ({ mutate: vi.fn(), isPending: false }),
+  useRescheduleChatWakeup: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  useRetryChatWakeup: () => ({ mutate: vi.fn(), isPending: false }),
+}));
+
 vi.mock("@multica/core/chat/rooms", () => ({
   chatRoomDetailOptions: () => ({ queryKey: ["test-room"], queryFn: async () => state.room }),
   chatRoomMessagesOptions: () => ({
@@ -144,6 +151,12 @@ vi.mock("@multica/core/chat/rooms", () => ({
       min_interval_seconds: 180,
       default_timezone: "UTC",
     }),
+  }),
+  chatRoomWakeupsOptions: () => ({
+    queryKey: ["test-room-wakeups"],
+    queryFn: async () => state.wakeups,
+    initialData: state.wakeups,
+    staleTime: Infinity,
   }),
   chatRoomMemoriesOptions: () => ({
     queryKey: ["test-memories"],
@@ -452,6 +465,7 @@ beforeEach(() => {
   state.maxChars = 500;
   state.nextSequence = 10;
   state.routines = [];
+  state.wakeups = [];
   copyTextMock.mockResolvedValue(true);
   uploadFileMock.mockResolvedValue({
     id: "att-1",
@@ -1903,5 +1917,50 @@ describe("ChatRoomView", () => {
     expect(await within(card).findByText("暂无运行记录")).toBeInTheDocument();
     fireEvent.click(within(card).getByRole("button", { name: "删除" }));
     await waitFor(() => expect(mocks.removeRoutine).toHaveBeenCalledWith("routine-2"));
+  });
+
+  it("renders the shared room reminder strip above the composer for active room wakeups", async () => {
+    const fireAt = new Date(Date.now() + 10 * 60_000).toISOString();
+    state.wakeups = [
+      {
+        id: "room-wakeup-1",
+        scope: "room",
+        chat_session_id: "",
+        chat_room_id: "room-1",
+        agent_id: "agent-lead",
+        title: "喝水",
+        instruction: "喝水",
+        kind: "at",
+        condition: null,
+        interval_seconds: null,
+        fire_at: fireAt,
+        next_eval_at: fireAt,
+        expires_at: fireAt,
+        status: "active",
+        end_reason: null,
+        ended_at: null,
+        check_count: 0,
+        last_check_note: null,
+        last_checked_at: null,
+        last_task_id: null,
+        last_fired_at: null,
+        last_error: null,
+        source_message_id: null,
+        source_task_id: null,
+        target_mode: "route",
+        target_agent_ids: [],
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+    ];
+    const { container } = renderRoom();
+    expect(await screen.findByText(/等待中：喝水/)).toBeInTheDocument();
+    const strip = container.querySelector('[data-slot="chat-wakeup-strip"]');
+    const composer = container.querySelector('textarea');
+    expect(strip).not.toBeNull();
+    expect(composer).not.toBeNull();
+    expect(
+      strip!.compareDocumentPosition(composer!) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
   });
 });

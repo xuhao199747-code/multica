@@ -53,36 +53,50 @@ export function useConsumeChatDraftRestore() {
   });
 }
 
+type ChatWakeupTargetVars =
+  | { sessionId: string; roomId?: undefined }
+  | { roomId: string; sessionId?: undefined };
+
+function chatWakeupTargetKey(vars: { sessionId?: string; roomId?: string }) {
+  return vars.roomId !== undefined
+    ? chatKeys.roomWakeups(vars.roomId)
+    : chatKeys.wakeups(vars.sessionId ?? "");
+}
+
 /**
- * Cancel a wakeup an agent created in this conversation. Optimistically drops
- * it from the active set; chat:wakeup_changed then brings back the ended row.
+ * Cancel a wakeup an agent created in this conversation or a group room.
+ * Optimistically drops it from the active set; chat:wakeup_changed then brings
+ * back the ended row.
  */
 export function useCancelChatWakeup() {
   const qc = useQueryClient();
   const wsId = useWorkspaceId();
 
   return useMutation({
-    mutationFn: ({ sessionId, wakeupId }: { sessionId: string; wakeupId: string }) =>
-      api.cancelChatWakeup(sessionId, wakeupId),
-    onMutate: async ({ sessionId, wakeupId }) => {
-      await qc.cancelQueries({ queryKey: chatKeys.wakeups(sessionId) });
-      const prev = qc.getQueryData<ChatWakeup[]>(chatKeys.wakeups(sessionId));
-      qc.setQueryData<ChatWakeup[]>(chatKeys.wakeups(sessionId), (old) =>
+    mutationFn: ({ sessionId, roomId, wakeupId }: ChatWakeupTargetVars & { wakeupId: string }) =>
+      roomId !== undefined
+        ? api.cancelChatRoomWakeup(roomId, wakeupId)
+        : api.cancelChatWakeup(sessionId, wakeupId),
+    onMutate: async ({ sessionId, roomId, wakeupId }) => {
+      const key = chatWakeupTargetKey({ sessionId, roomId });
+      await qc.cancelQueries({ queryKey: key });
+      const prev = qc.getQueryData<ChatWakeup[]>(key);
+      qc.setQueryData<ChatWakeup[]>(key, (old) =>
         old?.map((w) =>
           w.id === wakeupId
             ? { ...w, status: "cancelled", end_reason: "cancelled_by_user", ended_at: new Date().toISOString() }
             : w,
         ),
       );
-      return { prev };
+      return { prev, key };
     },
-    onError: (err, { sessionId }, ctx) => {
-      logger.warn("cancelChatWakeup.error", { sessionId, err });
-      if (ctx?.prev) qc.setQueryData(chatKeys.wakeups(sessionId), ctx.prev);
+    onError: (err, { sessionId, roomId }, ctx) => {
+      logger.warn("cancelChatWakeup.error", { sessionId, roomId, err });
+      if (ctx?.prev) qc.setQueryData(ctx.key, ctx.prev);
     },
-    onSettled: (_data, _err, { sessionId }) => {
-      qc.invalidateQueries({ queryKey: chatKeys.wakeups(sessionId) });
-      qc.invalidateQueries({ queryKey: chatKeys.myWakeups(wsId) });
+    onSettled: (_data, _err, { sessionId, roomId }) => {
+      qc.invalidateQueries({ queryKey: chatWakeupTargetKey({ sessionId, roomId }) });
+      if (sessionId !== undefined) qc.invalidateQueries({ queryKey: chatKeys.myWakeups(wsId) });
     },
   });
 }
@@ -96,14 +110,21 @@ export function useRescheduleChatWakeup() {
   const wsId = useWorkspaceId();
 
   return useMutation({
-    mutationFn: ({ sessionId, wakeupId, timing }: { sessionId: string; wakeupId: string; timing: ChatWakeupTiming }) =>
-      api.rescheduleChatWakeup(sessionId, wakeupId, timing),
-    onError: (err, { sessionId }) => {
-      logger.warn("rescheduleChatWakeup.error", { sessionId, err });
+    mutationFn: ({
+      sessionId,
+      roomId,
+      wakeupId,
+      timing,
+    }: ChatWakeupTargetVars & { wakeupId: string; timing: ChatWakeupTiming }) =>
+      roomId !== undefined
+        ? api.rescheduleChatRoomWakeup(roomId, wakeupId, timing)
+        : api.rescheduleChatWakeup(sessionId, wakeupId, timing),
+    onError: (err, { sessionId, roomId }) => {
+      logger.warn("rescheduleChatWakeup.error", { sessionId, roomId, err });
     },
-    onSettled: (_data, _err, { sessionId }) => {
-      qc.invalidateQueries({ queryKey: chatKeys.wakeups(sessionId) });
-      qc.invalidateQueries({ queryKey: chatKeys.myWakeups(wsId) });
+    onSettled: (_data, _err, { sessionId, roomId }) => {
+      qc.invalidateQueries({ queryKey: chatWakeupTargetKey({ sessionId, roomId }) });
+      if (sessionId !== undefined) qc.invalidateQueries({ queryKey: chatKeys.myWakeups(wsId) });
     },
   });
 }

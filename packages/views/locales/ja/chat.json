@@ -303,7 +303,8 @@
     "failure": {
       "permission_revoked": "依頼者はこのエージェントを実行できなくなりました",
       "access_lost": "監視対象が非公開プロジェクトに移動しました",
-      "dispatch_failed": "エージェントを実行できませんでした"
+      "dispatch_failed": "エージェントを実行できませんでした",
+      "room_delivery_failed": "グループリマインダーを配信できませんでした"
     },
     "kind": {
       "condition": "条件が満たされたら",

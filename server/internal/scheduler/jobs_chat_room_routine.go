@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/multica-ai/multica/server/internal/util"
@@ -123,6 +124,14 @@ func ChatRoomRoutineDispatchJob(
 		}
 		if routine.Status != "active" {
 			return HandlerResult{RowsAffected: 0, Result: map[string]any{"skipped_reason": "routine_paused"}}, nil
+		}
+		// One-shot "提醒：" routines migrated into chat_wakeup (DAWE-96) must
+		// never fire from the periodic routine scheduler again.
+		if _, legacyErr := queries.GetChatWakeupByLegacyRoutineID(ctx, routine.ID); legacyErr == nil {
+			_, _ = queries.SetChatRoomRoutineStatus(ctx, routine.ID, routine.RoomID, "paused", pgtype.Timestamptz{})
+			return HandlerResult{RowsAffected: 0, Result: map[string]any{"skipped_reason": "legacy_reminder_migrated"}}, nil
+		} else if !errors.Is(legacyErr, pgx.ErrNoRows) {
+			return HandlerResult{}, fmt.Errorf("check migrated reminder routine: %w", legacyErr)
 		}
 		if routine.NextRunAt.Valid && routine.NextRunAt.Time.UTC().After(in.PlanTime) {
 			return HandlerResult{RowsAffected: 0, Result: map[string]any{"skipped_reason": "already_advanced"}}, nil

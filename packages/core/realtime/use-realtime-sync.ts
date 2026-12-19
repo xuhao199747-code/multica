@@ -2235,13 +2235,27 @@ export function useRealtimeSync(
     const unsubChatWakeupChanged = ws.on("chat:wakeup_changed", (p) => {
       const payload = p as ChatWakeupChangedPayload;
       chatWsLogger.info("chat:wakeup_changed (global)", payload);
-      qc.invalidateQueries({ queryKey: chatKeys.wakeups(payload.chat_session_id) });
+      const roomId = payload.chat_room_id ?? payload.room_id;
+      if (payload.scope === "room" || roomId) {
+        const currentWs = getCurrentWsId();
+        if (roomId) {
+          qc.invalidateQueries({ queryKey: chatKeys.roomWakeups(roomId) });
+          if (currentWs) {
+            qc.invalidateQueries({ queryKey: chatRoomKeys.messages(currentWs, roomId) });
+            qc.invalidateQueries({ queryKey: chatRoomKeys.room(currentWs, roomId) });
+          }
+        }
+        return;
+      }
+      const sessionId = payload.chat_session_id ?? "";
+      if (!sessionId) return;
+      qc.invalidateQueries({ queryKey: chatKeys.wakeups(sessionId) });
       const id = getCurrentWsId();
       if (id) qc.invalidateQueries({ queryKey: chatKeys.myWakeups(id) });
       if (payload.task_id) {
-        qc.invalidateQueries({ queryKey: chatKeys.messages(payload.chat_session_id) });
-        qc.invalidateQueries({ queryKey: chatKeys.messagesPage(payload.chat_session_id) });
-        qc.invalidateQueries({ queryKey: chatKeys.pendingTask(payload.chat_session_id) });
+        qc.invalidateQueries({ queryKey: chatKeys.messages(sessionId) });
+        qc.invalidateQueries({ queryKey: chatKeys.messagesPage(sessionId) });
+        qc.invalidateQueries({ queryKey: chatKeys.pendingTask(sessionId) });
         invalidatePendingAggregate();
         invalidateSessionLists();
       }

@@ -303,7 +303,8 @@
     "failure": {
       "permission_revoked": "发起人已无权运行此智能体",
       "access_lost": "所关注的内容已移入私有项目",
-      "dispatch_failed": "智能体无法运行"
+      "dispatch_failed": "智能体无法运行",
+      "room_delivery_failed": "群聊提醒投递失败"
     },
     "kind": {
       "condition": "条件满足时",

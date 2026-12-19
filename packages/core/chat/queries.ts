@@ -59,6 +59,8 @@ export const chatKeys = {
   wakeupsAll: () => ["chat", "wakeups"] as const,
   /** A conversation's wakeups: active ones plus those that ended recently. */
   wakeups: (sessionId: string) => [...chatKeys.wakeupsAll(), sessionId] as const,
+  /** A group room's wakeups: cached separately from 1:1 conversations. */
+  roomWakeups: (roomId: string) => ["chat", "room-wakeups", roomId] as const,
   /** The caller's wakeups across their conversations in this workspace. */
   myWakeups: (wsId: string) => [...chatKeys.all(wsId), "my-wakeups"] as const,
   /** Aggregate of in-flight chat tasks for the current user — FAB reads this. */

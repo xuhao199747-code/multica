@@ -499,6 +499,9 @@ var concurrentIndexCleanups = map[string]string{
 	"854_chat_room_routine_room_idx":                            "idx_chat_room_routine_room",
 	"855_chat_room_routine_schedulable_idx":                     "idx_chat_room_routine_schedulable",
 	"856_chat_room_routine_run_routine_idx":                     "idx_chat_room_routine_run_routine",
+	"864_chat_wakeup_room_idx":                                  "idx_chat_wakeup_room",
+	"865_chat_wakeup_legacy_routine_idx":                        "uq_chat_wakeup_legacy_routine",
+	"866_chat_wakeup_room_source_idx":                           "uq_chat_wakeup_room_source",
 }
 
 // concurrentDownIndexCleanups covers every migration whose down direction

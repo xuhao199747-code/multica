@@ -309,6 +309,9 @@ func (h *Handler) chatRoomAfterTaskTerminal(ctx context.Context, agentTaskID pgt
 		if rt.State == "running" || rt.State == "queued" {
 			_, _ = h.Queries.UpdateChatRoomTaskState(ctx, rt.ID, "failed", pgtype.UUID{}, pgtype.UUID{})
 		}
+		if h.fallbackReminderTask(ctx, room, rt) {
+			return
+		}
 		seq, serr := h.Queries.NextChatRoomSequence(ctx, room.ID)
 		if serr == nil {
 			msg, merr := h.Queries.CreateChatRoomMessage(ctx, db.CreateChatRoomMessageParams{

@@ -8,11 +8,17 @@ import enCommon from "../../locales/en/common.json";
 import enInbox from "../../locales/en/inbox.json";
 
 const reschedule = vi.hoisted(() => vi.fn());
+const rescheduleRoom = vi.hoisted(() => vi.fn());
+const cancelRoom = vi.hoisted(() => vi.fn());
 const toastError = vi.hoisted(() => vi.fn());
 
 vi.mock("@multica/core/api", async (original) => ({
   ...(await original<typeof import("@multica/core/api")>()),
-  api: { rescheduleChatWakeup: reschedule },
+  api: {
+    rescheduleChatWakeup: reschedule,
+    rescheduleChatRoomWakeup: rescheduleRoom,
+    cancelChatRoomWakeup: cancelRoom,
+  },
 }));
 vi.mock("@multica/core/hooks", () => ({ useWorkspaceId: () => "workspace-1" }));
 vi.mock("sonner", () => ({ toast: { error: toastError } }));
@@ -53,13 +59,17 @@ function check(overrides: Partial<ChatWakeup> = {}): ChatWakeup {
   };
 }
 
-function renderPanel(wakeups: ChatWakeup[]) {
+function renderPanel(wakeups: ChatWakeup[], roomId?: string) {
   const client = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
   const invalidate = vi.spyOn(client, "invalidateQueries");
   render(
     <QueryClientProvider client={client}>
       <I18nProvider locale="en" resources={{ en: { chat: enChat, common: enCommon, inbox: enInbox } }}>
-        <ChatWakeupHeaderButton sessionId="session-1" wakeups={wakeups} />
+        <ChatWakeupHeaderButton
+          sessionId={roomId ? undefined : "session-1"}
+          roomId={roomId}
+          wakeups={wakeups}
+        />
       </I18nProvider>
     </QueryClientProvider>,
   );
@@ -72,6 +82,8 @@ describe("Wakeup timing editor", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(NOW);
     reschedule.mockReset();
+    rescheduleRoom.mockReset();
+    cancelRoom.mockReset();
     toastError.mockReset();
   });
   afterEach(() => vi.useRealTimers());
@@ -135,5 +147,36 @@ describe("Wakeup timing editor", () => {
         at: new Date(2026, 10, 25, 9).toISOString(),
       }),
     );
+  });
+
+  it("reschedules a room reminder through the room-scoped shared editor", async () => {
+    rescheduleRoom.mockResolvedValue(undefined);
+    renderPanel(
+      [
+        check({
+          id: "room-wakeup-1",
+          scope: "room",
+          chat_session_id: "",
+          chat_room_id: "room-1",
+          kind: "at",
+          interval_seconds: null,
+          title: "喝水",
+          fire_at: new Date(NOW + 2 * HOUR).toISOString(),
+          expires_at: new Date(NOW + 2 * HOUR).toISOString(),
+        }),
+      ],
+      "room-1",
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "Change timing" }));
+    fireEvent.click(screen.getByRole("button", { name: /tomorrow/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() =>
+      expect(rescheduleRoom).toHaveBeenCalledWith("room-1", "room-wakeup-1", {
+        at: new Date(2026, 10, 25, 9).toISOString(),
+      }),
+    );
+    expect(reschedule).not.toHaveBeenCalled();
   });
 });

@@ -217,3 +217,125 @@ WHERE chat_session_id IN (
     SELECT cs.id FROM chat_session cs JOIN agent a ON a.id = cs.agent_id
     WHERE a.runtime_id = $1 AND a.kind = 'system'
 );
+
+-- ---- DAWE-96: unified room-scoped reminders ----
+
+-- name: CreateChatRoomWakeup :one
+INSERT INTO chat_wakeup (
+    id, workspace_id, chat_session_id, chat_room_id, agent_id, requester_id,
+    source_room_task_id, source_room_message_id, title, instruction, kind,
+    condition, interval_seconds, fire_at, next_eval_at, expires_at,
+    scope, target_mode, target_agent_ids
+) VALUES (
+    @id, @workspace_id, NULL, @chat_room_id, @agent_id, @requester_id,
+    sqlc.narg(source_room_task_id), sqlc.narg(source_room_message_id), @title, @instruction, @kind,
+    sqlc.narg(condition), sqlc.narg(interval_seconds), sqlc.narg(fire_at), @next_eval_at, @expires_at,
+    'room', @target_mode, @target_agent_ids
+)
+RETURNING *;
+
+-- name: GetChatWakeupInRoom :one
+SELECT * FROM chat_wakeup
+WHERE id = @id AND scope = 'room' AND chat_room_id = @chat_room_id;
+
+-- name: LockChatWakeupInRoom :one
+SELECT * FROM chat_wakeup
+WHERE id = @id AND scope = 'room' AND chat_room_id = @chat_room_id
+FOR UPDATE;
+
+-- name: ListChatWakeupsForRoom :many
+SELECT * FROM chat_wakeup
+WHERE scope = 'room' AND chat_room_id = @chat_room_id
+  AND (status = 'active' OR ended_at > now() - interval '7 days')
+ORDER BY (status = 'active') DESC, created_at DESC
+LIMIT 50;
+
+-- name: CountActiveChatWakeupsForRoom :one
+SELECT count(*) FROM chat_wakeup
+WHERE scope = 'room' AND chat_room_id = $1 AND status = 'active';
+
+-- name: FindChatWakeupBySourceRoomTask :one
+SELECT * FROM chat_wakeup
+WHERE scope = 'room' AND source_room_task_id = $1
+LIMIT 1;
+
+-- name: FindActiveChatWakeupInRoomByContent :one
+SELECT * FROM chat_wakeup
+WHERE scope = 'room' AND chat_room_id = @chat_room_id AND status = 'active'
+  AND kind = @kind AND title = @title AND instruction = @instruction
+  AND fire_at IS NOT DISTINCT FROM sqlc.narg(fire_at)
+ORDER BY created_at ASC
+LIMIT 1;
+
+-- name: GetChatWakeupByLegacyRoutineID :one
+SELECT * FROM chat_wakeup WHERE legacy_routine_id = $1 LIMIT 1;
+
+-- name: EndActiveChatWakeupsForRoom :many
+UPDATE chat_wakeup
+SET status = 'cancelled',
+    end_reason = @end_reason,
+    ended_at = now(),
+    updated_at = now()
+WHERE scope = 'room' AND chat_room_id = @chat_room_id AND status = 'active'
+RETURNING *;
+
+-- name: DeleteChatWakeupsByRoom :exec
+DELETE FROM chat_wakeup WHERE scope = 'room' AND chat_room_id = $1;
+
+-- name: ClaimChatWakeupRoomFire :one
+-- First delivery attempt for a due room reminder: records the fire time (the
+-- idempotency key for the card) and leases the row while delivery runs.
+UPDATE chat_wakeup
+SET last_fired_at = now(),
+    delivery_attempts = 1,
+    next_eval_at = @lease_until,
+    last_error = NULL,
+    updated_at = now()
+WHERE id = @id AND scope = 'room' AND status = 'active'
+RETURNING *;
+
+-- name: RetryChatWakeupRoomDelivery :one
+-- Another delivery attempt for a fire already recorded in last_fired_at.
+UPDATE chat_wakeup
+SET delivery_attempts = delivery_attempts + 1,
+    next_eval_at = @lease_until,
+    last_error = NULL,
+    updated_at = now()
+WHERE id = @id AND scope = 'room' AND status = 'active'
+RETURNING *;
+
+-- name: ScheduleChatWakeupRoomRetry :one
+UPDATE chat_wakeup
+SET next_eval_at = @next_eval_at,
+    next_retry_at = @next_eval_at,
+    last_delivery_error = @error,
+    last_error = @error,
+    updated_at = now()
+WHERE id = @id AND scope = 'room' AND status = 'active'
+RETURNING *;
+
+-- name: CompleteChatWakeupRoomDelivery :one
+UPDATE chat_wakeup
+SET status = @status,
+    end_reason = sqlc.narg(end_reason),
+    ended_at = sqlc.narg(ended_at),
+    check_count = @check_count,
+    next_eval_at = @next_eval_at,
+    delivery_attempts = 0,
+    next_retry_at = NULL,
+    last_delivery_error = NULL,
+    last_error = NULL,
+    updated_at = now()
+WHERE id = @id
+RETURNING *;
+
+-- name: FailChatWakeupRoomDelivery :one
+UPDATE chat_wakeup
+SET status = 'failed',
+    end_reason = @end_reason,
+    ended_at = now(),
+    last_delivery_error = @error,
+    last_error = @error,
+    updated_at = now()
+WHERE id = @id AND scope = 'room' AND status = 'active'
+RETURNING *;

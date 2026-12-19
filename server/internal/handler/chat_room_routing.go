@@ -927,7 +927,7 @@ func (h *Handler) chatRoomRouteTaskTerminal(ctx context.Context, room db.ChatRoo
 			fallback("invalid_reminder", map[string]any{"route_decision": decision})
 			return
 		}
-		routine, localFireAt, tz, cerr := h.createRoomReminderFromRoute(ctx, room, rt, triggerMsg, *decision.Reminder)
+		wakeup, localFireAt, tz, cerr := h.createRoomReminderFromRoute(ctx, room, rt, triggerMsg, *decision.Reminder)
 		if cerr != nil {
 			slog.Warn("chat room route: create reminder failed",
 				"room_id", uuidToString(room.ID), "room_task_id", uuidToString(rt.ID), "error", cerr)
@@ -937,7 +937,8 @@ func (h *Handler) chatRoomRouteTaskTerminal(ctx context.Context, room db.ChatRoo
 		h.mergeRoomRouteTaskMetadata(ctx, rt, map[string]any{
 			"route_source":       "duty_route",
 			"route_decision":     decision,
-			"reminder_id":        uuidToString(routine.ID),
+			"reminder_id":        uuidToString(wakeup.ID),
+			"wakeup_id":          uuidToString(wakeup.ID),
 			"reminder_fire_at":   localFireAt.Format(time.RFC3339),
 			"reminder_timezone":  tz,
 			"route_target_ids":   []string{},

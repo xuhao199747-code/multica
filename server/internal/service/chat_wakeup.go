@@ -32,11 +32,13 @@ var (
 // reminders belong to Autopilot.
 const (
 	ChatWakeupMaxPerSession   = 10
+	ChatWakeupMaxPerRoom      = 10
 	ChatWakeupMaxPerRequester = 50
 
 	chatWakeupDefaultExpiry    = 24 * time.Hour
 	chatWakeupMaxExpiry        = 7 * 24 * time.Hour
 	chatWakeupMaxReminder      = 30 * 24 * time.Hour
+	chatWakeupRoomMaxReminder  = 180 * 24 * time.Hour
 	chatWakeupMinCheckInterval = 10 * time.Minute
 	chatWakeupMaxChecks        = 100
 
@@ -45,9 +47,14 @@ const (
 	chatWakeupTickLimit    = 100
 
 	chatWakeupTitleMax       = 120
+	chatWakeupRoomTitleMax   = 500
 	chatWakeupInstructionMax = 4000
 	chatWakeupNoteMax        = 500
 	chatWakeupSourceQuoteMax = 1500
+
+	chatWakeupRoomDefaultTimezone = "Asia/Shanghai"
+	// Room delivery retries with 1m / 5m / 15m backoff before failing visibly.
+	chatWakeupRoomDeliveryLease = 2 * time.Minute
 )
 
 // Why a wakeup started a turn.
@@ -58,12 +65,23 @@ const (
 	ChatWakeupReasonExpired   = "expired"
 )
 
+// ChatWakeupRoomDelivery runs the room-scoped side of a fired reminder (card,
+// routing, fallback). The handler implements it with the group-chat helpers;
+// the unified service owns the lifecycle and retry state machine for both
+// scopes.
+type ChatWakeupRoomDelivery interface {
+	DeliverRoomWakeup(ctx context.Context, w db.ChatWakeup, reason string, observed map[string]any) error
+	DeliverRoomWakeupFailure(ctx context.Context, w db.ChatWakeup, cause error) error
+}
+
 // ChatWakeupService schedules chat wakeups: an agent in a chat turn records
 // when to come back and what to do, and the platform starts one turn in the
-// same conversation when that time comes.
+// same conversation when that time comes. The same service, table and
+// lifecycle also serve group-chat room reminders (scope='room').
 type ChatWakeupService struct {
-	Tasks *TaskService
-	now   func() time.Time
+	Tasks        *TaskService
+	RoomDelivery ChatWakeupRoomDelivery
+	now          func() time.Time
 }
 
 func (s *ChatWakeupService) clock() time.Time {
@@ -102,6 +120,16 @@ func chatWakeupInputError(format string, args ...any) error {
 // plan validates the timing half of an input. The condition itself is
 // validated against the database by the caller.
 func (in ChatWakeupInput) plan(now time.Time) (chatWakeupPlan, error) {
+	return in.planWithReminderLimit(now, chatWakeupMaxReminder,
+		"a reminder can be at most 30 days out; for something further away or repeating, suggest an Autopilot")
+}
+
+func (in ChatWakeupInput) planRoom(now time.Time) (chatWakeupPlan, error) {
+	return in.planWithReminderLimit(now, chatWakeupRoomMaxReminder,
+		"a reminder can be at most 180 days out")
+}
+
+func (in ChatWakeupInput) planWithReminderLimit(now time.Time, maxReminder time.Duration, tooFar string) (chatWakeupPlan, error) {
 	var p chatWakeupPlan
 	reminder := in.At != nil || in.AfterSeconds != 0
 	set := 0
@@ -140,8 +168,8 @@ func (in ChatWakeupInput) plan(now time.Time) (chatWakeupPlan, error) {
 		if in.AfterSeconds < 0 || !at.After(now) {
 			return p, chatWakeupInputError("the reminder time must be in the future")
 		}
-		if at.Sub(now) > chatWakeupMaxReminder {
-			return p, chatWakeupInputError("a reminder can be at most 30 days out; for something further away or repeating, suggest an Autopilot")
+		if at.Sub(now) > maxReminder {
+			return p, chatWakeupInputError("%s", tooFar)
 		}
 		p.kind = "at"
 		p.fireAt = pgtype.Timestamptz{Time: at, Valid: true}
@@ -611,6 +639,17 @@ func (s *ChatWakeupService) Tick(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		w, gerr := s.Tasks.Queries.GetChatWakeup(ctx, id)
+		if gerr == nil && w.Scope == "room" {
+			if err := s.processRoom(ctx, id); err != nil {
+				slog.Warn("chat room wakeup: delivery failed", "wakeup_id", util.UUIDToString(id), "error", err)
+				_ = s.Tasks.Queries.DeferChatWakeup(ctx, db.DeferChatWakeupParams{
+					ID: id, NextEvalAt: pgtype.Timestamptz{Time: s.clock().Add(chatWakeupBusyRetry), Valid: true},
+					LastError: pgtype.Text{String: truncateRunes(err.Error(), 500), Valid: true},
+				})
+			}
+			continue
+		}
 		if err := s.process(ctx, id); err != nil {
 			slog.Warn("chat wakeup: evaluation failed", "wakeup_id", util.UUIDToString(id), "error", err)
 			_ = s.Tasks.Queries.DeferChatWakeup(ctx, db.DeferChatWakeupParams{
@@ -689,7 +728,7 @@ func (s *ChatWakeupService) decide(ctx context.Context, tx pgx.Tx, qtx *db.Queri
 	if w.Kind == "at" {
 		return &chatWakeupDecision{reason: ChatWakeupReasonTime, snapshot: w}, nil
 	}
-	if w.Kind == "check" && w.LastTaskID.Valid {
+	if w.Kind == "check" && w.LastTaskID.Valid && w.Scope != "room" {
 		status, err := qtx.GetChatWakeupTaskStatus(ctx, db.GetChatWakeupTaskStatusParams{ChatSessionID: w.ChatSessionID, TaskID: w.LastTaskID})
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return nil, err
@@ -1035,12 +1074,19 @@ func (s *ChatWakeupService) inTx(ctx context.Context, fn func(pgx.Tx, *db.Querie
 	return tx.Commit(ctx)
 }
 
-// publish tells the session owner's clients that a wakeup changed.
+// publish tells the owner's clients that a wakeup changed. Room-scoped
+// wakeups go to the room creator's realtime scope, with the room id in both
+// the new payload fields and the legacy room_id slot.
 func (s *ChatWakeupService) publish(ctx context.Context, w db.ChatWakeup, taskID pgtype.UUID) {
 	if s.Tasks.Bus == nil {
 		return
 	}
+	if w.Scope == "room" {
+		s.publishRoomWakeup(ctx, w, taskID)
+		return
+	}
 	payload := protocol.ChatWakeupChangedPayload{
+		Scope:         "session",
 		ChatSessionID: util.UUIDToString(w.ChatSessionID),
 		WakeupID:      util.UUIDToString(w.ID),
 		Status:        w.Status,
@@ -1058,6 +1104,32 @@ func (s *ChatWakeupService) publish(ctx context.Context, w db.ChatWakeup, taskID
 		ActorType:          "system",
 		ChatSessionID:      util.UUIDToString(w.ChatSessionID),
 		ChatSessionOwnerID: util.UUIDToString(session.CreatorID),
+		Payload:            payload,
+	})
+}
+
+func (s *ChatWakeupService) publishRoomWakeup(ctx context.Context, w db.ChatWakeup, taskID pgtype.UUID) {
+	room, err := s.Tasks.Queries.GetChatRoom(ctx, w.ChatRoomID)
+	if err != nil {
+		return
+	}
+	roomID := util.UUIDToString(w.ChatRoomID)
+	payload := protocol.ChatWakeupChangedPayload{
+		Scope:      "room",
+		ChatRoomID: roomID,
+		RoomID:     roomID,
+		WakeupID:   util.UUIDToString(w.ID),
+		Status:     w.Status,
+	}
+	if taskID.Valid {
+		payload.TaskID = util.UUIDToString(taskID)
+	}
+	s.Tasks.Bus.Publish(events.Event{
+		Type:               protocol.EventChatWakeupChanged,
+		WorkspaceID:        util.UUIDToString(w.WorkspaceID),
+		ActorType:          "system",
+		ChatSessionID:      roomID,
+		ChatSessionOwnerID: util.UUIDToString(room.CreatorID),
 		Payload:            payload,
 	})
 }
