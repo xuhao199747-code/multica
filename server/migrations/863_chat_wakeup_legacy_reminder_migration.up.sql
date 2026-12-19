@@ -13,7 +13,7 @@ SELECT
     room.lead_agent_id,
     room.creator_id,
     COALESCE(NULLIF(trim(regexp_replace(r.name, '^提醒：', '')), ''), NULLIF(trim(regexp_replace(r.instruction, '^提醒：', '')), ''), '提醒'),
-    r.instruction,
+    COALESCE(NULLIF(trim(regexp_replace(r.instruction, '^提醒：', '')), ''), r.instruction),
     'at',
     r.next_run_at,
     r.next_run_at,

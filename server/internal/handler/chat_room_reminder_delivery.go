@@ -187,7 +187,7 @@ func (h *Handler) enqueueRoomReminderTask(
 	if !h.roomReminderMemberAvailable(ctx, target.Member.AgentID) {
 		return db.ChatRoomTask{}, errors.New("member runtime is not online")
 	}
-	content := strings.TrimSpace(w.Instruction)
+	content := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(w.Instruction), "提醒："))
 	if content == "" {
 		content = w.Title
 	}
@@ -357,8 +357,8 @@ func (h *Handler) fallbackReminderTask(ctx context.Context, room db.ChatRoom, rt
 	content := "请自然补一句提醒。"
 	if w, werr := h.Queries.GetChatWakeup(ctx, parseUUID(wakeupID)); werr == nil {
 		content = w.Title
-		if strings.TrimSpace(w.Instruction) != "" {
-			content = strings.TrimSpace(w.Instruction)
+		if instruction := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(w.Instruction), "提醒：")); instruction != "" {
+			content = instruction
 		}
 	}
 	instruction := fmt.Sprintf("刚才的提醒没有成功送达，请你作为队长在群里自然补一句提醒：%s", content)

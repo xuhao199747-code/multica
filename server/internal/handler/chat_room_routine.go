@@ -86,6 +86,12 @@ func parseRoutineTargetAgentIDs(raw []byte) []string {
 	return out
 }
 
+const legacyOneShotReminderRoutineError = "one-shot reminder routines (max_runs=1 with a name starting with 提醒：) are no longer supported; group reminders now use the unified chat_wakeup room reminder mechanism"
+
+func isLegacyOneShotReminderRoutine(name string, maxRuns pgtype.Int4) bool {
+	return maxRuns.Valid && maxRuns.Int32 == 1 && strings.HasPrefix(strings.TrimSpace(name), "提醒：")
+}
+
 func chatRoomRoutineToResponse(r db.ChatRoomRoutine) ChatRoomRoutineResponse {
 	resp := ChatRoomRoutineResponse{
 		ID:              uuidToString(r.ID),
@@ -385,6 +391,9 @@ func (h *Handler) validateChatRoomRoutine(ctx context.Context, room db.ChatRoom,
 		}
 		out.MaxRuns = pgtype.Int4{Int32: int32(*maxRuns), Valid: true}
 	}
+	if isLegacyOneShotReminderRoutine(out.Name, out.MaxRuns) {
+		return out, errors.New(legacyOneShotReminderRoutineError)
+	}
 	maxPerDay := oldMaxRunsPerDay
 	if req.MaxRunsPerDay.Set {
 		maxPerDay = req.MaxRunsPerDay.Value
@@ -603,6 +612,10 @@ func (h *Handler) resumeRoutineForRoom(w http.ResponseWriter, r *http.Request, r
 	}
 	if _, legacyErr := h.Queries.GetChatWakeupByLegacyRoutineID(r.Context(), existing.ID); legacyErr == nil {
 		writeError(w, http.StatusConflict, "this one-shot reminder routine was migrated to chat wakeups")
+		return
+	}
+	if isLegacyOneShotReminderRoutine(existing.Name, existing.MaxRuns) {
+		writeError(w, http.StatusConflict, legacyOneShotReminderRoutineError)
 		return
 	}
 	now := chatRoomRoutineNow()
@@ -899,6 +912,10 @@ func (h *Handler) DispatchChatRoomRoutineForPlan(ctx context.Context, routineArg
 	routine, err := h.Queries.GetChatRoomRoutine(ctx, routineArg.ID)
 	if err != nil {
 		return db.ChatRoomRoutineRun{}, err
+	}
+	if _, legacyErr := h.Queries.GetChatWakeupByLegacyRoutineID(ctx, routine.ID); legacyErr == nil {
+		_, _ = h.Queries.SetChatRoomRoutineStatus(ctx, routine.ID, routine.RoomID, "paused", pgtype.Timestamptz{})
+		return db.ChatRoomRoutineRun{}, errors.New("legacy reminder routine was migrated to unified chat wakeups")
 	}
 	room, err := h.Queries.GetChatRoom(ctx, routine.RoomID)
 	if err != nil {

@@ -175,3 +175,41 @@ func TestBuildChatRoomPromptBindsEachMembersOwnIdentity(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildChatRoomPromptRejectsLegacyOneShotReminderRoutineGuidance(t *testing.T) {
+	for _, role := range []string{"leader", "member"} {
+		out := buildChatRoomPrompt(Task{ChatRoom: &ChatRoomRunContextData{
+			RoomID: "room-1", Title: "交付小队", Role: role, IsLeader: role == "leader",
+			AgentName: "Alice", RoomTaskID: "rt-1", RootTaskID: "rt-1",
+			TaskKind: "root", Instruction: "十分钟后提醒我喝水",
+			RoomLeadAgentID: "lead-1", MemoryLimit: 32,
+			Members: []ChatRoomMemberData{
+				{AgentID: "lead-1", Name: "队长", Role: "leader"},
+				{AgentID: "a1", Name: "Alice", Role: "member"},
+			},
+		}}, promptOpts{})
+		for _, want := range []string{
+			"统一提醒机制",
+			"scope='room'",
+			"chat_wakeup",
+			"只用于大王明确要求的正常周期性群定时任务",
+			"不要用 `multica room routine create` 创建一次性提醒",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("%s room prompt missing %q\n--- output ---\n%s", role, want, out)
+			}
+		}
+		for _, forbidden := range []string{
+			"--max-runs 1",
+			`--name "提醒：`,
+			"一次性提醒：",
+			"定时任务 · 提醒：",
+			"周期性提醒：去掉",
+			"到点群里会出现",
+		} {
+			if strings.Contains(out, forbidden) {
+				t.Errorf("%s room prompt still contains legacy reminder routine guidance %q\n--- output ---\n%s", role, forbidden, out)
+			}
+		}
+	}
+}

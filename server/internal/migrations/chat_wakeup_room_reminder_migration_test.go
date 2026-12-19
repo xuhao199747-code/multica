@@ -177,7 +177,7 @@ func TestChatWakeupRoomReminderMigration862863(t *testing.T) {
 		t.Fatalf("load migrated reminder: %v", err)
 	}
 	if scope != "room" || sessionID != nil || agentID != lead || requesterID != creator ||
-		title != "喝水" || instruction != "提醒：喝水" || kind != "at" || status != "active" || targetMode != "route" ||
+		title != "喝水" || instruction != "喝水" || kind != "at" || status != "active" || targetMode != "route" ||
 		!fireAt.Equal(nextRun) {
 		t.Fatalf("unexpected migrated reminder: scope=%s session=%v agent=%s requester=%s title=%q instr=%q kind=%s status=%s target=%s fire=%s",
 			scope, sessionID, agentID, requesterID, title, instruction, kind, status, targetMode, fireAt)

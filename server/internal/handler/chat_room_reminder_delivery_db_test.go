@@ -316,3 +316,97 @@ func TestChatRoomDB_RoomWakeupFailedTaskFallsBackToLeader(t *testing.T) {
 		t.Fatalf("tasks for reminder card = %d, want 2 (original + one leader fallback)", n)
 	}
 }
+
+func TestChatRoomDB_RoomWakeupConditionAndCheckLifecycle(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	fx := newChatRoomTestFixture(t, "", 0)
+
+	// Room-scoped condition wakeup created through the unified room API.
+	issueID := dbfx.Issue(t, "DAWE-97 room condition target")
+	condResp := callChatRoomHandler(t, testHandler.CreateChatRoomWakeup, http.MethodPost,
+		"/api/chat/rooms/"+fx.RoomID+"/wakeups", map[string]any{
+			"title":              "等任务完成",
+			"instruction":        "汇报任务完成",
+			"condition":          map[string]any{"type": "issue", "issue_id": issueID, "state": "done"},
+			"expires_in_seconds": 3600,
+		}, map[string]string{"roomId": fx.RoomID})
+	if condResp.Code != http.StatusCreated {
+		t.Fatalf("CreateChatRoomWakeup condition = %d %s", condResp.Code, condResp.Body.String())
+	}
+	var condWakeup ChatWakeupResponse
+	if err := json.Unmarshal(condResp.Body.Bytes(), &condWakeup); err != nil {
+		t.Fatal(err)
+	}
+	if condWakeup.Scope != "room" || condWakeup.Kind != "condition" || condWakeup.Status != "active" {
+		t.Fatalf("room condition wakeup = %+v", condWakeup)
+	}
+	dueRoomWakeupNow(t, condWakeup.ID)
+	if err := testHandler.chatWakeups().Tick(ctx); err != nil {
+		t.Fatalf("Tick condition pending: %v", err)
+	}
+	pending, err := testHandler.Queries.GetChatWakeup(ctx, parseUUID(condWakeup.ID))
+	if err != nil || pending.Status != "active" || !pending.NextEvalAt.Time.After(time.Now()) {
+		t.Fatalf("condition wakeup before it holds = %+v err=%v", pending, err)
+	}
+	if _, err := testPool.Exec(ctx, `UPDATE issue SET status = 'done' WHERE id = $1`, parseUUID(issueID)); err != nil {
+		t.Fatalf("complete issue: %v", err)
+	}
+	dueRoomWakeupNow(t, condWakeup.ID)
+	if err := testHandler.chatWakeups().Tick(ctx); err != nil {
+		t.Fatalf("Tick condition met: %v", err)
+	}
+	fired, err := testHandler.Queries.GetChatWakeup(ctx, parseUUID(condWakeup.ID))
+	if err != nil || fired.Status != "fired" || fired.EndReason.String != service.ChatWakeupReasonCondition {
+		t.Fatalf("condition wakeup after it holds = %+v err=%v", fired, err)
+	}
+	if n := roomReminderFireCardCount(t, fx.RoomID, condWakeup.ID); n != 1 {
+		t.Fatalf("condition fire cards = %d, want 1", n)
+	}
+
+	// Room-scoped check wakeup: each due check fires a card, then expiry ends it.
+	checkResp := callChatRoomHandler(t, testHandler.CreateChatRoomWakeup, http.MethodPost,
+		"/api/chat/rooms/"+fx.RoomID+"/wakeups", map[string]any{
+			"title":              "巡检",
+			"instruction":        "检查状态",
+			"interval_seconds":   600,
+			"expires_in_seconds": 3600,
+		}, map[string]string{"roomId": fx.RoomID})
+	if checkResp.Code != http.StatusCreated {
+		t.Fatalf("CreateChatRoomWakeup check = %d %s", checkResp.Code, checkResp.Body.String())
+	}
+	var checkWakeup ChatWakeupResponse
+	if err := json.Unmarshal(checkResp.Body.Bytes(), &checkWakeup); err != nil {
+		t.Fatal(err)
+	}
+	if checkWakeup.Kind != "check" || checkWakeup.Status != "active" {
+		t.Fatalf("room check wakeup = %+v", checkWakeup)
+	}
+	dueRoomWakeupNow(t, checkWakeup.ID)
+	if err := testHandler.chatWakeups().Tick(ctx); err != nil {
+		t.Fatalf("Tick first check: %v", err)
+	}
+	checked, err := testHandler.Queries.GetChatWakeup(ctx, parseUUID(checkWakeup.ID))
+	if err != nil || checked.Status != "active" || checked.CheckCount != 1 || !checked.NextEvalAt.Time.After(time.Now()) {
+		t.Fatalf("check wakeup after first fire = %+v err=%v", checked, err)
+	}
+	if n := roomReminderFireCardCount(t, fx.RoomID, checkWakeup.ID); n != 1 {
+		t.Fatalf("check fire cards after first fire = %d, want 1", n)
+	}
+	if _, err := testPool.Exec(ctx, `
+		UPDATE chat_wakeup
+		SET expires_at = now() - interval '1 second', next_eval_at = now() - interval '1 second'
+		WHERE id = $1`, parseUUID(checkWakeup.ID)); err != nil {
+		t.Fatalf("expire check wakeup: %v", err)
+	}
+	if err := testHandler.chatWakeups().Tick(ctx); err != nil {
+		t.Fatalf("Tick expired check: %v", err)
+	}
+	expired, err := testHandler.Queries.GetChatWakeup(ctx, parseUUID(checkWakeup.ID))
+	if err != nil || expired.Status != "expired" || expired.EndReason.String != "expired" {
+		t.Fatalf("check wakeup after expiry = %+v err=%v", expired, err)
+	}
+	if n := roomReminderFireCardCount(t, fx.RoomID, checkWakeup.ID); n != 2 {
+		t.Fatalf("check fire cards after expiry = %d, want 2", n)
+	}
+}
