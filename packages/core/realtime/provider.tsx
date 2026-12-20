@@ -121,18 +121,21 @@ export function WSProvider({
   useEffect(() => {
     if (!user || !wsSlug || isGuest) return;
 
-    // In token mode we need a token from storage; in cookie mode the HttpOnly
-    // cookie is sent automatically with the WS upgrade request.
-    const token = cookieAuth ? null : storage.getItem("multica_token");
-    if (!cookieAuth && !token) return;
+    // In cookie mode the HttpOnly cookie is sent automatically with the WS
+    // upgrade request. A token in storage means token mode — either the
+    // legacy path or an in-page fallback when cookies are blocked in a
+    // cross-site iframe — and must be presented as the auth frame instead.
+    const token = storage.getItem("multica_token");
+    const useTokenAuth = !cookieAuth || token !== null;
+    if (useTokenAuth && !token) return;
 
     const ws = new WSClient(wsUrl, {
       logger: createLogger("ws"),
-      cookieAuth,
+      cookieAuth: !useTokenAuth,
       // Re-read on every (re)connect instead of pinning the token captured
       // below: a session renewed since this effect ran would otherwise keep
       // reconnecting with a credential that is on its way to expiring.
-      getToken: cookieAuth ? undefined : () => storage.getItem("multica_token"),
+      getToken: useTokenAuth ? () => storage.getItem("multica_token") : undefined,
       identity:
         identityPlatform || identityVersion || identityOS
           ? {

@@ -86,6 +86,12 @@ export function createAuthStore(options: AuthStoreOptions) {
         // Token mode: persist for Electron / legacy.
         storage.setItem("multica_token", token);
         api.setToken(token);
+      } else if (!(await api.probeCookieSession())) {
+        // The login succeeded but the browser dropped or refused the session
+        // cookie (third-party cookies blocked inside a cross-site iframe).
+        // Fall back to bearer auth so the embedded app can still sign in.
+        storage.setItem("multica_token", token);
+        api.setToken(token);
       }
       onLogin?.();
       identifyAnalytics(user.id, { email: user.email, name: user.name });
@@ -96,6 +102,9 @@ export function createAuthStore(options: AuthStoreOptions) {
     loginWithGoogle: async (code: string, redirectUri: string) => {
       const { token, user } = await api.googleLogin(code, redirectUri);
       if (!cookieAuth) {
+        storage.setItem("multica_token", token);
+        api.setToken(token);
+      } else if (!(await api.probeCookieSession())) {
         storage.setItem("multica_token", token);
         api.setToken(token);
       }

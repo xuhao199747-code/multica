@@ -219,4 +219,55 @@ describe("authStore", () => {
     expect(store.getState().status).toBe("authenticated");
     expect(store.getState().expired).toBe(false);
   });
+
+  it("falls back to a stored bearer token when the login cookie is blocked", async () => {
+    const storage = makeStorage();
+    const api = {
+      setToken: vi.fn(),
+      verifyCode: vi.fn().mockResolvedValue({ token: "fresh-token", user: fakeUser }),
+      probeCookieSession: vi.fn().mockResolvedValue(false),
+    } as unknown as ApiClient;
+    const onLogin = vi.fn();
+    const store = createAuthStore({ api, storage, cookieAuth: true, onLogin });
+
+    await expect(
+      store.getState().verifyCode("alice@example.com", "123456"),
+    ).resolves.toEqual(fakeUser);
+
+    expect(storage.snapshot().multica_token).toBe("fresh-token");
+    expect(api.setToken).toHaveBeenCalledWith("fresh-token");
+    expect(onLogin).toHaveBeenCalledOnce();
+    expect(store.getState().status).toBe("authenticated");
+  });
+
+  it("keeps cookie auth and stores no token when the login cookie works", async () => {
+    const storage = makeStorage();
+    const api = {
+      setToken: vi.fn(),
+      verifyCode: vi.fn().mockResolvedValue({ token: "fresh-token", user: fakeUser }),
+      probeCookieSession: vi.fn().mockResolvedValue(true),
+    } as unknown as ApiClient;
+    const store = createAuthStore({ api, storage, cookieAuth: true });
+
+    await store.getState().verifyCode("alice@example.com", "123456");
+
+    expect(storage.snapshot().multica_token).toBeUndefined();
+    expect(api.setToken).not.toHaveBeenCalled();
+    expect(store.getState().status).toBe("authenticated");
+  });
+
+  it("falls back to a stored bearer token when Google login cookies are blocked", async () => {
+    const storage = makeStorage();
+    const api = {
+      setToken: vi.fn(),
+      googleLogin: vi.fn().mockResolvedValue({ token: "google-token", user: fakeUser }),
+      probeCookieSession: vi.fn().mockResolvedValue(false),
+    } as unknown as ApiClient;
+    const store = createAuthStore({ api, storage, cookieAuth: true });
+
+    await store.getState().loginWithGoogle("code", "https://app.example/auth/callback");
+
+    expect(storage.snapshot().multica_token).toBe("google-token");
+    expect(api.setToken).toHaveBeenCalledWith("google-token");
+  });
 });

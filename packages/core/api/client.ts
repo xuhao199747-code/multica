@@ -1540,6 +1540,28 @@ export class ApiClient {
     });
   }
 
+  /**
+   * Checks whether the browser actually stored and sends the session cookie.
+   *
+   * A successful login can still leave the browser cookie-less when the app is
+   * embedded in a cross-site iframe whose third-party cookies are blocked
+   * (Safari ITP, Android WebView default, Chrome "block third-party cookies").
+   * SameSite=None is necessary there but not sufficient: the browser may drop
+   * the Set-Cookie outright. This deliberately bypasses the normal 401 handler
+   * because it is a post-login capability probe, not a session expiry.
+   */
+  async probeCookieSession(): Promise<boolean> {
+    try {
+      const res = await fetch(`${this.baseUrl}/api/me`, {
+        method: "GET",
+        credentials: "include",
+      });
+      return res.status !== 401;
+    } catch {
+      return false;
+    }
+  }
+
   async googleLogin(code: string, redirectUri: string): Promise<LoginResponse> {
     return this.fetch("/auth/google", {
       method: "POST",
