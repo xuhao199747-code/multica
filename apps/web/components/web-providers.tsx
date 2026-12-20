@@ -3,6 +3,10 @@
 import { useEffect, useMemo } from "react";
 import dynamic from "next/dynamic";
 import { CoreProvider } from "@multica/core/platform";
+import {
+  configureCookieSameSite,
+  type CookieSameSiteSetting,
+} from "@multica/core/platform/cookie-attributes";
 import { installUserTimingCap } from "@multica/core/diagnostics";
 import { registerEE } from "@multica/ee";
 import { createBrowserCookieLocaleAdapter } from "@multica/core/i18n/browser";
@@ -64,6 +68,7 @@ export function WebProviders({
   apiBaseUrl,
   wsUrl,
   devToolbarApiUrl,
+  cookieSameSite = "lax",
 }: {
   children: React.ReactNode;
   locale: SupportedLocale;
@@ -71,7 +76,10 @@ export function WebProviders({
   wsUrl?: string;
   /** Set only when the dev toolbar is enabled; the backend it reports. */
   devToolbarApiUrl?: string;
+  /** SameSite policy for browser-written cookies, from server COOKIE_SAMESITE. */
+  cookieSameSite?: CookieSameSiteSetting;
 }) {
+  configureCookieSameSite(cookieSameSite);
   const cookieAuth = !hasLegacyToken();
   const syncUserLocale = useUserLocaleSyncEnabled();
   // Stable identity reference so downstream effects keyed on it don't see a

@@ -14,6 +14,7 @@ import {
   resolveDevRemoteApiUrl,
 } from "@/config/runtime-urls";
 import { resolveGoogleAnalyticsId } from "@/config/google-analytics";
+import { resolveCookieSameSiteSetting } from "@multica/core/platform/cookie-attributes";
 import { GoogleAnalytics } from "@/components/google-analytics";
 import "./globals.css";
 
@@ -143,6 +144,9 @@ export default async function RootLayout({
   const locale = await getRequestLocale();
   const apiBaseUrl = resolveBrowserApiBaseUrl(process.env);
   const wsUrl = resolveBrowserWsUrl(process.env);
+  // Pass the server's COOKIE_SAMESITE to client-written cookies at runtime so a
+  // cross-site iframe deployment (COOKIE_SAMESITE=none) needs no web rebuild.
+  const cookieSameSite = resolveCookieSameSiteSetting(process.env.COOKIE_SAMESITE);
   // Opt-in Google Analytics: omitted entirely unless GOOGLE_ANALYTICS_ID is set.
   const googleAnalyticsId = resolveGoogleAnalyticsId(process.env);
   // Dev toolbar: a status bar pinned to the bottom of the window. Opt-in per
@@ -186,6 +190,7 @@ export default async function RootLayout({
             apiBaseUrl={apiBaseUrl}
             wsUrl={wsUrl}
             devToolbarApiUrl={devToolbarApiUrl}
+            cookieSameSite={cookieSameSite}
           >
             {children}
           </WebProviders>

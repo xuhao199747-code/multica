@@ -168,6 +168,9 @@ backend:
     frontendOrigin: http://multica.dev.lan
     corsAllowedOrigins: ""
     cookieDomain: ""
+    # SameSite for session/CSRF cookies: "" (strict), lax, or none.
+    # Use "none" for cross-site iframe embedding (requires HTTPS; forces Secure).
+    cookieSameSite: ""
     resendFromEmail: noreply@multica.ai
     allowSignup: true
     allowedEmails: ""
@@ -254,6 +257,9 @@ frontend:
     publicWsUrl: ""
     # Optional GA4 Measurement ID (G-XXXXXXXXXX). Empty keeps gtag.js off.
     googleAnalyticsId: ""
+    # SameSite for browser-written app cookies. Keep aligned with
+    # backend.config.cookieSameSite: "none" for cross-site iframe embedding.
+    cookieSameSite: ""
   # Compatibility shim for legacy multica-web images built before runtime
   # URL rewrites. New images do not need this unprefixed Service.
   compatibility:

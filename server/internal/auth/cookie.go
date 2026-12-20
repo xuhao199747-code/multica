@@ -70,6 +70,7 @@ const (
 
 var (
 	ipCookieDomainWarnOnce sync.Once
+	cookieSameSiteWarnOnce sync.Once
 	authTokenTTLOnce       sync.Once
 	authTokenTTLCached     time.Duration
 )
@@ -166,11 +167,39 @@ func cookieDomain() string {
 	return raw
 }
 
+// cookieSameSite returns the SameSite mode for session and CSRF cookies.
+// Defaults to Strict (the historical behavior). COOKIE_SAMESITE=none switches
+// to SameSite=None so the cookies work inside a cross-site iframe; browsers
+// only accept SameSite=None with Secure, so callers pair it with isSecureCookie.
+func cookieSameSite() http.SameSite {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("COOKIE_SAMESITE"))) {
+	case "", "strict":
+		return http.SameSiteStrictMode
+	case "lax":
+		return http.SameSiteLaxMode
+	case "none":
+		return http.SameSiteNoneMode
+	default:
+		cookieSameSiteWarnOnce.Do(func() {
+			slog.Warn(
+				"COOKIE_SAMESITE is not a valid mode; using Strict",
+				"value", os.Getenv("COOKIE_SAMESITE"),
+				"allowed", "strict, lax, none",
+			)
+		})
+		return http.SameSiteStrictMode
+	}
+}
+
 // isSecureCookie reports whether session cookies should carry the Secure flag.
 // Derived from the scheme of FRONTEND_ORIGIN — browsers silently drop Secure
 // cookies received on a plain-HTTP page, so the flag has to track the actual
-// user-facing scheme rather than a coarser environment name.
+// user-facing scheme rather than a coarser environment name. SameSite=None
+// always requires Secure, regardless of the origin scheme.
 func isSecureCookie() bool {
+	if cookieSameSite() == http.SameSiteNoneMode {
+		return true
+	}
 	raw := strings.TrimSpace(os.Getenv("FRONTEND_ORIGIN"))
 	if raw == "" {
 		return false
@@ -249,6 +278,7 @@ func verifyCSRFToken(presented string, sign func(nonce []byte) []byte) bool {
 // on the response.
 func SetAuthCookies(w http.ResponseWriter, token string) error {
 	secure := isSecureCookie()
+	sameSite := cookieSameSite()
 	domain := cookieDomain()
 	ttl := AuthTokenTTL()
 	now := time.Now()
@@ -263,7 +293,7 @@ func SetAuthCookies(w http.ResponseWriter, token string) error {
 			Expires:  now.Add(ttl),
 			HttpOnly: false,
 			Secure:   secure,
-			SameSite: http.SameSiteStrictMode,
+			SameSite: sameSite,
 		})
 	}
 
@@ -276,7 +306,7 @@ func SetAuthCookies(w http.ResponseWriter, token string) error {
 		Expires:  now.Add(ttl),
 		HttpOnly: true,
 		Secure:   secure,
-		SameSite: http.SameSiteStrictMode,
+		SameSite: sameSite,
 	})
 
 	tokenBound, err := csrfToken(func(nonce []byte) []byte {
@@ -307,6 +337,7 @@ func SetAuthCookies(w http.ResponseWriter, token string) error {
 func ClearAuthCookies(w http.ResponseWriter) {
 	domain := cookieDomain()
 	secure := isSecureCookie()
+	sameSite := cookieSameSite()
 
 	expire := func(name string, httpOnly bool) {
 		http.SetCookie(w, &http.Cookie{
@@ -318,7 +349,7 @@ func ClearAuthCookies(w http.ResponseWriter) {
 			Expires:  time.Unix(0, 0),
 			HttpOnly: httpOnly,
 			Secure:   secure,
-			SameSite: http.SameSiteStrictMode,
+			SameSite: sameSite,
 		})
 	}
 

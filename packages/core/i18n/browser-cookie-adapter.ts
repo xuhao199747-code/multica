@@ -1,4 +1,5 @@
 import type { LocaleAdapter, SupportedLocale } from "./types";
+import { cookieAttributes } from "../platform/cookie-attributes";
 
 export const LOCALE_COOKIE = "multica-locale";
 const COOKIE_MAX_AGE = 60 * 60 * 24 * 365;
@@ -23,13 +24,9 @@ export function createBrowserCookieLocaleAdapter(): LocaleAdapter {
     },
     persist(locale: SupportedLocale) {
       if (typeof document === "undefined") return;
-      const secure =
-        typeof location !== "undefined" && location.protocol === "https:"
-          ? ";Secure"
-          : "";
       document.cookie =
         `${LOCALE_COOKIE}=${encodeURIComponent(locale)};` +
-        `path=/;max-age=${COOKIE_MAX_AGE};SameSite=Lax${secure}`;
+        `path=/;max-age=${COOKIE_MAX_AGE};${cookieAttributes({ secureOnHttps: true })}`;
     },
   };
 }

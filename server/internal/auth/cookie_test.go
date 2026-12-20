@@ -3,6 +3,7 @@ package auth
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -384,6 +385,103 @@ func TestValidateCSRF_SafeMethodsSkipTheCheck(t *testing.T) {
 		req := httptest.NewRequest(method, "/api/issues", nil)
 		if !ValidateCSRF(req) {
 			t.Errorf("%s must not require a CSRF token", method)
+		}
+	}
+}
+
+func TestCookieSameSiteMode(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want http.SameSite
+	}{
+		{"unset defaults to Strict", "", http.SameSiteStrictMode},
+		{"strict", "strict", http.SameSiteStrictMode},
+		{"lax", "lax", http.SameSiteLaxMode},
+		{"none", "none", http.SameSiteNoneMode},
+		{"case and whitespace", " None ", http.SameSiteNoneMode},
+		{"invalid falls back to Strict", "bogus", http.SameSiteStrictMode},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("COOKIE_SAMESITE", tc.raw)
+			if got := cookieSameSite(); got != tc.want {
+				t.Errorf("cookieSameSite() = %v, want %v (COOKIE_SAMESITE=%q)", got, tc.want, tc.raw)
+			}
+		})
+	}
+}
+
+func TestSetAuthCookies_SameSiteNoneForcesSecureAndKeepsCSRF(t *testing.T) {
+	// Plain-HTTP origin is the worst case: SameSite=None still has to emit
+	// Secure, because browsers reject None cookies without it.
+	t.Setenv("FRONTEND_ORIGIN", "http://192.168.5.5:13000")
+	t.Setenv("COOKIE_SAMESITE", "none")
+
+	sid, err := NewSessionID()
+	if err != nil {
+		t.Fatalf("NewSessionID: %v", err)
+	}
+	token := signSession(t, sessionClaims(t, time.Now().Add(time.Hour), sid))
+
+	rec := httptest.NewRecorder()
+	if err := SetAuthCookies(rec, token); err != nil {
+		t.Fatalf("SetAuthCookies: %v", err)
+	}
+
+	cookies := rec.Result().Cookies()
+	if len(cookies) != 3 {
+		t.Fatalf("expected 3 cookies (auth + 2 csrf), got %d", len(cookies))
+	}
+	values := map[string]string{}
+	for _, c := range cookies {
+		values[c.Name] = c.Value
+		if c.SameSite != http.SameSiteNoneMode {
+			t.Errorf("cookie %q SameSite = %v, want None", c.Name, c.SameSite)
+		}
+		if !c.Secure {
+			t.Errorf("cookie %q missing Secure flag; browsers reject SameSite=None without it", c.Name)
+		}
+	}
+	for _, header := range rec.Header().Values("Set-Cookie") {
+		if !strings.Contains(header, "SameSite=None") || !strings.Contains(header, "Secure") {
+			t.Errorf("Set-Cookie %q missing SameSite=None/Secure", header)
+		}
+	}
+
+	// CSRF validation is independent of SameSite and must still reject a
+	// missing or mismatched X-CSRF-Token header.
+	csrf := values[SessionCSRFCookieName]
+	if !ValidateCSRF(csrfRequest(t, token, csrf)) {
+		t.Error("valid CSRF token must still validate when COOKIE_SAMESITE=none")
+	}
+	reqNoHeader := httptest.NewRequest(http.MethodPost, "/api/issues", nil)
+	reqNoHeader.AddCookie(&http.Cookie{Name: AuthCookieName, Value: token})
+	if ValidateCSRF(reqNoHeader) {
+		t.Error("missing CSRF header must still be rejected when COOKIE_SAMESITE=none")
+	}
+	if ValidateCSRF(csrfRequest(t, token, "deadbeef.00")) {
+		t.Error("mismatched CSRF token must still be rejected when COOKIE_SAMESITE=none")
+	}
+}
+
+func TestClearAuthCookies_SameSiteNoneMatchesIssuedAttributes(t *testing.T) {
+	t.Setenv("FRONTEND_ORIGIN", "http://192.168.5.5:13000")
+	t.Setenv("COOKIE_SAMESITE", "none")
+
+	rec := httptest.NewRecorder()
+	ClearAuthCookies(rec)
+
+	cookies := rec.Result().Cookies()
+	if len(cookies) != 3 {
+		t.Fatalf("expected 3 cleared cookies, got %d", len(cookies))
+	}
+	for _, c := range cookies {
+		if c.SameSite != http.SameSiteNoneMode || !c.Secure {
+			t.Errorf("cleared cookie %q SameSite=%v Secure=%v, want None/true", c.Name, c.SameSite, c.Secure)
+		}
+		if c.MaxAge >= 0 {
+			t.Errorf("cleared cookie %q MaxAge = %d, want negative", c.Name, c.MaxAge)
 		}
 	}
 }

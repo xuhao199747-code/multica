@@ -191,8 +191,9 @@ existed are fixed without a backfill.
 | Variable | Description |
 |----------|-------------|
 | `COOKIE_DOMAIN` | Optional `Domain` attribute for session + CloudFront cookies. **Leave empty** for single-host deployments (localhost, LAN IP, or a single hostname). Only set it when the frontend and backend sit on different subdomains of one registered domain (e.g. `.example.com`). **Do not use an IP literal** — RFC 6265 forbids IP addresses in the cookie `Domain` attribute and browsers will drop such `Set-Cookie` headers. |
+| `COOKIE_SAMESITE` | SameSite mode for session, CSRF, and browser-written app cookies: `strict` (default), `lax`, or `none`. Set to `none` when embedding the web UI in a cross-site iframe so browsers accept the cookies; this forces `Secure` and requires an HTTPS origin. CSRF protection remains enforced through the signed `X-CSRF-Token` check — SameSite is not disabled as a security measure. |
 
-The `Secure` flag on session cookies is derived automatically from the scheme of `FRONTEND_ORIGIN`: HTTPS origins get `Secure` cookies; plain-HTTP origins (LAN / private-network self-host) get non-secure cookies so the browser can actually store them.
+The `Secure` flag on session cookies is derived automatically from the scheme of `FRONTEND_ORIGIN`: HTTPS origins get `Secure` cookies; plain-HTTP origins (LAN / private-network self-host) get non-secure cookies so the browser can actually store them. When `COOKIE_SAMESITE=none`, `Secure` is always forced on (browsers reject `SameSite=None` without it).
 
 If the frontend and backend are served from different hostnames, `COOKIE_DOMAIN` is **required**, not optional: the browser must be able to read the `multica_csrf` cookie from the page's own origin to send the `X-CSRF-Token` header, and without it every write request fails with `403 {"error":"CSRF validation failed"}`. Scope it to the narrowest parent domain that covers both hosts — it also shares the `multica_auth` session cookie with every host under that domain. See [Reverse Proxy](#reverse-proxy) for the full split-domain configuration and its trust requirements.
 

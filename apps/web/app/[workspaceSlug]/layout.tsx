@@ -6,6 +6,7 @@ import { useRouter, usePathname } from "next/navigation";
 import { WorkspaceSlugProvider, paths } from "@multica/core/paths";
 import { workspaceBySlugOptions } from "@multica/core/workspace";
 import { setCurrentWorkspace } from "@multica/core/platform";
+import { cookieAttributes } from "@multica/core/platform/cookie-attributes";
 import { useAuthStore } from "@multica/core/auth";
 import { NoAccessPage } from "@multica/views/workspace/no-access-page";
 import { AppShellSkeleton } from "@multica/views/layout";
@@ -66,8 +67,7 @@ export default function WorkspaceLayout({
   useEffect(() => {
     if (!workspace || typeof document === "undefined") return;
     const oneYear = 60 * 60 * 24 * 365;
-    const secure = location.protocol === "https:" ? "; Secure" : "";
-    document.cookie = `last_workspace_slug=${encodeURIComponent(workspaceSlug)}; path=/; max-age=${oneYear}; SameSite=Lax${secure}`;
+    document.cookie = `last_workspace_slug=${encodeURIComponent(workspaceSlug)}; path=/; max-age=${oneYear}; ${cookieAttributes({ secureOnHttps: true })}`;
   }, [workspace, workspaceSlug]);
 
   // Remember whether this slug has resolved before. Used below to avoid

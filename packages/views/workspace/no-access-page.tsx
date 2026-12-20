@@ -10,6 +10,7 @@ import {
 import { workspaceListOptions } from "@multica/core/workspace/queries";
 import { useNavigation } from "../navigation";
 import { useLogout } from "../auth";
+import { cookieAttributes } from "@multica/core/platform/cookie-attributes";
 import { DragStrip } from "../platform";
 import { useT } from "../i18n";
 
@@ -37,7 +38,7 @@ export function NoAccessPage() {
   // No-op outside the browser (desktop renderer also has document, harmless).
   useEffect(() => {
     if (typeof document === "undefined") return;
-    document.cookie = "last_workspace_slug=; path=/; max-age=0; SameSite=Lax";
+    document.cookie = `last_workspace_slug=; path=/; max-age=0; ${cookieAttributes()}`;
   }, []);
 
   // replace, not push: the failed `/<bad-slug>` URL must not stay in history,

@@ -13,6 +13,7 @@
 // backend returns an empty key and this module stays inert.
 
 import posthog from "posthog-js";
+import { cookieAttributes } from "../platform/cookie-attributes";
 import { redactExceptionProperties } from "./redact-exception";
 import { shouldDropException } from "./exception-dedupe";
 import { isBenignException } from "./benign-exceptions";
@@ -423,10 +424,11 @@ export function captureSignupSource(): void {
   // on the backend and the attribution would be worse than missing.
   if (payload.length > SIGNUP_SOURCE_MAX_LEN) return;
 
-  // 30-day expiry covers the typical signup consideration window. Lax is
-  // the right default — the cookie is only consumed by same-origin auth.
+  // 30-day expiry covers the typical signup consideration window. The
+  // attribute follows COOKIE_SAMESITE so embedded (cross-site) sessions keep
+  // the attribution cookie too.
   const maxAge = 60 * 60 * 24 * 30;
-  document.cookie = `${SIGNUP_SOURCE_COOKIE}=${encodeURIComponent(payload)}; path=/; max-age=${maxAge}; samesite=lax`;
+  document.cookie = `${SIGNUP_SOURCE_COOKIE}=${encodeURIComponent(payload)}; path=/; max-age=${maxAge}; ${cookieAttributes()}`;
 }
 
 function safeReferrerOrigin(referrer: string): string {

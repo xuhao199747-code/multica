@@ -5,6 +5,7 @@ import type { StorageAdapter } from "../types/storage";
 import type { Workspace } from "../types";
 import { workspaceKeys } from "../workspace/queries";
 import { defaultStorage } from "./storage";
+import { cookieAttributes } from "./cookie-attributes";
 import {
   clearAllWorkspaceStorage,
   clearWorkspaceStorage,
@@ -61,7 +62,7 @@ export function clearClientSessionData(
   // next user gets redirected by the proxy to the previous user's last
   // workspace, then bounced to NoAccessPage — confusing.
   if (typeof document !== "undefined") {
-    document.cookie = "last_workspace_slug=; path=/; max-age=0; SameSite=Lax";
+    document.cookie = `last_workspace_slug=; path=/; max-age=0; ${cookieAttributes()}`;
   }
 
   // Clear desktop tab state. Tab paths can contain workspace slugs and issue

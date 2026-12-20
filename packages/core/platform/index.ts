@@ -1,4 +1,11 @@
 export { CoreProvider } from "./core-provider";
+export {
+  configureCookieSameSite,
+  cookieAttributes,
+  getCookieSameSite,
+  resolveCookieSameSiteSetting,
+  type CookieSameSiteSetting,
+} from "./cookie-attributes";
 export type { CoreProviderProps, ClientIdentity } from "./types";
 export { AuthInitializer } from "./auth-initializer";
 export { defaultStorage } from "./storage";
