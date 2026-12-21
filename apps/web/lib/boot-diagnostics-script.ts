@@ -151,6 +151,24 @@ export function buildBootDiagnosticsScript(version: string): string {
   var pendingErrors = [];
   var flushListenerAdded = false;
 
+  // Chrome surfaces a ResizeObserver loop as a window "error" event even
+  // though the browser resumes delivery on the next frame. The analytics
+  // layer drops the same message as benign noise
+  // (packages/core/analytics/benign-exceptions.ts); startup diagnostics must
+  // not turn it into a blocking failure screen.
+  var BENIGN_ERROR_PATTERN = /ResizeObserver loop/i;
+
+  function isBenignErrorMessage(message) {
+    return BENIGN_ERROR_PATTERN.test(String(message || ""));
+  }
+
+  function clearBootErrorOverlay() {
+    try {
+      var existing = document.getElementById("multica-boot-error");
+      if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+    } catch (error) {}
+  }
+
   function ensureOverlay() {
     var id = "multica-boot-error";
     var existing = document.getElementById(id);
@@ -196,6 +214,10 @@ export function buildBootDiagnosticsScript(version: string): string {
   }
 
   function reportError(kind, detail) {
+    // The overlay is a startup-failure screen. Once the app tree has mounted
+    // (AppReadyGate sets __multicaAppReady and dispatches multica:app-ready),
+    // later transient errors are still beaconed but must not block the UI.
+    if (window.__multicaAppReady === true) return;
     if (!document.body) {
       pendingErrors.push([kind, detail]);
       if (!flushListenerAdded) {
@@ -215,6 +237,11 @@ export function buildBootDiagnosticsScript(version: string): string {
 
   document.addEventListener("DOMContentLoaded", function () {
     window.__multicaBootReport("dom_content_loaded", { readyState: document.readyState });
+  });
+
+  window.addEventListener("multica:app-ready", function () {
+    pendingErrors = [];
+    clearBootErrorOverlay();
   });
 
   window.addEventListener(
@@ -258,6 +285,7 @@ export function buildBootDiagnosticsScript(version: string): string {
         event.error && (event.error.stack || event.error.message)
           ? event.error.stack || event.error.message
           : String(event.message || event.error);
+      if (isBenignErrorMessage(message)) return;
       if (/minified react error #(418|423|425)|hydration failed|hydrating/i.test(message)) {
         window.__multicaBootReport("hydration_error", {
           message: truncate(message, 1600),
@@ -284,6 +312,7 @@ export function buildBootDiagnosticsScript(version: string): string {
       reason && (reason.stack || reason.message)
         ? reason.stack || reason.message
         : String(reason);
+    if (isBenignErrorMessage(message)) return;
     reportError("Unhandled rejection", message);
     window.__multicaBootReport("unhandled_rejection", {
       message: truncate(message, 1600),
