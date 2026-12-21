@@ -150,7 +150,10 @@ func (h *Handler) handleRoomTaskCompletionFallback(ctx context.Context, room db.
 	}
 }
 
-var roomHelpCompletionRe = regexp.MustCompile(`已经|现已|刚才|刚刚|之前|上次|曾经|处理完|弄完|做完|写完|可以了|没问题了|改了|改好|修好|弄好|搞定|好了|恢复正常|已(?:修复|解决|处理|改|完成|恢复|正常|知悉|同步|验证|通过|修改|排查|确认)|(?:修复|解决|处理|恢复|完成)了`)
+// roomHelpCompletionRe matches completed-result wording. Bare time/context
+// words such as "已经" or "之前" are intentionally excluded so problem context
+// like "已经卡住了，你帮忙看一下" is still treated as a request.
+var roomHelpCompletionRe = regexp.MustCompile(`改好|修好|弄好|做好|写完|弄完|做完|改完|修完|处理完|完成|可以了|没问题了|搞定|好了|恢复正常|已(?:经)?(?:修复|解决|处理|改|完成|恢复|正常|知悉|同步|验证|通过|修改|排查|确认)|(?:修复|解决|处理|恢复|完成)了|改了`)
 
 var roomHelpRequestPatterns = []*regexp.Regexp{
 	// Explicit polite/request framing before a help action. A follow-up check
@@ -196,6 +199,12 @@ var roomHelpRequestPatterns = []*regexp.Regexp{
 // reports and must not promote a standby on their own.
 func roomReplyHasExplicitHelpRequest(content string) bool {
 	text := strings.ToLower(content)
+	// A reply carrying completed-result wording is a normal completion report
+	// rather than a request for help, regardless of which clause the wording
+	// appears in ("改好了，你看一下。", "帮忙看下日志发现是超时，已经修复。").
+	if roomHelpCompletionRe.MatchString(text) {
+		return false
+	}
 	for _, re := range roomHelpRequestPatterns {
 		for _, loc := range re.FindAllStringIndex(text, -1) {
 			if roomReplyHelpMatchAllowed(text, loc[0], loc[1]) {
@@ -276,14 +285,6 @@ func roomReplyHelpMatchAllowed(text string, start, end int) bool {
 	// Reject declarative/relative/completed continuations right after the match
 	// in the same clause: "你接手前…", "帮我改的那个…", "帮忙处理好了…",
 	// "让后端帮忙查了一下…", "需要帮忙的事项…".
-	// A completion report after the candidate phrase means the reply reports
-	// finished work rather than asking for help ("你处理这个问题很快，已经好了。",
-	// "帮忙看下日志发现是超时，已经修复。"). Markers before the match are kept as
-	// problem context so "已经卡住了，你帮忙看一下" still promotes.
-	if roomHelpCompletionRe.MatchString(text[end:]) {
-		return false
-	}
-
 	remainder := strings.TrimSpace(text[end:clauseEnd])
 	if remainder != "" {
 		if strings.ContainsAny(remainder, "了过") {

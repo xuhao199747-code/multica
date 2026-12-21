@@ -46,6 +46,14 @@ func TestChatRoomDB_Dawe116_AcceptanceRepliesDoNotPromoteStandby(t *testing.T) {
 			name:  "completion no-problem asking user to check effect",
 			reply: "没问题了，你帮忙看看效果。",
 		},
+		{
+			name:  "fixed then ask to look",
+			reply: "改好了，你看一下。",
+		},
+		{
+			name:  "repaired then ask for help to look",
+			reply: "修好了，你帮忙看一下。",
+		},
 	}
 
 	for _, tc := range replies {

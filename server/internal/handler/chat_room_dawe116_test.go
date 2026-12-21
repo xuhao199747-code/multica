@@ -64,6 +64,79 @@ func TestRoomReplyRequestsHelpDawe116AcceptanceRequestsAndObjects(t *testing.T) 
 			content: "帮忙看下日志发现是超时。",
 			want:    false,
 		},
+		// A completed-result clause before the request is still a completion
+		// report asking the user to review, not a request to a standby.
+		{
+			name:    "fixed then ask to look",
+			content: "改好了，你看一下。",
+			want:    false,
+		},
+		{
+			name:    "repaired then ask for help to look",
+			content: "修好了，你帮忙看一下。",
+			want:    false,
+		},
+		{
+			name:    "already handled then ask for help to look",
+			content: "已处理完，你帮忙看一下。",
+			want:    false,
+		},
+		{
+			name:    "already fixed then ask to look",
+			content: "已经改好了，你看一下。",
+			want:    false,
+		},
+		{
+			name:    "all fixed then ask to look at the issue",
+			content: "都改好了，你看一下这个问题。",
+			want:    false,
+		},
+		{
+			name:    "finished then ask to look",
+			content: "弄完了，你看一下。",
+			want:    false,
+		},
+		{
+			name:    "ready then ask to look",
+			content: "可以了，你看一下。",
+			want:    false,
+		},
+		{
+			name:    "recovered then ask to look",
+			content: "已经恢复了，你看一下。",
+			want:    false,
+		},
+		{
+			name:    "issue resolved then ask for help to look",
+			content: "问题解决了，你帮忙看一下。",
+			want:    false,
+		},
+		{
+			name:    "fixed then politely ask to look",
+			content: "改好了，请你看一下。",
+			want:    false,
+		},
+		{
+			name:    "fixed then politely ask for help to look",
+			content: "改好了，请帮忙看一下。",
+			want:    false,
+		},
+		{
+			name:    "fixed then ask with trouble for help to look",
+			content: "改好了，麻烦你帮忙看一下。",
+			want:    false,
+		},
+		// Symptom context after a request is not a completion result.
+		{
+			name:    "request followed by stuck symptom",
+			content: "你帮忙看一下，已经卡住了",
+			want:    true,
+		},
+		{
+			name:    "request followed by reproduced symptom",
+			content: "你帮忙看一下，这个问题已经复现了",
+			want:    true,
+		},
 		// Problem context before a genuine request must not suppress it.
 		{
 			name:    "already stuck context before request",
