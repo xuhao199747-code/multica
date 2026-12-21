@@ -163,19 +163,21 @@ func (h *Handler) handleRoomTaskCompletionFallback(ctx context.Context, room db.
 // verbs (看一下 / 看看 / 确认 / 检查 / 验收 / 效果) never count.
 var roomHelpRequestPatterns = []*regexp.Regexp{
 	// Polite/request framing followed by a strong handoff action:
-	// "请接手处理" / "麻烦你接手一下" / "麻烦你支援一下".
-	regexp.MustCompile(`(?:^|[，,。；;！!？?\s])(?:请|麻烦|烦请|拜托|求你|劳驾)[^。！？!?\n，,]{0,8}?(?:来|去)?(?:帮忙)?(?:接手|接一下|接过来|兜底|支援|顶一下|来处理|来解决|帮忙处理|帮忙解决|处理一下|处理下)`),
+	// "请接手处理" / "麻烦你接手一下" / "麻烦你支援一下" / "请帮忙解决一下".
+	regexp.MustCompile(`(?:^|[，,。；;！!？?\s])(?:请|麻烦|烦请|拜托|求你|劳驾)[^。！？!?\n，,]{0,8}?(?:来|去)?(?:帮忙)?(?:接手|接一下|接过来|兜底|支援|顶一下|来处理|来解决|解决|帮忙处理|帮忙解决|处理一下|处理下)`),
 	// Explicit need directed at a strong handoff action:
-	// "需要你帮忙接手处理" / "这边需要 @备选 接手处理".
-	regexp.MustCompile(`(?:需要|急需)[^。！？!?\n，,]{0,24}?(?:接手|接一下|接过来|兜底|支援|顶一下|来处理|来解决|帮忙处理|帮忙解决)`),
+	// "需要你帮忙接手处理" / "这边需要 @备选 接手处理" / "这个问题需要你解决一下".
+	regexp.MustCompile(`(?:需要|急需)[^。！？!?\n，,]{0,24}?(?:接手|接一下|接过来|兜底|支援|顶一下|来处理|来解决|解决|帮忙处理|帮忙解决)`),
 	// Second-person imperative with a strong handoff action:
-	// "你来接手" / "你来接手吧" / "你帮忙接手处理".
-	regexp.MustCompile(`(?:^|[，,。；;！!？?\s])(?:这个|那个|这|那|部分)?(?:你|您)(?:来|先|快|快来|赶紧|直接)?(?:帮忙)?(?:接手|接一下|接过来|兜底|支援|顶一下|来处理|来解决)`),
+	// "你来接手" / "你来接手吧" / "你帮忙接手处理" / "你来解决一下这个问题".
+	regexp.MustCompile(`(?:^|[，,。；;！!？?\s])(?:这个|那个|这|那|部分)?(?:你|您)(?:来|先|快|快来|赶紧|直接)?(?:帮忙)?(?:接手|接一下|接过来|兜底|支援|顶一下|来处理|来解决|解决)`),
 	// Question-form strong handoff request: "这个问题你能接手吗？"
-	regexp.MustCompile(`(?:你|您)(?:能|能不能|能否|可以|可不可以|愿意)[^。！？!?\n]{0,12}?(?:接手|接一下|接过来|兜底|支援|顶一下|帮忙处理|帮忙解决|来处理|来解决)[^。！？!?\n]{0,6}[吗？?]`),
-	// Third-party directive to a strong handoff action:
+	regexp.MustCompile(`(?:你|您)(?:能|能不能|能否|可以|可不可以|愿意)[^。！？!?\n]{0,12}?(?:接手|接一下|接过来|兜底|支援|顶一下|帮忙处理|帮忙解决|来处理|来解决|解决)[^。！？!?\n]{0,6}[吗？?]`),
+	// Third-party directive to a strong handoff action. The target span
+	// excludes first-person pronouns (我/咱) so normal completion replies like
+	// "让我来处理吧" or "让我们来处理这个问题" never promote a standby:
 	// "让后端来接手这个问题" / "让后端处理一下这个问题" / "叫研发接手处理一下".
-	regexp.MustCompile(`(?:^|[，,。；;！!？?\s])(?:让|叫|找)[^。！？!?\n，,]{0,12}?(?:来|去)?(?:接手|接一下|接过来|兜底|支援|顶一下|来处理|来解决|帮忙处理|帮忙解决|处理一下|处理下)`),
+	regexp.MustCompile(`(?:^|[，,。；;！!？?\s])(?:让|叫|找)[^。！？!?\n，,我咱]{0,12}?(?:来|去)?(?:接手|接一下|接过来|兜底|支援|顶一下|来处理|来解决|解决|帮忙处理|帮忙解决|处理一下|处理下)`),
 }
 
 // roomReplyHasExplicitHelpRequest reports whether the reply contains an
@@ -236,7 +238,7 @@ func roomReplyHelpMatchAllowed(text string, start, end int) bool {
 	for _, marker := range []string{
 		"已经", "现已", "已", "刚才", "刚刚", "之前", "上次", "曾经",
 		"完成", "搞定", "好了", "修好", "改好", "弄好", "做好",
-		"修复", "解决", "恢复", "通过", "成功", "正常", "可以了", "没问题",
+		"通过", "成功", "正常", "可以了", "没问题",
 		"了", "过", "完",
 	} {
 		if strings.Contains(clause, marker) {

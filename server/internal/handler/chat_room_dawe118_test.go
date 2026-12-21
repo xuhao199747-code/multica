@@ -252,6 +252,63 @@ func TestRoomReplyRequestsHelpDawe118ExplicitSignalsOnly(t *testing.T) {
 			content: "测试已经通过了，但上线前还是有点担心，你帮忙看一下",
 			want:    false,
 		},
+		// 完成态词表不得拦截强移交动词本身（解决/修复/恢复）。
+		{
+			name:    "please help solve this issue",
+			content: "请帮忙解决一下这个问题",
+			want:    true,
+		},
+		{
+			name:    "polite help solve this issue",
+			content: "麻烦你帮忙解决一下这个问题",
+			want:    true,
+		},
+		{
+			name:    "you come solve this issue",
+			content: "你来解决一下这个问题",
+			want:    true,
+		},
+		{
+			name:    "let backend solve this issue",
+			content: "让后端来解决这个问题",
+			want:    true,
+		},
+		{
+			name:    "this issue needs you to solve",
+			content: "这个问题需要你解决一下",
+			want:    true,
+		},
+		{
+			name:    "polite takeover to fix this error",
+			content: "麻烦你接手修复这个报错",
+			want:    true,
+		},
+		// 第三方指令排除第一人称：正常完成回复不得误提升。
+		{
+			name:    "let me handle it",
+			content: "让我来处理吧",
+			want:    false,
+		},
+		{
+			name:    "let me take over",
+			content: "让我来接手吧",
+			want:    false,
+		},
+		{
+			name:    "let us handle this issue",
+			content: "让我们来处理这个问题",
+			want:    false,
+		},
+		{
+			name:    "ask me to take over",
+			content: "叫我来接手",
+			want:    false,
+		},
+		{
+			name:    "find us to handle",
+			content: "找我们来处理",
+			want:    false,
+		},
 		// 否定/声明式强动词仍不得提升。
 		{
 			name:    "negated takeover request",

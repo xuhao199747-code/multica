@@ -51,6 +51,10 @@ func TestChatRoomDB_Dawe118_DeliveryRepliesDoNotPromoteStandby(t *testing.T) {
 			name:  "just verified and ask user to look",
 			reply: "刚验证完，你看一下。",
 		},
+		{
+			name:  "first person let me handle it",
+			reply: "让我来处理吧。",
+		},
 	}
 
 	for _, tc := range replies {
@@ -106,6 +110,14 @@ func TestChatRoomDB_Dawe118_StrongHelpRequestPromotesStandby(t *testing.T) {
 		{
 			name:  "explicit polite takeover",
 			reply: "麻烦你接手一下",
+		},
+		{
+			name:  "explicit help solve",
+			reply: "请帮忙解决一下这个问题",
+		},
+		{
+			name:  "third party solve",
+			reply: "让后端来解决这个问题",
 		},
 	}
 
