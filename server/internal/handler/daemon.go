@@ -5325,6 +5325,9 @@ func (h *Handler) StartTask(w http.ResponseWriter, r *http.Request) {
 	}
 
 	slog.Info("task started", "task_id", taskID, "agent_id", uuidToString(task.AgentID))
+	if terr := h.Queries.TouchChatRoomTaskActivity(r.Context(), task.ID); terr != nil {
+		slog.Warn("touch chat room task activity failed", "task_id", taskID, "error", terr)
+	}
 	resp := taskToResponse(*task, workspaceID)
 	var result struct {
 		ProcessCleanupCapability string `json:"process_cleanup_capability"`
@@ -5415,6 +5418,12 @@ func (h *Handler) ReportTaskProgress(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// A progress callback is live evidence that a running room task is still
+	// moving. Refresh its activity timestamp before the sweeper can mistake a
+	// long-running task for a stuck one.
+	if terr := h.Queries.TouchChatRoomTaskActivity(r.Context(), task.ID); terr != nil {
+		slog.Warn("touch chat room task activity failed", "task_id", taskID, "error", terr)
+	}
 	h.TaskService.ReportProgress(r.Context(), taskID, workspaceID, req.Summary, req.Step, req.Total)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
@@ -6516,6 +6525,14 @@ func (h *Handler) ReportTaskMessages(w http.ResponseWriter, r *http.Request) {
 		slog.Error("failed to create task messages", "task_id", taskID, "count", n, "error", err)
 		writeError(w, http.StatusInternalServerError, "failed to persist task message")
 		return
+	}
+	// Group chat room tasks stream their tool/thinking/text output through
+	// this endpoint. Every persisted batch is live progress, so refresh the
+	// room task's activity timestamp for the idle-timeout sweeper.
+	if scope.ChatRoomID != "" {
+		if terr := h.Queries.TouchChatRoomTaskActivity(r.Context(), task.ID); terr != nil {
+			slog.Warn("touch chat room task activity failed", "task_id", taskID, "error", terr)
+		}
 	}
 
 	if workspaceID != "" {

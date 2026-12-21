@@ -793,7 +793,14 @@ func main() {
 	// work, so there is no separate queue TTL to tune: a busy runtime keeps its
 	// backlog, and a departed one retires everything it owned at once.
 	go h.RunQoderConnections(sweepCtx, pool, "http://localhost:"+port)
-	chatRoomTaskTimeout := envDuration("MULTICA_CHAT_ROOM_TASK_TIMEOUT", handler.DefaultChatRoomTaskTimeout)
+	// The room sweeper timeout is an inactivity budget (no state change,
+	// progress callback, or streamed message), not a total-runtime cap.
+	// MULTICA_CHAT_ROOM_TASK_IDLE_TIMEOUT is the explicit name; the older
+	// MULTICA_CHAT_ROOM_TASK_TIMEOUT stays accepted for existing deployments.
+	chatRoomTaskTimeout := envDuration(
+		"MULTICA_CHAT_ROOM_TASK_IDLE_TIMEOUT",
+		envDuration("MULTICA_CHAT_ROOM_TASK_TIMEOUT", handler.DefaultChatRoomTaskTimeout),
+	)
 	if chatRoomTaskTimeout <= 0 {
 		chatRoomTaskTimeout = handler.DefaultChatRoomTaskTimeout
 	}

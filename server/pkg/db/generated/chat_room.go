@@ -816,23 +816,81 @@ func (q *Queries) UpdateChatRoomTaskMetadata(ctx context.Context, id pgtype.UUID
 	return err
 }
 
-// ListStaleChatRoomTasks returns active room tasks older than the timeout for
-// their kind. Hidden maintenance tasks use a much shorter cutoff than visible
-// user tasks so a stuck background task cannot occupy a runtime for long.
-func (q *Queries) ListStaleChatRoomTasks(ctx context.Context, internalBefore, routeBefore, visibleBefore time.Time, limit int) ([]ChatRoomTask, error) {
+// ChatRoomTaskWithActivity is a room task paired with the last real activity
+// timestamp observed for its backing agent task.
+type ChatRoomTaskWithActivity struct {
+	ChatRoomTask
+	LastActivityAt time.Time
+}
+
+// chatRoomTaskActivitySQL is the single source of truth for "when did this
+// room task last show real activity". updated_at is refreshed by state changes
+// and by progress/message heartbeats; the correlated fallbacks make deploys
+// safe for tasks whose agent already streamed messages before the heartbeat
+// writes existed.
+const chatRoomTaskActivitySQL = `GREATEST(
+		chat_room_task.updated_at,
+		COALESCE((SELECT atq.started_at FROM agent_task_queue atq WHERE atq.id = chat_room_task.agent_task_id), chat_room_task.updated_at),
+		COALESCE((SELECT max(tm.created_at) FROM task_message tm WHERE tm.task_id = chat_room_task.agent_task_id), chat_room_task.updated_at)
+	)`
+
+func scanChatRoomTaskWithActivity(row pgx.Row) (ChatRoomTaskWithActivity, error) {
+	var t ChatRoomTaskWithActivity
+	err := row.Scan(
+		&t.ID, &t.RoomID, &t.RootTaskID, &t.ParentTaskID, &t.OwnerAgentID, &t.AgentTaskID,
+		&t.Kind, &t.State, &t.Instruction, &t.ExpectedResult, &t.TriggerMessageID,
+		&t.ReplyToMessageID, &t.RequestedByType, &t.RequestedByID, &t.AssignmentCount,
+		&t.ReplyCount, &t.ResultMessageID, &t.PauseReason, &t.ResultNotified, &t.Metadata,
+		&t.CreatedAt, &t.UpdatedAt, &t.CompletedAt, &t.LastActivityAt,
+	)
+	return t, err
+}
+
+// TouchChatRoomTaskActivity refreshes the activity timestamp for an active
+// room task backed by the given agent task. Progress callbacks and streamed
+// agent messages call this so a long task that keeps producing output is never
+// mistaken for a stuck one, while a truly idle task still ages out.
+func (q *Queries) TouchChatRoomTaskActivity(ctx context.Context, agentTaskID pgtype.UUID) error {
+	if !agentTaskID.Valid {
+		return nil
+	}
+	_, err := q.db.Exec(ctx, `
+		UPDATE chat_room_task
+		SET updated_at = now()
+		WHERE agent_task_id = $1 AND state IN ('queued', 'running')`, agentTaskID)
+	return err
+}
+
+// ListStaleChatRoomTasks returns active room tasks whose last real activity is
+// older than the cutoff for their kind. Hidden maintenance tasks use a much
+// shorter cutoff than visible user tasks so a stuck background task cannot
+// occupy a runtime for long. Visible tasks may be listed before their final
+// cutoff (the warning lead window); callers compare LastActivityAt to decide
+// whether to warn or fail them.
+func (q *Queries) ListStaleChatRoomTasks(ctx context.Context, internalBefore, routeBefore, visibleBefore time.Time, limit int) ([]ChatRoomTaskWithActivity, error) {
 	rows, err := q.db.Query(ctx, `
-		SELECT `+chatRoomTaskColumns+` FROM chat_room_task
+		SELECT `+chatRoomTaskColumns+`, `+chatRoomTaskActivitySQL+`
+		FROM chat_room_task
 		WHERE state IN ('queued', 'running')
 		  AND (
-		    (kind IN ('memory_review', 'room_summary') AND updated_at < $1)
+		    (kind IN ('memory_review', 'room_summary') AND `+chatRoomTaskActivitySQL+` < $1)
 		    OR (kind = 'route' AND created_at < $2)
-		    OR (kind NOT IN ('memory_review', 'room_summary', 'route') AND updated_at < $3)
+		    OR (kind NOT IN ('memory_review', 'room_summary', 'route') AND `+chatRoomTaskActivitySQL+` < $3)
 		  )
-		ORDER BY updated_at ASC LIMIT $4`, internalBefore, routeBefore, visibleBefore, limit)
+		ORDER BY `+chatRoomTaskActivitySQL+` ASC LIMIT $4`, internalBefore, routeBefore, visibleBefore, limit)
 	if err != nil {
 		return nil, err
 	}
-	return scanChatRoomTasks(rows)
+	defer rows.Close()
+	var out []ChatRoomTaskWithActivity
+	for rows.Next() {
+		t, err := scanChatRoomTaskWithActivity(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
 }
 
 // FailStaleChatRoomTask atomically moves a room task to failed only when it
@@ -842,7 +900,7 @@ func (q *Queries) FailStaleChatRoomTask(ctx context.Context, id pgtype.UUID, sta
 		UPDATE chat_room_task
 		SET state = 'failed', completed_at = now(), updated_at = now()
 		WHERE id = $1 AND state IN ('queued', 'running')
-		  AND ((kind = 'route' AND created_at < $2) OR (kind <> 'route' AND updated_at < $2))
+		  AND ((kind = 'route' AND created_at < $2) OR (kind <> 'route' AND `+chatRoomTaskActivitySQL+` < $2))
 		RETURNING `+chatRoomTaskColumns, id, staleBefore))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ChatRoomTask{}, false, nil

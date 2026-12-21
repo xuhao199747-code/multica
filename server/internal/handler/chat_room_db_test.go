@@ -1284,6 +1284,14 @@ func TestChatRoomDB_StaleRoomTaskAutoFailsWithNotice(t *testing.T) {
 	if _, err := testPool.Exec(ctx, `UPDATE chat_room_task SET updated_at = now() - interval '30 minutes' WHERE id = $1`, tasks[0].ID); err != nil {
 		t.Fatalf("make room task stale: %v", err)
 	}
+	if _, err := testPool.Exec(ctx, `
+		UPDATE agent_task_queue
+		SET started_at = now() - interval '30 minutes',
+		    dispatched_at = now() - interval '30 minutes',
+		    created_at = now() - interval '30 minutes'
+		WHERE id = $1`, claim.ID); err != nil {
+		t.Fatalf("age agent task: %v", err)
+	}
 	if changed := testHandler.SweepStaleChatRoomTasks(ctx, 15*time.Minute, 100); changed < 1 {
 		t.Fatalf("stale sweep changed = %d, want >= 1", changed)
 	}
@@ -1300,12 +1308,21 @@ func TestChatRoomDB_StaleRoomTaskAutoFailsWithNotice(t *testing.T) {
 	}
 	foundNotice := false
 	for _, m := range roomMessages(t, fx.RoomID) {
-		if m.SenderType == "system" && strings.Contains(m.Content, "长时间无响应") {
+		if m.SenderType != "system" {
+			continue
+		}
+		if strings.Contains(m.Content, "没有新的进度更新") {
 			foundNotice = true
+		}
+		if strings.Contains(m.Content, "长时间无响应") || strings.Contains(m.Content, "检查该 Agent 所在电脑上的 Multica") {
+			t.Fatalf("idle timeout notice still uses misleading wording: %q", m.Content)
 		}
 	}
 	if !foundNotice {
-		t.Fatalf("stale sweep did not post a clear system notice: %+v", roomMessages(t, fx.RoomID))
+		t.Fatalf("stale sweep did not post an accurate timeout notice: %+v", roomMessages(t, fx.RoomID))
+	}
+	if got := roomTaskMetadataString(roomTask.Metadata, "timeout_reason"); got != "idle_timeout" {
+		t.Fatalf("timeout_reason metadata = %q, want idle_timeout", got)
 	}
 	detail := getChatRoomDetail(t, fx.RoomID)
 	if detail.ActiveTasks != 0 {
