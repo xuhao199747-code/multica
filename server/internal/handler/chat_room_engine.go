@@ -150,9 +150,55 @@ func (h *Handler) createAndEnqueueRoomRootTask(
 	return h.enqueueRoomTask(ctx, room, rt)
 }
 
+// errRoomReplyTargetOffline marks a visible room reply whose target runtime
+// advertises chat-room-reply-lane-v1 but is currently offline. The check lives
+// in enqueueRoomTask so every enqueue path (user routing, leader @mentions,
+// AgentRoomAssign/Reply, reassign, approvals) gets the same guard.
+var errRoomReplyTargetOffline = errors.New("room reply target runtime is offline")
+
+// roomEnqueueFailureLabel formats a failed target for the visible system
+// notice. Offline reply-lane targets get the explicit reason; other failures
+// keep the member name (the caller's notice already says delivery failed).
+func roomEnqueueFailureLabel(name string, err error) string {
+	if errors.Is(err, errRoomReplyTargetOffline) {
+		return fmt.Sprintf("%s（离线）", name)
+	}
+	return name
+}
+
+// postRoomEnqueueFailures writes ONE visible system notice for one or more
+// failed room-task targets and refreshes the room list. Callers aggregate
+// labels before calling so multi-target sends never duplicate the notice.
+func (h *Handler) postRoomEnqueueFailures(ctx context.Context, room db.ChatRoom, labels []string) {
+	if len(labels) == 0 {
+		return
+	}
+	h.postRoomSystemMessage(ctx, room, fmt.Sprintf("这条消息暂时没能交给：%s。请稍后再试或 @ 其他成员。", strings.Join(labels, "、")))
+	h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
+		"room_id": uuidToString(room.ID),
+	})
+}
+
 func (h *Handler) enqueueRoomTask(ctx context.Context, room db.ChatRoom, rt db.ChatRoomTask) (db.ChatRoomTask, error) {
 	if rt.State == "cancelled" || rt.State == "paused" {
 		return rt, fmt.Errorf("room task is %s", rt.State)
+	}
+	// DAWE-100 review fix: central offline guard for the reserved reply lane.
+	// Legacy runtimes (no lane capability) keep their old queue + wait-reason
+	// path. A new-lane reply must never be enqueued against an offline runtime
+	// where it would sit queued and show an endless "正在输入…".
+	if !service.IsInternalChatRoomKind(rt.Kind) {
+		if runtime, rerr := h.roomMemberRuntime(ctx, rt.OwnerAgentID); rerr == nil &&
+			service.RuntimeSupportsChatRoomReplyLane(runtime.Metadata) && runtime.Status != "online" {
+			updated, uerr := h.Queries.UpdateChatRoomTaskState(ctx, rt.ID, "failed", pgtype.UUID{}, pgtype.UUID{})
+			h.publishChatRoom(protocol.EventChatRoomUpdated, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
+				"room_id": uuidToString(room.ID),
+			})
+			if uerr == nil {
+				return updated, errRoomReplyTargetOffline
+			}
+			return rt, errRoomReplyTargetOffline
+		}
 	}
 	task, err := h.TaskService.EnqueueChatRoomTask(ctx, room, rt, room.CreatorID)
 	if err != nil {
@@ -603,6 +649,11 @@ func (h *Handler) ReassignChatRoomTask(w http.ResponseWriter, r *http.Request) {
 	}
 	enqueued, err := h.enqueueRoomTask(r.Context(), room, newTask)
 	if err != nil {
+		name := "该成员"
+		if agent, aerr := h.Queries.GetAgent(r.Context(), targetID); aerr == nil && agent.Name != "" {
+			name = agent.Name
+		}
+		h.postRoomEnqueueFailures(r.Context(), room, []string{roomEnqueueFailureLabel(name, err)})
 		writeError(w, http.StatusConflict, "failed to enqueue reassigned task: "+err.Error())
 		return
 	}
@@ -710,6 +761,11 @@ func (h *Handler) resolveChatRoomApproval(w http.ResponseWriter, r *http.Request
 						rt.State = "queued"
 						if _, eerr := h.enqueueRoomTask(r.Context(), room, rt); eerr != nil {
 							slog.Warn("chat room: enqueue approved task failed", "room_id", uuidToString(room.ID), "error", eerr)
+							name := "该成员"
+							if agent, aerr := h.Queries.GetAgent(r.Context(), rt.OwnerAgentID); aerr == nil && agent.Name != "" {
+								name = agent.Name
+							}
+							h.postRoomEnqueueFailures(r.Context(), room, []string{roomEnqueueFailureLabel(name, eerr)})
 						}
 					}
 				}
@@ -1703,6 +1759,7 @@ func (h *Handler) AgentRoomAssign(w http.ResponseWriter, r *http.Request) {
 	}
 	enqueued, err := h.enqueueRoomTask(r.Context(), scope.Room, rt)
 	if err != nil {
+		h.postRoomEnqueueFailures(r.Context(), scope.Room, []string{roomEnqueueFailureLabel(targetAgent.Name, err)})
 		writeError(w, http.StatusConflict, "failed to enqueue assignment: "+err.Error())
 		return
 	}
@@ -1791,6 +1848,7 @@ func (h *Handler) AgentRoomReply(w http.ResponseWriter, r *http.Request) {
 	}
 	enqueued, err := h.enqueueRoomTask(r.Context(), scope.Room, rt)
 	if err != nil {
+		h.postRoomEnqueueFailures(r.Context(), scope.Room, []string{roomEnqueueFailureLabel(targetAgent.Name, err)})
 		writeError(w, http.StatusConflict, "failed to enqueue reply task: "+err.Error())
 		return
 	}

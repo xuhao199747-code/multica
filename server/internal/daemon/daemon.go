@@ -5953,7 +5953,10 @@ func (d *Daemon) pollLoop(ctx context.Context, taskWakeups <-chan taskWakeup) er
 	// DAWE-100: visible group-chat replies get their own reserved local slot
 	// pool and poller, so saturating the ordinary slots with long in_place or
 	// issue tasks never prevents the daemon from claiming a room reply.
-	roomSem := newTaskSlotSemaphore(chatRoomReplyLaneLocalSlots)
+	// DAWE-100 review fix: the room pool has its own capacity, but the
+	// anonymous MULTICA_TASK_SLOT indices exposed to tasks must stay globally
+	// unique across both pools. Allocate room slots after the ordinary range.
+	roomSem := newTaskSlotSemaphoreRange(d.cfg.MaxConcurrentTasks, chatRoomReplyLaneLocalSlots)
 	var taskWG sync.WaitGroup // tracks in-flight handleTask goroutines
 
 	runtimeSetCh, unsub := d.runtimeSet.Subscribe()
@@ -6237,8 +6240,21 @@ func (d *Daemon) runRoomReplyPoller(pollerCtx, parentCtx context.Context, sem ch
 			continue
 		}
 		slots := append([]int{slot}, drainAvailableSlots(sem, chatRoomReplyLaneLocalSlots-1)...)
+		// DAWE-100 review fix: participate in the same auto-update / server-update
+		// claim barrier as the ordinary poller. tryEnterClaim() must be paired
+		// with exitClaim() on every exit path; once a claimed task is handed to
+		// startClaimedTask, activeTasks is incremented before exitClaim so
+		// trySetClaimBarrier cannot mistake the daemon for idle.
+		if !d.tryEnterClaim() {
+			releaseSlots(slots)
+			if err := sleepWithContextOrWakeup(pollerCtx, d.roomReplyPollInterval(), wakeup); err != nil {
+				return
+			}
+			continue
+		}
 		claimResult, err := d.claimRoomReplyTasks(pollerCtx, d.cfg.DaemonID, runtimeIDs, len(slots))
 		if err != nil {
+			d.exitClaim()
 			releaseSlots(slots)
 			if pollerCtx.Err() != nil {
 				return
@@ -6257,6 +6273,7 @@ func (d *Daemon) runRoomReplyPoller(pollerCtx, parentCtx context.Context, sem ch
 			d.startClaimedTask(parentCtx, *claimResult.Tasks[i], slots[i], sem, wakeup, taskWG)
 			dispatched++
 		}
+		d.exitClaim()
 		if dispatched < len(slots) {
 			releaseSlots(slots[dispatched:])
 		}
@@ -6516,9 +6533,20 @@ func waitForTaskSlot(ctx context.Context, sem chan int, wakeup <-chan struct{}, 
 // slot indices [0, n). Receive to acquire a slot, send the same slot back to
 // release. Used by pollLoop to expose MULTICA_TASK_SLOT to spawned tasks.
 func newTaskSlotSemaphore(maxConcurrentTasks int) chan int {
-	sem := make(chan int, maxConcurrentTasks)
-	for i := 0; i < maxConcurrentTasks; i++ {
-		sem <- i
+	return newTaskSlotSemaphoreRange(0, maxConcurrentTasks)
+}
+
+// newTaskSlotSemaphoreRange returns a buffered channel pre-populated with
+// stable slot indices [start, start+count). Separate execution pools (for
+// example the DAWE-100 room_reply pool) pass a disjoint start offset so the
+// externally visible MULTICA_TASK_SLOT value is unique daemon-wide.
+func newTaskSlotSemaphoreRange(start, count int) chan int {
+	if count < 0 {
+		count = 0
+	}
+	sem := make(chan int, count)
+	for i := 0; i < count; i++ {
+		sem <- start + i
 	}
 	return sem
 }
