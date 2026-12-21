@@ -150,11 +150,6 @@ func (h *Handler) handleRoomTaskCompletionFallback(ctx context.Context, room db.
 	}
 }
 
-// roomHelpCompletionRe matches completed-result wording. Bare time/context
-// words such as "已经" or "之前" are intentionally excluded so problem context
-// like "已经卡住了，你帮忙看一下" is still treated as a request.
-var roomHelpCompletionRe = regexp.MustCompile(`改好|修好|弄好|做好|写完|弄完|做完|改完|修完|处理完|完成|可以了|没问题了|搞定|好了|恢复正常|已(?:经)?(?:修复|解决|处理|改|完成|恢复|正常|知悉|同步|验证|通过|修改|排查|确认)|(?:修复|解决|处理|恢复|完成)了|改了`)
-
 var roomHelpRequestPatterns = []*regexp.Regexp{
 	// Explicit polite/request framing before a help action. A follow-up check
 	// still rejects relative clauses such as "帮我改的那个缓存问题…".
@@ -168,11 +163,11 @@ var roomHelpRequestPatterns = []*regexp.Regexp{
 	// "你帮忙处理一下这个报错". A bare "你帮忙" is not enough ("你帮忙不少").
 	// "确认" is intentionally not an action here: "你帮忙确认一下" is an
 	// acceptance request for the user rather than a request to a standby.
-	regexp.MustCompile(`(?:^|[，,。；;！!？?\s])(?:这个|那个|这|那)?(?:你|您)(?:帮忙|帮我|帮一下|帮帮忙|帮看)(?:看一下|看下|看|处理|查|接手|接一下|改|修|解决|支援|兜底|顶一下)(?:一下|下)?(?:吧|好吗|行吗|可以吗)?`),
+	regexp.MustCompile(`(?:^|[，,。；;！!？?\s]|的)(?:这个|那个|这|那|部分)?(?:你|您)(?:帮忙|帮我|帮一下|帮帮忙|帮看)(?:看一下|看下|看|处理|查|接手|接一下|改|修|解决|支援|兜底|顶一下)(?:一下|下)?(?:吧|好吗|行吗|可以吗)?`),
 	// Direct request with a single look/takeover action: "你看一下这个问题" /
-	// "你处理一下这个报错". Completion reports like "你处理完…" are rejected by
-	// the completion-state check below.
-	regexp.MustCompile(`(?:^|[，,。；;！!？?\s])(?:这个|那个|这|那)?(?:你|您)(?:看一下|看下|处理|接手|支援|兜底)(?:一下|下)?(?:吧|好吗|行吗|可以吗)?`),
+	// "你处理一下这个报错". The look/handle verb needs a request tail so a
+	// statement like "你处理这个问题很快" is not a request.
+	regexp.MustCompile(`(?:^|[，,。；;！!？?\s]|的)(?:这个|那个|这|那|部分)?(?:你|您)(?:看一下|看下|看看|处理一下|处理下|接手一下|接手|支援一下|支援|兜底一下|兜底)(?:吧|好吗|行吗|可以吗)?`),
 	// Direct appeal with an explicit request tail ("…吧/好吗/行吗").
 	regexp.MustCompile(`(?:^|[，,。；;！!？?\s])(?:你|您)(?:接手|帮忙|帮一下|帮我|支援|兜底|顶一下|接一下|看一下|处理)(?:一下|下)?(?:吧|好吗|行吗|可以吗)`),
 	// Question-form request: "你能/能否/可以…接手吗？"
@@ -197,20 +192,189 @@ var roomHelpRequestPatterns = []*regexp.Regexp{
 // roomReplyHasExplicitHelpRequest only accepts imperative/request phrasing.
 // Plain problem words (接手/卡住了/解决不了) appear in normal completion
 // reports and must not promote a standby on their own.
+//
+// Completed-delivery context is evaluated per clause instead of short-circuiting
+// the whole reply on a fixed result vocabulary: a review/confirm request after
+// a delivery clause ("已重启，你看一下。", "构建通过了，你帮忙看一下。") is the
+// primary asking the user to accept the result, not asking a standby for help.
+// A later problem or contrast clause ("测试已经通过了，但上线前还是有点担心，你帮忙看一下")
+// resets that delivery context, and nominalized results
+// ("改好了的部分你帮忙看一下") are not delivery clauses.
 func roomReplyHasExplicitHelpRequest(content string) bool {
 	text := strings.ToLower(content)
-	// A reply carrying completed-result wording is a normal completion report
-	// rather than a request for help, regardless of which clause the wording
-	// appears in ("改好了，你看一下。", "帮忙看下日志发现是超时，已经修复。").
-	if roomHelpCompletionRe.MatchString(text) {
-		return false
-	}
+	clauses := roomReplyClauseSpans(text)
 	for _, re := range roomHelpRequestPatterns {
 		for _, loc := range re.FindAllStringIndex(text, -1) {
-			if roomReplyHelpMatchAllowed(text, loc[0], loc[1]) {
-				return true
+			if !roomReplyHelpMatchAllowed(text, loc[0], loc[1]) {
+				continue
+			}
+			if roomReplyMatchIsAcceptanceAfterDelivery(text, loc[0], loc[1], clauses) {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+type roomReplyClauseSpan struct {
+	start int
+	end   int
+}
+
+func roomReplyClauseSpans(text string) []roomReplyClauseSpan {
+	const clauseDelims = "。！？!?；;，,\n：:"
+	spans := make([]roomReplyClauseSpan, 0, 4)
+	start := 0
+	for i, r := range text {
+		if strings.ContainsRune(clauseDelims, r) {
+			if i > start {
+				spans = append(spans, roomReplyClauseSpan{start: start, end: i})
+			}
+			start = i + utf8.RuneLen(r)
+		}
+	}
+	if start < len(text) {
+		spans = append(spans, roomReplyClauseSpan{start: start, end: len(text)})
+	}
+	return spans
+}
+
+func roomReplyClauseIndexForPos(spans []roomReplyClauseSpan, pos int) int {
+	for i, span := range spans {
+		if pos < span.end {
+			return i
+		}
+	}
+	return len(spans) - 1
+}
+
+// roomReplyMatchIsReviewRequest reports whether a request match asks only for a
+// look/confirmation (a review or acceptance request) rather than a strong
+// handoff or repair action.
+func roomReplyMatchIsReviewRequest(match string) bool {
+	for _, strong := range []string{"接手", "接一下", "支援", "兜底", "顶一下", "处理", "解决", "修改", "修", "改", "查"} {
+		if strings.Contains(match, strong) {
+			return false
+		}
+	}
+	for _, review := range []string{"看一下", "看下", "看看", "看", "确认", "验收"} {
+		if strings.Contains(match, review) {
+			return true
+		}
+	}
+	return false
+}
+
+// roomReplyMatchIsAcceptanceAfterDelivery rejects a review/confirm request that
+// directly follows a completed-delivery clause with no problem or contrast
+// context in between. The clause holding the request itself is checked too, so
+// "改好了你看一下" is treated the same as "改好了，你看一下".
+func roomReplyMatchIsAcceptanceAfterDelivery(text string, start, end int, spans []roomReplyClauseSpan) bool {
+	if len(spans) == 0 || !roomReplyMatchIsReviewRequest(text[start:end]) {
+		return false
+	}
+	idx := roomReplyClauseIndexForPos(spans, start)
+	if idx < 0 {
+		return false
+	}
+	if idx >= 0 {
+		prefixEnd := start
+		if prefixEnd < spans[idx].start {
+			prefixEnd = spans[idx].start
+		}
+		clausePrefix := text[spans[idx].start:prefixEnd]
+		// A nominalized result ("已经改好的部分你帮忙看一下") describes the
+		// object of the request, not a completed delivery.
+		if !strings.Contains(clausePrefix, "的") && roomClauseHasDeliveryResult(text[spans[idx].start:spans[idx].end]) {
+			return true
+		}
+	}
+	for i := idx - 1; i >= 0; i-- {
+		clause := text[spans[i].start:spans[i].end]
+		if roomClauseIsProblemContext(clause) {
+			return false
+		}
+		if roomClauseHasDeliveryResult(clause) {
+			return true
+		}
+	}
+	return false
+}
+
+// roomClauseIsProblemContext identifies clauses that report an unresolved
+// problem or contrast against a previous result. Such clauses are context for
+// a help request, not evidence that the task was delivered.
+func roomClauseIsProblemContext(clause string) bool {
+	for _, marker := range []string{
+		"但", "不过", "可是", "然而", "却",
+		"卡住", "不行", "复现", "报错", "错误", "异常", "失败", "担心",
+		"搞不定", "还是", "另一个", "又出来", "又出现", "没解决", "未解决",
+		"没修好", "无法", "不能", "有问题", "出问题", "挂了", "崩了", "超时",
+		"还没", "仍在", "依然", "不通过",
+	} {
+		if strings.Contains(clause, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// roomClauseDeliveryWordRe covers grammatical completion/aspect markers
+// (已/了/过) plus common delivery result words. It is applied per clause, never
+// to the whole reply.
+var roomClauseDeliveryWordRe = regexp.MustCompile(`已经|已|完成|搞定|改好|修好|弄好|做好|写完|弄完|做完|改完|修完|处理完|恢复正常|没问题|可以了|好了|修复|解决|部署|通过|恢复|成功|正常|了|过`)
+
+// roomClauseHasDeliveryResult reports whether a clause asserts a completed
+// delivery. Nominalized results ("改好了的部分") do not count, and problem or
+// contrast clauses do not count even when they contain 了/已经.
+func roomClauseHasDeliveryResult(clause string) bool {
+	if roomClauseIsProblemContext(clause) {
+		return false
+	}
+	for _, loc := range roomClauseDeliveryWordRe.FindAllStringIndex(clause, -1) {
+		word := clause[loc[0]:loc[1]]
+		if roomClauseDeliveryOccurrenceIsNominalized(clause, loc[1]) {
+			continue
+		}
+		if word == "已" && loc[0] > 0 {
+			if prev, _ := utf8.DecodeLastRuneInString(clause[:loc[0]]); prev == '而' {
+				continue
 			}
 		}
+		if (word == "正常" || word == "成功") && loc[0] > 0 {
+			if prev, _ := utf8.DecodeLastRuneInString(clause[:loc[0]]); prev == '不' || prev == '未' {
+				continue
+			}
+		}
+		if word == "过" {
+			if loc[0] > 0 {
+				if prev, _ := utf8.DecodeLastRuneInString(clause[:loc[0]]); strings.ContainsRune("不通经超", prev) {
+					continue
+				}
+			}
+			rest := clause[loc[1]:]
+			if strings.HasPrefix(rest, "去") || strings.HasPrefix(rest, "来") {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func roomClauseDeliveryOccurrenceIsNominalized(clause string, end int) bool {
+	rest := clause[end:]
+	if strings.HasPrefix(rest, "了") {
+		rest = rest[len("了"):]
+	}
+	if strings.HasPrefix(rest, "的") {
+		return true
+	}
+	// "已经改好的部分": the delivery marker and its short verb phrase modify a
+	// noun before 的, so they do not assert a completed delivery on their own.
+	if idx := strings.Index(rest, "的"); idx >= 0 && utf8.RuneCountInString(rest[:idx]) <= 4 {
+		return true
 	}
 	return false
 }
@@ -274,10 +438,18 @@ func roomReplyHelpMatchAllowed(text string, start, end int) bool {
 	// declarative report ("已经修复", "之前…", "刚才…") rather than a request.
 	// "已" is checked as "已经/现已" so words like "而已" do not over-match;
 	// the tighter prefix check above still catches "已让…".
+	contextClause := clause
+	if phraseStart < clauseEnd {
+		if r, _ := utf8.DecodeRuneInString(text[phraseStart:]); r == '的' {
+			// Text before a nominalizer ("已经改好的部分你帮忙看一下")
+			// describes the object of the request, not a past-tense report.
+			contextClause = text[phraseStart:clauseEnd]
+		}
+	}
 	for _, marker := range []string{
 		"已经", "现已", "刚才", "刚刚", "之前", "上次", "曾经",
 	} {
-		if strings.Contains(clause, marker) {
+		if strings.Contains(contextClause, marker) {
 			return false
 		}
 	}
