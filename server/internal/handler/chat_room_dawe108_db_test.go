@@ -232,10 +232,10 @@ func TestChatRoomDB_Dawe108_PrimaryTimeoutPromotesStandby(t *testing.T) {
 		t.Fatalf("claimed task = %s, want primary %s", claim.ID, tasks[0].AgentTaskID)
 	}
 	startRoomAgentTask(t, claim.ID)
-	if _, err := testPool.Exec(ctx, `
-		UPDATE chat_room_task SET updated_at = now() - interval '30 minutes' WHERE id = $1`, tasks[0].ID); err != nil {
-		t.Fatalf("backdate primary room task: %v", err)
-	}
+	// DAWE-107 counts real live activity (room task updated_at AND the backing
+	// agent task's started_at / messages). Age both so this task is genuinely
+	// idle past the 15-minute cutoff.
+	ageRoomTaskForSweep(t, tasks[0].ID, tasks[0].AgentTaskID, 30*time.Minute)
 	if changed := testHandler.SweepStaleChatRoomTasks(ctx, 15*time.Minute, 100); changed < 1 {
 		t.Fatalf("stale sweep changed = %d, want >= 1", changed)
 	}
