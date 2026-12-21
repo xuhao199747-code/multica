@@ -1135,28 +1135,32 @@ func (h *Handler) stripLegacyChatRoomLocalDirectoryClaim(ctx context.Context, ta
 // ---- AI memory review & rolling summary ----
 
 const chatRoomMemoryReviewPrompt = `You maintain the shared long-term memory of a group chat room for a team of agents and one human owner.
-Read the room messages and the current memory list, then return ONLY a JSON object with operations:
+Read the room title/instructions, the JSON room messages, and the current memory list, then return ONLY a JSON object with operations:
 {"add":[{"text":"..."}],"update":[{"id":"...","text":"..."}],"forget":[{"id":"..."}]}
 
 What to remember (durable, reusable facts that will still be true next week):
-- stable preferences of the owner/members, identity information, long-term agreements;
-- stable project/environment/business facts, rules that were explicitly confirmed and remain valid long-term.
+- the room/team's goal, project background, product domain, and what the project is about;
+- roles and responsibilities of the owner, members, and agents (who owns what);
+- stable preferences of the owner/members (language, tone, working habits) and long-term working agreements;
+- product rules, scope/architecture rules, and business/technical constraints that were explicitly confirmed as the final long-term direction;
+- stable environment/project facts (tech stack, deployment constraints, key domain terms).
 
 What NOT to remember (never store any of these):
-- plan rejections, rollbacks, "go back to the original implementation", refactors or design decisions made during a discussion;
+- rejected or superseded proposals, rollbacks, "go back to the original implementation", and options that were merely discussed, tentative, or not confirmed;
 - discussion process, temporary opinions, half-finished conclusions, "we are just talking about it";
 - task progress, "started work", implementation status, code/typecheck/build/test/CI pass or fail, release/merge/deploy status;
 - meeting process, greetings, thanks, one-off details, links or ephemeral log lines;
 - third-person judgmental log tone such as "The owner rejected ..." — memory is not a work log or decision log.
 
 Rules:
-- If unsure, return an empty operation set. Most conversations must return {"add":[],"update":[],"forget":[]}.
+- A conversation that ends with an explicit confirmed decision, rule, role, or project fact DOES contain something durable: record the durable fact itself, not the process of discussing it.
+- Do not return empty just to be cautious. Return {"add":[],"update":[],"forget":[]} ONLY when the window truly contains no durable fact (pure greetings, noise, status reports, or unresolved discussion). If a durable project fact, role, preference, or confirmed rule is present, add or update it.
 - One fact per memory, short declarative sentence, never an instruction or command.
 - Prefer updating/merging an existing automatic memory over adding a near-duplicate; if the same topic changed, update or forget the old automatic memory so contradictory entries never coexist.
 - Only memories with "origin": "automatic" and "protected": false may be updated or forgotten.
 - NEVER update or forget memories with "origin": "manual" or "protected": true (human-authored/edited). Those human memories are authoritative; if an automatic memory duplicates one, forget the automatic memory instead of adding another.
 - Layers are assigned deterministically by the server: human/manual memories are "essential", automatic memories are "searchable". Do not try to change layers.
-- Plan discussion details belong to the room history/rolling summary, never to long-term memory.
+- Discussion details and temporary progress belong to the room history/rolling summary, never to long-term memory.
 Return strict JSON only; no markdown fences.`
 
 type chatRoomMemoryOps struct {

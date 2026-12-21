@@ -260,18 +260,23 @@ func (h *Handler) scheduleDutyChatRoomMaintenance(ctx context.Context, room db.C
 		quiet = ChatRoomInternalQuietPeriod
 	}
 	lastActivity, err := h.Queries.GetChatRoomLastVisibleActivityAt(ctx, room.ID)
-	if err != nil || now.Sub(lastActivity) < quiet {
+	if err != nil {
 		return false
 	}
-	// Defer background upkeep while the room still has an active visible reply
-	// or an active hidden route: creating maintenance work now would compete
-	// with the request that still needs the duty runtime's slots.
+	// Regular upkeep (batch memory review and rolling summary) still waits for
+	// the room to settle and for visible work / routing to finish so it never
+	// competes with an active turn. An overdue memory backlog is different:
+	// in a busy group the room may never stay quiet for 3 minutes, so once the
+	// oldest unreviewed message is old enough we schedule memory review even
+	// while the room is active. It stays low-priority (and is still deferrable
+	// before it starts), so user work always wins while memory eventually
+	// catches up during any free slot.
+	roomIdle := now.Sub(lastActivity) >= quiet
+	visibleActive := false
 	if visible, verr := h.Queries.CountActiveVisibleChatRoomTasks(ctx, room.ID); verr == nil && visible > 0 {
-		return false
+		visibleActive = true
 	}
-	if roomRoutingPending(room) {
-		return false
-	}
+	roomQuietForMaintenance := roomIdle && !visibleActive && !roomRoutingPending(room)
 	roomKey := uuidToString(room.ID)
 	recent, err := h.Queries.ListRecentChatRoomInternalTasks(ctx, room.ID, 40)
 	if err != nil {
@@ -283,13 +288,10 @@ func (h *Handler) scheduleDutyChatRoomMaintenance(ctx context.Context, room db.C
 	memoryDue := room.NextSequence > room.MemoryReviewedThrough
 	if memoryDue && !dutyMaintenanceBlocked(recent, service.ChatRoomInternalKindMemoryReview, now) {
 		fromThrough := room.MemoryReviewedThrough
-		// Memory review runs on its own calmer cadence: the room must have no
-		// visible activity for at least 3 minutes, plus either a batch of 8
-		// unreviewed visible messages or an oldest unreviewed message waiting
-		// 15 minutes (low-traffic fallback). This prevents 30s-style turns from
-		// turning half a discussion into a "conclusion".
-		if !h.chatRoomMemoryReviewScheduleDue(ctx, room, lastActivity, now) {
-			// Skip this tick; summary scheduling below still runs.
+		due, overdue := h.chatRoomMemoryReviewScheduleStatus(ctx, room, lastActivity, now)
+		if !due || (!overdue && !roomQuietForMaintenance) {
+			// Skip this tick; summary scheduling below still runs when the
+			// room is actually idle.
 		} else {
 			systemPrompt, userPrompt, snapshotThrough, hasVisible, berr := h.buildChatRoomMemoryReviewPrompt(ctx, room, fromThrough)
 			if berr != nil {
@@ -304,6 +306,7 @@ func (h *Handler) scheduleDutyChatRoomMaintenance(ctx context.Context, room db.C
 					"snapshot_through": snapshotThrough,
 					"from_through":     fromThrough,
 					"duty_agent_id":    uuidToString(duty.Agent.ID),
+					"busy_fallback":    overdue && !roomQuietForMaintenance,
 				})
 				rt, created, cerr := h.Queries.CreateChatRoomInternalTaskIfAbsent(ctx, db.CreateChatRoomTaskParams{
 					ID:             dbid.NewV7(),
@@ -327,6 +330,9 @@ func (h *Handler) scheduleDutyChatRoomMaintenance(ctx context.Context, room db.C
 		}
 	}
 
+	if !roomQuietForMaintenance {
+		return started
+	}
 	summaryPlan, serr := h.chatRoomSummaryPlan(ctx, room)
 	if serr != nil {
 		slog.Warn("chat room duty maintenance: summary plan failed", "room_id", roomKey, "error", serr)
@@ -359,17 +365,27 @@ func (h *Handler) scheduleDutyChatRoomMaintenance(ctx context.Context, room db.C
 }
 
 // chatRoomMemoryReviewScheduleDue reports whether the unreviewed visible
-// messages after the room's memory cursor form a due review window. It requires
-// a quiet room (>= 3 minutes since last visible activity) AND either at least 8
-// unreviewed visible messages or an oldest unreviewed message aged >= 15
-// minutes. System-only churn advances the cursor without any model call.
+// messages after the room's memory cursor form a due review window. Regular
+// review requires a quiet room (>= 3 minutes since last visible activity) AND
+// either at least 8 unreviewed visible messages or an oldest unreviewed message
+// aged >= 15 minutes. Independently, an unreviewed message aged >= 15 minutes
+// is an overdue backlog (busy_fallback): it is due even while the room keeps
+// talking, so a busy group can still accumulate memory. System-only churn
+// advances the cursor without any model call.
 func (h *Handler) chatRoomMemoryReviewScheduleDue(ctx context.Context, room db.ChatRoom, lastActivity, now time.Time) bool {
-	if now.Sub(lastActivity) < ChatRoomMemoryReviewQuietPeriod {
-		return false
-	}
+	due, _ := h.chatRoomMemoryReviewScheduleStatus(ctx, room, lastActivity, now)
+	return due
+}
+
+// chatRoomMemoryReviewScheduleStatus returns whether a review window is due
+// and whether it is triggered by an overdue backlog (oldest unreviewed message
+// at least ChatRoomMemoryReviewFallbackAge old). A due+overdue window may be
+// scheduled even when the room is busy; a due+!overdue window still waits for
+// the caller's quiet/visible-work check.
+func (h *Handler) chatRoomMemoryReviewScheduleStatus(ctx context.Context, room db.ChatRoom, lastActivity, now time.Time) (due, overdue bool) {
 	msgs, err := h.Queries.ListVisibleChatRoomMessagesAfter(ctx, room.ID, room.MemoryReviewedThrough, chatRoomMemoryReviewHistoryLimit)
 	if err != nil {
-		return false
+		return false, false
 	}
 	if len(msgs) == 0 {
 		// No visible messages since the cursor: advance past system-only churn
@@ -379,15 +395,18 @@ func (h *Handler) chatRoomMemoryReviewScheduleDue(ctx context.Context, room db.C
 				slog.Warn("chat room duty maintenance: advance empty memory cursor failed", "room_id", uuidToString(room.ID), "error", uerr)
 			}
 		}
-		return false
+		return false, false
+	}
+	if msgs[0].CreatedAt.Valid && now.Sub(msgs[0].CreatedAt.Time) >= ChatRoomMemoryReviewFallbackAge {
+		return true, true
+	}
+	if now.Sub(lastActivity) < ChatRoomMemoryReviewQuietPeriod {
+		return false, false
 	}
 	if len(msgs) >= ChatRoomMemoryReviewMinMessages {
-		return true
+		return true, false
 	}
-	if !msgs[0].CreatedAt.Valid {
-		return false
-	}
-	return now.Sub(msgs[0].CreatedAt.Time) >= ChatRoomMemoryReviewFallbackAge
+	return false, false
 }
 
 // buildChatRoomMemoryReviewPrompt builds the system/user prompts and snapshot
