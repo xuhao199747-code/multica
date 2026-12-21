@@ -150,13 +150,29 @@ func (h *Handler) handleRoomTaskCompletionFallback(ctx context.Context, room db.
 }
 
 var roomHelpRequestPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?:请|麻烦|拜托|求你)[^。！？!?\n]{0,12}(?:接手|帮忙|帮一下|帮我|帮看|帮帮忙看|支援|兜底|顶一下|处理一下|看一下|看下)`),
-	regexp.MustCompile(`(?:你|您)(?:来|先|快|快来|赶紧)?(?:接手|帮忙|帮一下|帮我|支援|兜底|顶一下|接一下|看一下)`),
-	regexp.MustCompile(`(?:让|叫|找)[^。！？!?\n]{0,8}(?:接手|帮忙|支援|兜底|顶一下)`),
-	regexp.MustCompile(`(?:需要|求)[^。！？!?\n]{0,12}(?:帮忙|支援|协助|接手|求助)`),
+	// Explicit polite/request framing before a help action. A follow-up check
+	// still rejects relative clauses such as "帮我改的那个缓存问题…".
+	regexp.MustCompile(`(?:^|[，,。；;！!？?\s])(?:请|麻烦|拜托|求你|劳驾|烦请)[^。！？!?\n]{0,16}(?:接手|帮忙|帮一下|帮我|帮看|帮帮忙看|帮帮忙|支援|兜底|顶一下|接一下|处理一下|处理下|看一下|看下|协助)`),
+	// Direct appeal to the addressed agent with an imperative/urgency lead.
+	// Bare "你接手/你帮忙" is not enough: completion reports say "你接手前…"
+	// and "这次是你帮忙排查的".
+	regexp.MustCompile(`(?:^|[，,。；;！!？?\s])(?:你|您)(?:来|先|快|快来|赶紧|直接)(?:接手|帮忙|帮一下|帮我|支援|兜底|顶一下|接一下|看一下|处理)`),
+	// Direct appeal with an explicit request tail ("…吧/好吗/行吗").
+	regexp.MustCompile(`(?:^|[，,。；;！!？?\s])(?:你|您)(?:接手|帮忙|帮一下|帮我|支援|兜底|顶一下|接一下|看一下|处理)(?:一下|下)?(?:吧|好吗|行吗|可以吗)`),
+	// Question-form request: "你能/能否/可以…接手吗？"
+	regexp.MustCompile(`(?:你|您)(?:能|能不能|能否|可以|可不可以|愿意)[^。！？!?\n]{0,12}(?:接手|帮忙|帮一下|帮我|支援|兜底|顶一下|接一下|看一下|看下|处理)[^。！？!?\n]{0,4}[吗？?]`),
+	// Handoff ask at a clause start. Mid-sentence "我让后端接手后…" is a
+	// declarative report and must not match.
+	regexp.MustCompile(`(?:^|[，,。；;！!？?\s])(?:让|叫|找)[^。！？!?\n]{0,8}(?:接手|帮忙|支援|兜底|顶一下)`),
+	// Explicit need for help ("我这边需要帮忙，请接手处理").
+	regexp.MustCompile(`(?:需要|急需)[^。！？!?\n]{0,12}(?:帮忙|支援|协助|接手|求助)`),
+	// Imperative "来帮/快来接手" at a clause boundary.
 	regexp.MustCompile(`(?:^|[，,。；;！!？?\s])(?:来|快来|过来)(?:帮|接手|支援|兜底)`),
+	// Fixed request phrases.
 	regexp.MustCompile(`(?:帮帮我|帮帮忙|帮一下|救一下|顶一下|接手一下|接一下手|支援一下|兜底一下|搭把手)`),
+	// Asking who can help.
 	regexp.MustCompile(`(?:谁来|谁能来|谁能|有没有人能|有人能|谁愿意)[^。！？!?\n]{0,8}(?:帮|接手|支援|兜底)`),
+	// Imperative "帮我/帮忙…" at a clause start, excluding relative clauses.
 	regexp.MustCompile(`(?:^|[，,。；;！!？?\s])(?:帮我|帮忙)(?:看|处理|改|修|查|一下)?`),
 }
 
@@ -167,7 +183,7 @@ func roomReplyHasExplicitHelpRequest(content string) bool {
 	text := strings.ToLower(content)
 	for _, re := range roomHelpRequestPatterns {
 		for _, loc := range re.FindAllStringIndex(text, -1) {
-			if roomReplyHelpMatchAllowed(text, loc[0]) {
+			if roomReplyHelpMatchAllowed(text, loc[0], loc[1]) {
 				return true
 			}
 		}
@@ -175,19 +191,61 @@ func roomReplyHasExplicitHelpRequest(content string) bool {
 	return false
 }
 
-// roomReplyHelpMatchAllowed rejects negated and past-tense/declarative uses
-// such as "不需要帮忙" or "我已经让某人接手了".
-func roomReplyHelpMatchAllowed(text string, start int) bool {
-	prefix := strings.TrimRight(text[:start], " \t\r\n，,。；;：:")
+// roomReplyHelpMatchAllowed rejects negated, past-tense/declarative and
+// relative-clause uses such as "不需要你帮忙", "我已经让某人接手了" or
+// "帮我改的那个缓存问题已经修复".
+func roomReplyHelpMatchAllowed(text string, start, end int) bool {
+	prefix := strings.TrimRight(text[:start], " \t\r\n，,。；;：:、")
 	for _, marker := range []string{
 		"不", "没", "没有", "未", "无需", "不用", "不必", "不要", "并不", "并没有",
+		"不需要", "没必要", "不用你", "不必你",
 	} {
 		if strings.HasSuffix(prefix, marker) {
 			return false
 		}
 	}
-	for _, marker := range []string{"已经", "已", "刚才", "刚刚", "之前"} {
+	for _, marker := range []string{
+		"已经", "已", "刚才", "刚刚", "之前", "上次", "曾经", "是",
+	} {
 		if strings.HasSuffix(prefix, marker) {
+			return false
+		}
+	}
+
+	// Same-clause context: a negation or past marker earlier in this clause
+	// also rules out a request (e.g. "目前不需要你帮忙").
+	clauseStart := strings.LastIndexAny(text[:start], "。！？!?；;，,\n")
+	clausePrefix := strings.TrimSpace(text[clauseStart+1 : start])
+	for _, marker := range []string{
+		"不需要", "不用", "不必", "无需", "没必要", "没有必要", "不要", "不能", "无法",
+		"已经", "刚才", "刚刚", "之前", "上次", "曾经",
+	} {
+		if strings.Contains(clausePrefix, marker) {
+			return false
+		}
+	}
+
+	// Reject declarative/relative continuations right after the match:
+	// "你接手前…", "让后端接手后…", "帮我改的那个…", "需要帮忙的事项…".
+	remainder := text[end:]
+	if idx := strings.IndexAny(remainder, "。！？!?；;，,\n"); idx >= 0 {
+		remainder = remainder[:idx]
+	}
+	remainder = strings.TrimSpace(remainder)
+	if remainder != "" {
+		if strings.HasPrefix(remainder, "的") ||
+			strings.HasPrefix(remainder, "后") ||
+			strings.HasPrefix(remainder, "前") ||
+			strings.HasPrefix(remainder, "时") ||
+			strings.HasPrefix(remainder, "了") ||
+			strings.HasPrefix(remainder, "过") {
+			return false
+		}
+		runes := []rune(remainder)
+		if len(runes) > 4 {
+			runes = runes[:4]
+		}
+		if strings.Contains(string(runes), "的") {
 			return false
 		}
 	}
