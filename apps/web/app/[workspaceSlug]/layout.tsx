@@ -67,7 +67,11 @@ export default function WorkspaceLayout({
   useEffect(() => {
     if (!workspace || typeof document === "undefined") return;
     const oneYear = 60 * 60 * 24 * 365;
-    document.cookie = `last_workspace_slug=${encodeURIComponent(workspaceSlug)}; path=/; max-age=${oneYear}; ${cookieAttributes({ secureOnHttps: true })}`;
+    try {
+      document.cookie = `last_workspace_slug=${encodeURIComponent(workspaceSlug)}; path=/; max-age=${oneYear}; ${cookieAttributes({ secureOnHttps: true })}`;
+    } catch {
+      // Cookie writes can be rejected inside a restricted iframe.
+    }
   }, [workspace, workspaceSlug]);
 
   // Remember whether this slug has resolved before. Used below to avoid

@@ -62,13 +62,21 @@ export function clearClientSessionData(
   // next user gets redirected by the proxy to the previous user's last
   // workspace, then bounced to NoAccessPage — confusing.
   if (typeof document !== "undefined") {
-    document.cookie = `last_workspace_slug=; path=/; max-age=0; ${cookieAttributes()}`;
+    try {
+      document.cookie = `last_workspace_slug=; path=/; max-age=0; ${cookieAttributes()}`;
+    } catch {
+      // Sandboxed / storage-blocked frames can reject document.cookie writes.
+    }
   }
 
   // Clear desktop tab state. Tab paths can contain workspace slugs and issue
   // UUIDs that must not survive across user sessions on a shared machine.
   // No-op on web (web doesn't write this key).
-  storage.removeItem("multica_tabs");
+  try {
+    storage.removeItem("multica_tabs");
+  } catch {
+    // Blocked storage must not abort session teardown.
+  }
 
   // The local search index holds a copy of every issue and comment the user
   // could read. Deleting it is asynchronous; nothing waits on it because the

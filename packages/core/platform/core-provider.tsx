@@ -51,6 +51,15 @@ interface InitCoreOptions {
   identity?: ClientIdentity;
 }
 
+function readStoredToken(storage: StorageAdapter): string | null {
+  try {
+    return storage.getItem("multica_token");
+  } catch {
+    // Third-party storage may be blocked inside a cross-site iframe.
+    return null;
+  }
+}
+
 function initCore({
   apiBaseUrl,
   storage,
@@ -102,11 +111,12 @@ function initCore({
   setApiInstance(api);
   setSchemaLogger(createLogger("api-schema"));
 
-  // In token mode, hydrate token from storage.
-  if (!cookieAuth) {
-    const token = storage.getItem("multica_token");
-    if (token) api.setToken(token);
-  }
+  // Read any persisted bearer token before the first auth probe. This runs in
+  // cookie mode too: a login inside a cross-site iframe may have fallen back
+  // to a token when third-party cookies were blocked. Reads degrade to null
+  // when storage itself is unavailable instead of aborting React mount.
+  const storedToken = readStoredToken(storage);
+  if (storedToken) api.setToken(storedToken);
   // Workspace identity is URL-driven: the [workspaceSlug] layout resolves
   // the slug and calls setCurrentWorkspace(slug, wsId) on mount. The api
   // client reads the slug from that singleton for the X-Workspace-Slug
@@ -202,6 +212,7 @@ export function CoreProvider({
         storage={storage}
         cookieAuth={cookieAuth}
         identity={identity}
+        locale={locale}
       >
         {/* Desktop's reporter owns both activity and runtime state so it must
             be the only writer for that installation. */}

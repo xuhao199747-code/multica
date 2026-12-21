@@ -428,7 +428,11 @@ export function captureSignupSource(): void {
   // attribute follows COOKIE_SAMESITE so embedded (cross-site) sessions keep
   // the attribution cookie too.
   const maxAge = 60 * 60 * 24 * 30;
-  document.cookie = `${SIGNUP_SOURCE_COOKIE}=${encodeURIComponent(payload)}; path=/; max-age=${maxAge}; ${cookieAttributes()}`;
+  try {
+    document.cookie = `${SIGNUP_SOURCE_COOKIE}=${encodeURIComponent(payload)}; path=/; max-age=${maxAge}; ${cookieAttributes()}`;
+  } catch {
+    // Cookie writes can be rejected inside a restricted iframe.
+  }
 }
 
 function safeReferrerOrigin(referrer: string): string {
@@ -444,10 +448,14 @@ function safeReferrerOrigin(referrer: string): string {
 
 function readCookie(name: string): string {
   if (typeof document === "undefined") return "";
-  const prefix = `${name}=`;
-  const parts = document.cookie ? document.cookie.split("; ") : [];
-  for (const part of parts) {
-    if (part.startsWith(prefix)) return decodeURIComponent(part.slice(prefix.length));
+  try {
+    const prefix = `${name}=`;
+    const parts = document.cookie ? document.cookie.split("; ") : [];
+    for (const part of parts) {
+      if (part.startsWith(prefix)) return decodeURIComponent(part.slice(prefix.length));
+    }
+  } catch {
+    // Cookie reads can throw in a restricted iframe.
   }
   return "";
 }

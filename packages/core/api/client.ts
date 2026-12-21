@@ -1333,9 +1333,14 @@ export class ApiClient {
 
   private readCookie(name: string): string | null {
     if (typeof document === "undefined") return null;
-    const prefix = `${name}=`;
-    const match = document.cookie.split("; ").find((c) => c.startsWith(prefix));
-    return match ? match.slice(prefix.length) || null : null;
+    try {
+      const prefix = `${name}=`;
+      const match = document.cookie.split("; ").find((c) => c.startsWith(prefix));
+      return match ? match.slice(prefix.length) || null : null;
+    } catch {
+      // Sandboxed / third-party-blocked frames can reject document.cookie.
+      return null;
+    }
   }
 
   private authHeaders(): Record<string, string> {
@@ -1547,8 +1552,10 @@ export class ApiClient {
    * embedded in a cross-site iframe whose third-party cookies are blocked
    * (Safari ITP, Android WebView default, Chrome "block third-party cookies").
    * SameSite=None is necessary there but not sufficient: the browser may drop
-   * the Set-Cookie outright. This deliberately bypasses the normal 401 handler
-   * because it is a post-login capability probe, not a session expiry.
+   * the Set-Cookie outright. Only a 200 proves the cookie works end to end;
+   * any other status (401/403/5xx, malformed proxy response) falls back to
+   * token auth. This deliberately bypasses the normal 401 handler because it
+   * is a post-login capability probe, not a session expiry.
    */
   async probeCookieSession(): Promise<boolean> {
     try {
@@ -1556,7 +1563,7 @@ export class ApiClient {
         method: "GET",
         credentials: "include",
       });
-      return res.status !== 401;
+      return res.status === 200;
     } catch {
       return false;
     }

@@ -24,8 +24,30 @@ import { defaultStorage } from "./storage";
 import type { ClientIdentity } from "./types";
 import type { StorageAdapter } from "../types/storage";
 import type { User } from "../types";
+import type { SupportedLocale } from "../i18n";
 
 const logger = createLogger("auth");
+
+const AUTH_RECOVERY_TEXT: Record<SupportedLocale, string> = {
+  en: "Unable to verify your session. Retrying…",
+  "zh-Hans": "无法验证登录状态，正在重试…",
+  "zh-Hant": "無法驗證登入狀態，正在重試…",
+  ja: "ログイン状態を確認できません。再試行中…",
+  ko: "로그인 상태를 확인할 수 없습니다. 다시 시도하는 중…",
+  fr: "Impossible de vérifier votre session. Nouvelle tentative…",
+  es: "No se pudo verificar la sesión. Reintentando…",
+  ru: "Не удалось проверить сеанс. Повторная попытка…",
+  "pt-BR": "Não foi possível verificar a sessão. Tentando novamente…",
+};
+
+function readStoredToken(storage: StorageAdapter): string | null {
+  try {
+    return storage.getItem("multica_token");
+  } catch {
+    // Third-party storage may be blocked inside a cross-site iframe.
+    return null;
+  }
+}
 const RECOVERY_RETRY_DELAYS_MS = [
   1_000,
   2_000,
@@ -41,6 +63,7 @@ export function AuthInitializer({
   storage = defaultStorage,
   cookieAuth,
   identity,
+  locale,
 }: {
   children: ReactNode;
   onLogin?: () => void;
@@ -50,6 +73,7 @@ export function AuthInitializer({
   storage?: StorageAdapter;
   cookieAuth?: boolean;
   identity?: ClientIdentity;
+  locale?: SupportedLocale;
 }) {
   const qc = useQueryClient();
   const retryGeneration = useAuthStore((state) => state.retryGeneration);
@@ -367,20 +391,19 @@ export function AuthInitializer({
       void attempt();
     };
 
-    if (!cookieAuth) {
-      const token = storage.getItem("multica_token");
-      if (!token) {
-        // No credential to verify. Same published state as a rejected one,
-        // and the same teardown — which on desktop is what keeps a daemon
-        // running across the restart after an expiry, instead of the app
-        // treating a missing token as if the user had signed out.
-        settled = true;
-        useAuthStore.getState().sessionExpired();
-      } else {
-        api.setToken(token);
-        window.addEventListener("online", retryNow);
-        void attempt();
-      }
+    // Cold start: hydrate any stored bearer token before probing /api/me.
+    // This applies in cookie mode too — the iframe fallback stores a token
+    // when third-party cookies are blocked. Storage errors degrade to null.
+    const token = readStoredToken(storage);
+    if (token) api.setToken(token);
+
+    if (!token && !cookieAuth) {
+      // No credential to verify. Same published state as a rejected one,
+      // and the same teardown — which on desktop is what keeps a daemon
+      // running across the restart after an expiry, instead of the app
+      // treating a missing token as if the user had signed out.
+      settled = true;
+      useAuthStore.getState().sessionExpired();
     } else {
       window.addEventListener("online", retryNow);
       void attempt();
@@ -430,5 +453,32 @@ export function AuthInitializer({
     clearClientSessionData(qc, storage);
   }, [authStatus, qc, storage]);
 
-  return <>{children}</>;
+  return (
+    <>
+      {children}
+      {authStatus === "recovering" && (
+        <div
+          role="alert"
+          data-testid="auth-recovery-notice"
+          style={{
+            position: "fixed",
+            bottom: 16,
+            left: "50%",
+            transform: "translateX(-50%)",
+            zIndex: 2147483647,
+            maxWidth: "calc(100vw - 32px)",
+            padding: "8px 14px",
+            borderRadius: 8,
+            background: "#111",
+            color: "#fff",
+            fontSize: 13,
+            boxShadow: "0 4px 16px rgba(0,0,0,0.25)",
+            pointerEvents: "none",
+          }}
+        >
+          {AUTH_RECOVERY_TEXT[locale ?? "en"] ?? AUTH_RECOVERY_TEXT.en}
+        </div>
+      )}
+    </>
+  );
 }

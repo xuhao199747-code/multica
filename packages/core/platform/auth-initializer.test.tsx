@@ -1,7 +1,7 @@
 /**
  * @vitest-environment jsdom
  */
-import { act, render, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setApiInstance } from "../api";
@@ -582,5 +582,73 @@ describe("AuthInitializer recovery", () => {
     });
     expect(useAuthStore.getState().accessNotAllowed).toBe(true);
     expect(getMe).toHaveBeenCalledOnce();
+  });
+
+  it("reads the stored token and calls setToken before the identity probe", async () => {
+    const calls: string[] = [];
+    const api = makeApi({
+      setToken: vi.fn((token: string | null) => {
+        calls.push(`setToken:${token}`);
+      }),
+      getMe: vi.fn(async () => {
+        calls.push("getMe");
+        return fakeUser;
+      }),
+    });
+    const storage = makeStorage({ multica_token: "token-1" });
+
+    renderInitializer({ api, storage, cookieAuth: true, platform: "web" });
+
+    await waitFor(() => {
+      expect(useAuthStore.getState().status).toBe("authenticated");
+    });
+    expect(calls.slice(0, 2)).toEqual(["setToken:token-1", "getMe"]);
+  });
+
+  it("does not crash on a cold start when storage access throws", async () => {
+    const throwingStorage: StorageAdapter = {
+      getItem: () => {
+        throw new DOMException("blocked", "SecurityError");
+      },
+      setItem: () => {
+        throw new DOMException("blocked", "SecurityError");
+      },
+      removeItem: () => {
+        throw new DOMException("blocked", "SecurityError");
+      },
+      keys: () => {
+        throw new DOMException("blocked", "SecurityError");
+      },
+    };
+    const api = makeApi({
+      getMe: vi.fn().mockRejectedValue(new ApiError("unauthorized", 401, "Unauthorized")),
+    });
+
+    const { onLogout } = renderInitializer({
+      api,
+      storage: throwingStorage,
+      cookieAuth: true,
+      platform: "web",
+    });
+
+    await waitFor(() => {
+      expect(useAuthStore.getState().status).toBe("unauthenticated");
+    });
+    expect(screen.getByText("child")).toBeTruthy();
+    expect(onLogout).toHaveBeenCalledOnce();
+  });
+
+  it("renders a visible recovery notice while an identity probe is retrying", async () => {
+    const api = makeApi({
+      getMe: vi.fn().mockRejectedValue(new TypeError("network unavailable")),
+    });
+    renderInitializer({ api, cookieAuth: true, platform: "web" });
+
+    await waitFor(() => {
+      expect(useAuthStore.getState().status).toBe("recovering");
+    });
+    expect(screen.getByTestId("auth-recovery-notice").textContent).toContain(
+      "Unable to verify your session",
+    );
   });
 });

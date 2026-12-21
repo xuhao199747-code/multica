@@ -11,6 +11,7 @@ import {
   type ReactNode,
 } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { getApi } from "../api";
 import { WSClient, type WSConnectionStatus } from "../api/ws-client";
 import type { WSEventType, StorageAdapter } from "../types";
 import type { ClientIdentity } from "../platform/types";
@@ -28,6 +29,23 @@ import { useIsGuest } from "../permissions/use-current-member";
 import { useRealtimeSync, type RealtimeSyncStores } from "./use-realtime-sync";
 
 const GUEST_REFRESH_MS = 30_000;
+
+function readStoredToken(storage: StorageAdapter): string | null {
+  try {
+    return storage.getItem("multica_token");
+  } catch {
+    // Third-party storage may be blocked inside a cross-site iframe.
+    return null;
+  }
+}
+
+function readApiToken(): string | null {
+  try {
+    return getApi().getToken();
+  } catch {
+    return null;
+  }
+}
 
 type EventHandler = (payload: unknown, actorId?: string, actorType?: string) => void;
 
@@ -122,10 +140,10 @@ export function WSProvider({
     if (!user || !wsSlug || isGuest) return;
 
     // In cookie mode the HttpOnly cookie is sent automatically with the WS
-    // upgrade request. A token in storage means token mode — either the
-    // legacy path or an in-page fallback when cookies are blocked in a
-    // cross-site iframe — and must be presented as the auth frame instead.
-    const token = storage.getItem("multica_token");
+    // upgrade request. A token in storage — or an in-memory fallback token on
+    // the ApiClient when storage is blocked — means token mode and must be
+    // presented as the auth frame instead.
+    const token = readStoredToken(storage) ?? readApiToken();
     const useTokenAuth = !cookieAuth || token !== null;
     if (useTokenAuth && !token) return;
 
@@ -135,7 +153,9 @@ export function WSProvider({
       // Re-read on every (re)connect instead of pinning the token captured
       // below: a session renewed since this effect ran would otherwise keep
       // reconnecting with a credential that is on its way to expiring.
-      getToken: useTokenAuth ? () => storage.getItem("multica_token") : undefined,
+      getToken: useTokenAuth
+        ? () => readStoredToken(storage) ?? readApiToken()
+        : undefined,
       identity:
         identityPlatform || identityVersion || identityOS
           ? {

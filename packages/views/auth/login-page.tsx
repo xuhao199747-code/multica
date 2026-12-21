@@ -46,6 +46,32 @@ const TERMS_URL = "https://multica.ai/terms";
 const PRIVACY_URL = "https://multica.ai/privacy";
 const OTP_ERROR_CLEAR_DELAY_MS = 260;
 
+// Storage can throw inside a locked-down cross-site iframe; auth flows that
+// touch the CLI token must degrade to an in-memory session rather than abort.
+function readStoredToken(): string | null {
+  try {
+    return localStorage.getItem("multica_token");
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredToken(token: string): void {
+  try {
+    localStorage.setItem("multica_token", token);
+  } catch {
+    // In-memory token remains usable for this page.
+  }
+}
+
+function removeStoredToken(): void {
+  try {
+    localStorage.removeItem("multica_token");
+  } catch {
+    // Nothing persisted to remove.
+  }
+}
+
 // Types
 
 interface GoogleAuthConfig {
@@ -140,7 +166,7 @@ export function LoginPage({
     // for a token-mode session, and a 401 ends the session — clearing this
     // very key — so reading it after the probe would always come back null
     // and the fallback could never run.
-    const storedToken = localStorage.getItem("multica_token");
+    const storedToken = readStoredToken();
 
     // Ensure no stale bearer token interferes — we want to test the cookie first.
     api.setToken(null);
@@ -156,7 +182,7 @@ export function LoginPage({
         // Cookie auth failed — fall back to the token this browser had.
         if (!storedToken) return;
 
-        localStorage.setItem("multica_token", storedToken);
+        writeStoredToken(storedToken);
         api.setToken(storedToken);
         api
           .getMe()
@@ -167,7 +193,7 @@ export function LoginPage({
           })
           .catch(() => {
             api.setToken(null);
-            localStorage.removeItem("multica_token");
+            removeStoredToken();
           });
       });
   }, [cliCallback]);
@@ -216,7 +242,7 @@ export function LoginPage({
           // CLI path: verify credentials, then require an explicit confirmation
           // step showing the target callback host before redirecting the token.
           const { token, user } = await api.verifyCode(email, value);
-          localStorage.setItem("multica_token", token);
+          writeStoredToken(token);
           api.setToken(token);
           onTokenObtained?.();
           pendingCliTokenRef.current = token;
@@ -288,7 +314,7 @@ export function LoginPage({
         token = verifiedToken;
       } else if (authSourceRef.current === "localStorage") {
         // Session was detected via localStorage — reuse that token directly.
-        const stored = localStorage.getItem("multica_token");
+        const stored = readStoredToken();
         if (!stored) throw new Error("token missing");
         token = stored;
       } else {

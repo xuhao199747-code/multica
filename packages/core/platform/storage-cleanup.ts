@@ -34,17 +34,29 @@ const WORKSPACE_SCOPED_KEYS = [
   "multica:upgrade_invite",
 ];
 
+function safeRemove(adapter: StorageAdapter, key: string): void {
+  try {
+    adapter.removeItem(key);
+  } catch {
+    // Storage blocked inside a cross-site iframe — cleanup must not crash boot.
+  }
+}
+
 /** Remove all workspace-scoped storage entries for the given workspace slug. */
 export function clearWorkspaceStorage(
   adapter: StorageAdapter,
   slug: string,
 ) {
   for (const key of WORKSPACE_SCOPED_KEYS) {
-    adapter.removeItem(`${key}:${slug}`);
+    safeRemove(adapter, `${key}:${slug}`);
   }
   // Draft stores self-register their keys; clear them from the registry so a
   // new draft store can never be silently skipped by an out-of-date list.
-  clearRegisteredWorkspaceDrafts(adapter, slug);
+  try {
+    clearRegisteredWorkspaceDrafts(adapter, slug);
+  } catch {
+    // A throwing storage adapter must not abort React mount/teardown.
+  }
 }
 
 /**
@@ -62,7 +74,12 @@ export function clearWorkspaceStorage(
  * what it is falling back to rather than silently doing less.
  */
 export function clearAllWorkspaceStorage(adapter: StorageAdapter): boolean {
-  const storedKeys = adapter.keys?.();
+  let storedKeys: string[] | undefined;
+  try {
+    storedKeys = adapter.keys?.();
+  } catch {
+    storedKeys = undefined;
+  }
   if (!storedKeys) return false;
 
   const drafts = registeredDraftKeys();
@@ -71,10 +88,10 @@ export function clearAllWorkspaceStorage(adapter: StorageAdapter): boolean {
   );
   for (const key of storedKeys) {
     if (prefixes.some((prefix) => key.startsWith(prefix))) {
-      adapter.removeItem(key);
+      safeRemove(adapter, key);
     }
   }
   // Globally-namespaced draft keys carry no slug to match on.
-  for (const key of drafts.global) adapter.removeItem(key);
+  for (const key of drafts.global) safeRemove(adapter, key);
   return true;
 }

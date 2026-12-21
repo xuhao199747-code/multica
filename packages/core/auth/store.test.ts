@@ -270,4 +270,40 @@ describe("authStore", () => {
     expect(storage.snapshot().multica_token).toBe("google-token");
     expect(api.setToken).toHaveBeenCalledWith("google-token");
   });
+
+  it("keeps the in-memory fallback when storage access throws", async () => {
+    const throwingStorage: StorageAdapter = {
+      getItem: () => {
+        throw new DOMException("blocked", "SecurityError");
+      },
+      setItem: () => {
+        throw new DOMException("blocked", "SecurityError");
+      },
+      removeItem: () => {
+        throw new DOMException("blocked", "SecurityError");
+      },
+      keys: () => {
+        throw new DOMException("blocked", "SecurityError");
+      },
+    };
+    const api = {
+      setToken: vi.fn(),
+      logout: vi.fn().mockResolvedValue(undefined),
+      verifyCode: vi.fn().mockResolvedValue({ token: "fresh-token", user: fakeUser }),
+      probeCookieSession: vi.fn().mockResolvedValue(false),
+    } as unknown as ApiClient;
+    const store = createAuthStore({
+      api,
+      storage: throwingStorage,
+      cookieAuth: true,
+    });
+
+    await expect(
+      store.getState().verifyCode("alice@example.com", "123456"),
+    ).resolves.toEqual(fakeUser);
+
+    expect(api.setToken).toHaveBeenCalledWith("fresh-token");
+    expect(store.getState().status).toBe("authenticated");
+    expect(() => store.getState().logout()).not.toThrow();
+  });
 });

@@ -3688,3 +3688,25 @@ describe("workspace guest lists", () => {
     expect(init.headers["X-Client-Capabilities"]).toBe(WORKSPACE_GUESTS_CAPABILITY);
   });
 });
+
+describe("ApiClient probeCookieSession", () => {
+  it("only treats a 200 response as a usable cookie session", async () => {
+    const statuses = [200, 401, 403, 404, 500] as const;
+    for (const status of statuses) {
+      const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status }));
+      vi.stubGlobal("fetch", fetchMock);
+      const client = new ApiClient("https://api.example.test");
+      await expect(client.probeCookieSession()).resolves.toBe(status === 200);
+      expect(fetchMock).toHaveBeenCalledWith(
+        "https://api.example.test/api/me",
+        expect.objectContaining({ method: "GET", credentials: "include" }),
+      );
+    }
+  });
+
+  it("falls back when the probe request itself fails", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("network error")));
+    const client = new ApiClient("https://api.example.test");
+    await expect(client.probeCookieSession()).resolves.toBe(false);
+  });
+});

@@ -12,11 +12,15 @@ export function createBrowserCookieLocaleAdapter(): LocaleAdapter {
   return {
     getUserChoice() {
       if (typeof document === "undefined") return null;
-      const m = document.cookie.match(
-        new RegExp(`(?:^|;\\s*)${LOCALE_COOKIE}=([^;]+)`),
-      );
-      const value = m?.[1];
-      return value ? decodeURIComponent(value) : null;
+      try {
+        const m = document.cookie.match(
+          new RegExp(`(?:^|;\\s*)${LOCALE_COOKIE}=([^;]+)`),
+        );
+        const value = m?.[1];
+        return value ? decodeURIComponent(value) : null;
+      } catch {
+        return null;
+      }
     },
     getSystemPreferences() {
       if (typeof navigator === "undefined") return [];
@@ -24,9 +28,13 @@ export function createBrowserCookieLocaleAdapter(): LocaleAdapter {
     },
     persist(locale: SupportedLocale) {
       if (typeof document === "undefined") return;
-      document.cookie =
-        `${LOCALE_COOKIE}=${encodeURIComponent(locale)};` +
-        `path=/;max-age=${COOKIE_MAX_AGE};${cookieAttributes({ secureOnHttps: true })}`;
+      try {
+        document.cookie =
+          `${LOCALE_COOKIE}=${encodeURIComponent(locale)};` +
+          `path=/;max-age=${COOKIE_MAX_AGE};${cookieAttributes({ secureOnHttps: true })}`;
+      } catch {
+        // Cookie writes can be rejected inside a restricted iframe.
+      }
     },
   };
 }

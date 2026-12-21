@@ -60,6 +60,32 @@ export function createAuthStore(options: AuthStoreOptions) {
   const { api, storage, onLogin, onLogout, onSessionExpired, cookieAuth } =
     options;
 
+  // Storage can throw outright inside a cross-site iframe (blocked third-party
+  // storage) or a locked-down WebView. Auth must still function in memory for
+  // the current page, and a storage failure must never abort login or React
+  // mounting.
+  const readStoredToken = (): string | null => {
+    try {
+      return storage.getItem("multica_token");
+    } catch {
+      return null;
+    }
+  };
+  const writeStoredToken = (token: string): void => {
+    try {
+      storage.setItem("multica_token", token);
+    } catch {
+      // The in-memory api token below keeps this page signed in.
+    }
+  };
+  const removeStoredToken = (): void => {
+    try {
+      storage.removeItem("multica_token");
+    } catch {
+      // Nothing persisted to clear.
+    }
+  };
+
   return create<AuthState>((set, get) => ({
     user: null,
     isLoading: true,
@@ -84,13 +110,13 @@ export function createAuthStore(options: AuthStoreOptions) {
       const { token, user } = await api.verifyCode(email, code);
       if (!cookieAuth) {
         // Token mode: persist for Electron / legacy.
-        storage.setItem("multica_token", token);
+        writeStoredToken(token);
         api.setToken(token);
       } else if (!(await api.probeCookieSession())) {
         // The login succeeded but the browser dropped or refused the session
         // cookie (third-party cookies blocked inside a cross-site iframe).
         // Fall back to bearer auth so the embedded app can still sign in.
-        storage.setItem("multica_token", token);
+        writeStoredToken(token);
         api.setToken(token);
       }
       onLogin?.();
@@ -102,10 +128,10 @@ export function createAuthStore(options: AuthStoreOptions) {
     loginWithGoogle: async (code: string, redirectUri: string) => {
       const { token, user } = await api.googleLogin(code, redirectUri);
       if (!cookieAuth) {
-        storage.setItem("multica_token", token);
+        writeStoredToken(token);
         api.setToken(token);
       } else if (!(await api.probeCookieSession())) {
-        storage.setItem("multica_token", token);
+        writeStoredToken(token);
         api.setToken(token);
       }
       onLogin?.();
@@ -115,7 +141,7 @@ export function createAuthStore(options: AuthStoreOptions) {
     },
 
     loginWithToken: async (token: string) => {
-      storage.setItem("multica_token", token);
+      writeStoredToken(token);
       api.setToken(token);
       const user = await api.getMe();
       onLogin?.();
@@ -129,7 +155,7 @@ export function createAuthStore(options: AuthStoreOptions) {
         // Clear server-side HttpOnly cookie.
         api.logout().catch(() => {});
       }
-      storage.removeItem("multica_token");
+      removeStoredToken();
       api.setToken(null);
       setCurrentWorkspace(null, null);
       resetAnalytics();
@@ -164,7 +190,7 @@ export function createAuthStore(options: AuthStoreOptions) {
       // teardown below removes the evidence.
       const hadCredential =
         get().status === "authenticated" ||
-        storage.getItem("multica_token") !== null;
+        readStoredToken() !== null;
 
       // Dropping the rejected credential happens before the idempotence
       // guard, and unconditionally. A login attempt that 401s never leaves
@@ -172,7 +198,7 @@ export function createAuthStore(options: AuthStoreOptions) {
       // getMe, and gets rejected — so a guard placed first would return with
       // that invalid token still sitting in storage, to be replayed at the
       // next launch. Nothing below this point is safe to repeat; this is.
-      storage.removeItem("multica_token");
+      removeStoredToken();
       api.setToken(null);
 
       // Past here we are ending a session, which happens once no matter how
