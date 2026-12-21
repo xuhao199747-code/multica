@@ -104,8 +104,9 @@ func TestChatRoomDB_Dawe117_MixedRepliesPromoteStandby(t *testing.T) {
 			reply: "这个报错我已经修复了但另一个又出来了，你来接手吧",
 		},
 		{
-			name:  "tests passed but worried before release ask for help",
-			reply: "测试已经通过了，但上线前还是有点担心，你帮忙看一下",
+			// DAWE-118 口径调整：弱动作改为强移交指令，保留混合回复提升断言。
+			name:  "tests passed but worried before release ask to take over",
+			reply: "测试已经通过了，但上线前还是有点担心，麻烦你接手一下",
 		},
 	}
 

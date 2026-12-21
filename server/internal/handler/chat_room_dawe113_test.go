@@ -174,14 +174,16 @@ func TestRoomReplyRequestsHelpDawe113ExplicitSignalsOnly(t *testing.T) {
 			want:    true,
 		},
 		{
-			name:    "imperative help at sentence start",
+			// DAWE-118 口径调整：泛化弱动作（帮我看下）不再自动提升。
+			name:    "generic look request no longer promotes",
 			content: "帮我看下这个报错",
-			want:    true,
+			want:    false,
 		},
 		{
-			name:    "asking who can help",
+			// DAWE-118 口径调整：无明确指向的泛化求助（谁来帮一下）不再自动提升。
+			name:    "asking who can help no longer promotes",
 			content: "谁来帮一下",
-			want:    true,
+			want:    false,
 		},
 		{
 			name:    "explicit request needing standby to take over",
@@ -189,9 +191,10 @@ func TestRoomReplyRequestsHelpDawe113ExplicitSignalsOnly(t *testing.T) {
 			want:    true,
 		},
 		{
-			name:    "polite request to take a look",
+			// DAWE-118 口径调整：面向验收的弱动作（帮忙看一下）不再自动提升。
+			name:    "polite generic look request no longer promotes",
 			content: "麻烦你帮忙看一下这个结果",
-			want:    true,
+			want:    false,
 		},
 	}
 

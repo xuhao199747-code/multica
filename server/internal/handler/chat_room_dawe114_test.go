@@ -50,9 +50,10 @@ func TestRoomReplyRequestsHelpDawe114NormalCompletionStatements(t *testing.T) {
 			want:    true,
 		},
 		{
+			// DAWE-118 口径调整：泛化弱动作（帮忙看一下）不再自动提升。
 			name:    "polite request to look",
 			content: "麻烦你帮忙看一下这个结果",
-			want:    true,
+			want:    false,
 		},
 		{
 			name:    "need help with handoff request",
@@ -60,9 +61,10 @@ func TestRoomReplyRequestsHelpDawe114NormalCompletionStatements(t *testing.T) {
 			want:    true,
 		},
 		{
+			// DAWE-118 口径调整：无明确指向的泛化求助不再自动提升。
 			name:    "asking who can help",
 			content: "谁来帮一下",
-			want:    true,
+			want:    false,
 		},
 		{
 			name:    "question form takeover request",

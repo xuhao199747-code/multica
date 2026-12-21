@@ -74,31 +74,33 @@ func TestRoomReplyRequestsHelpDawe115CompletedStatementsDoNotPromote(t *testing.
 			content: "这次是你帮忙排查的，谢谢。",
 			want:    false,
 		},
-		// Common direct requests must still promote the standby.
+		// DAWE-118 口径调整：泛化「直接请求」弱动作（你帮忙看一下 /
+		// 你帮忙处理一下 / 你看一下）不再触发自动提升，必须使用规范
+		// mention 或明确强移交指令（如「你来接手」）。
 		{
-			name:    "direct request ni bangmang kan yixia",
+			name:    "dawe118 generic direct request ni bangmang kan yixia",
 			content: "你帮忙看一下",
-			want:    true,
+			want:    false,
 		},
 		{
-			name:    "direct request ni bang wo kan yixia",
+			name:    "dawe118 generic direct request ni bang wo kan yixia",
 			content: "你帮我看一下",
-			want:    true,
+			want:    false,
 		},
 		{
-			name:    "direct request ni bangmang chuli yixia",
+			name:    "dawe118 generic direct request ni bangmang chuli yixia",
 			content: "你帮忙处理一下这个报错",
-			want:    true,
+			want:    false,
 		},
 		{
-			name:    "direct request ni kan yixia",
+			name:    "dawe118 generic direct request ni kan yixia",
 			content: "你看一下这个问题",
-			want:    true,
+			want:    false,
 		},
 		{
-			name:    "direct request after context clause",
+			name:    "dawe118 generic direct request after context clause",
 			content: "这个我搞不定，你帮忙看一下",
-			want:    true,
+			want:    false,
 		},
 		// Existing real help requests stay true.
 		{
@@ -109,7 +111,7 @@ func TestRoomReplyRequestsHelpDawe115CompletedStatementsDoNotPromote(t *testing.
 		{
 			name:    "polite ask to look",
 			content: "麻烦你帮忙看一下这个结果",
-			want:    true,
+			want:    false,
 		},
 		{
 			name:    "need help with handoff",
@@ -119,7 +121,7 @@ func TestRoomReplyRequestsHelpDawe115CompletedStatementsDoNotPromote(t *testing.
 		{
 			name:    "asking who can help",
 			content: "谁来帮一下",
-			want:    true,
+			want:    false,
 		},
 		{
 			name:    "question-form takeover",
@@ -139,7 +141,7 @@ func TestRoomReplyRequestsHelpDawe115CompletedStatementsDoNotPromote(t *testing.
 		{
 			name:    "direct imperative at sentence start",
 			content: "帮我看下这个报错",
-			want:    true,
+			want:    false,
 		},
 	}
 

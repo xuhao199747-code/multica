@@ -126,22 +126,21 @@ func TestRoomReplyRequestsHelpDawe116AcceptanceRequestsAndObjects(t *testing.T) 
 			content: "改好了，麻烦你帮忙看一下。",
 			want:    false,
 		},
-		// Symptom context after a request is not a completion result.
+		// DAWE-118 口径调整：症状上下文 + 泛化弱动作（你帮忙看一下）不再自动提升。
 		{
-			name:    "request followed by stuck symptom",
+			name:    "dawe118 weak look request followed by stuck symptom",
 			content: "你帮忙看一下，已经卡住了",
-			want:    true,
+			want:    false,
 		},
 		{
-			name:    "request followed by reproduced symptom",
+			name:    "dawe118 weak look request followed by reproduced symptom",
 			content: "你帮忙看一下，这个问题已经复现了",
-			want:    true,
+			want:    false,
 		},
-		// Problem context before a genuine request must not suppress it.
 		{
-			name:    "already stuck context before request",
+			name:    "dawe118 weak look request after stuck context",
 			content: "已经卡住了，你帮忙看一下",
-			want:    true,
+			want:    false,
 		},
 		{
 			name:    "already tried context before handoff",
@@ -154,51 +153,51 @@ func TestRoomReplyRequestsHelpDawe116AcceptanceRequestsAndObjects(t *testing.T) 
 			want:    true,
 		},
 		{
-			name:    "previous error context before request",
+			name:    "dawe118 weak look request after previous error",
 			content: "之前那个报错，你帮忙看一下",
-			want:    true,
+			want:    false,
 		},
-		// DAWE-115 direct requests stay true.
+		// DAWE-118 口径调整：DAWE-115 的泛化直接请求正例改为不提升。
 		{
-			name:    "direct request ni bangmang kan yixia",
+			name:    "dawe118 generic direct request ni bangmang kan yixia",
 			content: "你帮忙看一下",
-			want:    true,
+			want:    false,
 		},
 		{
-			name:    "direct request ni bang wo kan yixia",
+			name:    "dawe118 generic direct request ni bang wo kan yixia",
 			content: "你帮我看一下",
-			want:    true,
+			want:    false,
 		},
 		{
-			name:    "direct request ni bangmang chuli yixia",
+			name:    "dawe118 generic direct request ni bangmang chuli yixia",
 			content: "你帮忙处理一下这个报错",
-			want:    true,
+			want:    false,
 		},
 		{
-			name:    "direct request ni kan yixia",
+			name:    "dawe118 generic direct request ni kan yixia",
 			content: "你看一下这个问题",
-			want:    true,
+			want:    false,
 		},
 		{
-			name:    "direct request after context clause",
+			name:    "dawe118 generic direct request after context clause",
 			content: "这个我搞不定，你帮忙看一下",
-			want:    true,
+			want:    false,
 		},
-		// DAWE-116 missed help requests with objects or leading context.
+		// DAWE-118 口径调整：第三方强移交指令保留提升；弱动作改为不提升。
 		{
 			name:    "let backend take over the issue",
 			content: "让后端来接手这个问题",
 			want:    true,
 		},
 		{
-			name:    "let backend check this error",
+			name:    "dawe118 let backend check this error no longer promotes",
 			content: "让后端帮忙查一下这个报错",
-			want:    true,
+			want:    false,
 		},
 		{
-			name:    "ask rd to confirm this error",
+			name:    "dawe118 ask rd to confirm this error no longer promotes",
 			content: "叫研发帮忙确认一下这个报错",
-			want:    true,
+			want:    false,
 		},
 		{
 			name:    "let backend handle this issue",
@@ -206,9 +205,9 @@ func TestRoomReplyRequestsHelpDawe116AcceptanceRequestsAndObjects(t *testing.T) 
 			want:    true,
 		},
 		{
-			name:    "leading this before direct request",
+			name:    "dawe118 leading this before weak direct request",
 			content: "这个你帮忙看一下",
-			want:    true,
+			want:    false,
 		},
 	}
 

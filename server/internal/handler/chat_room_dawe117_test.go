@@ -76,14 +76,15 @@ func TestRoomReplyRequestsHelpDawe117DeliveryRepliesAndMixedRequests(t *testing.
 			want:    true,
 		},
 		{
-			name:    "nominalized fixed part ask for help to look",
+			// DAWE-118 口径调整：弱动作「你帮忙看一下」不再触发自动提升。
+			name:    "dawe118 nominalized fixed part weak look request",
 			content: "改好了的部分你帮忙看一下",
-			want:    true,
+			want:    false,
 		},
 		{
-			name:    "nominalized already-fixed part ask for help to look",
+			name:    "dawe118 nominalized already-fixed part weak look request",
 			content: "已经改好的部分你帮忙看一下",
-			want:    true,
+			want:    false,
 		},
 		{
 			name:    "everything normal ask user to look",
@@ -91,9 +92,10 @@ func TestRoomReplyRequestsHelpDawe117DeliveryRepliesAndMixedRequests(t *testing.
 			want:    false,
 		},
 		{
-			name:    "tests passed but worried before release ask for help",
+			// DAWE-118 口径调整：弱动作「你帮忙看一下」不再触发自动提升。
+			name:    "dawe118 tests passed but worried before release weak look request",
 			content: "测试已经通过了，但上线前还是有点担心，你帮忙看一下",
-			want:    true,
+			want:    false,
 		},
 	}
 
