@@ -42,32 +42,15 @@ export function buildBootDiagnosticsScript(version: string): string {
     }
   }
 
-  function ensureMarker() {
-    try {
-      var existing = document.getElementById("multica-boot-marker");
-      if (existing) return existing;
-      if (!document.body) return null;
-      var el = document.createElement("div");
-      el.id = "multica-boot-marker";
-      el.setAttribute("aria-hidden", "true");
-      el.style.cssText =
-        "position:fixed;right:10px;bottom:10px;z-index:2147483646;" +
-        "max-width:90vw;padding:4px 8px;border-radius:6px;" +
-        "background:rgba(9,9,11,0.72);color:#d4d4d8;" +
-        "font:11px/1.4 system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;" +
-        "white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" +
-        "pointer-events:none;user-select:none;";
-      document.body.appendChild(el);
-      return el;
-    } catch (error) {
-      return null;
-    }
-  }
-
   function updateMarker() {
     try {
-      var el = ensureMarker();
-      if (el) el.textContent = "Multica " + VERSION + " · " + lastStage;
+      // Written as an attribute + CSS ::after pseudo-element so the early
+      // marker does not insert a DOM child into <body> before hydration and
+      // trigger a React text/tree mismatch.
+      document.documentElement.setAttribute(
+        "data-multica-boot-marker",
+        "Multica " + VERSION + " · " + lastStage
+      );
     } catch (error) {}
   }
 
@@ -290,6 +273,15 @@ export function buildBootDiagnosticsScript(version: string): string {
         event.error && (event.error.stack || event.error.message)
           ? event.error.stack || event.error.message
           : String(event.message || event.error);
+      if (/minified react error #(418|423|425)|hydration failed|hydrating/i.test(message)) {
+        window.__multicaBootReport("hydration_error", {
+          message: truncate(message, 1600),
+          source: truncate(event.filename || "", 300),
+          lineno: event.lineno || 0,
+          colno: event.colno || 0,
+        });
+        return;
+      }
       reportError("JS error", message);
       window.__multicaBootReport("window_error", {
         message: truncate(message, 1600),

@@ -4,7 +4,7 @@ import type { ComponentType, ReactNode } from "react";
 import dynamic from "next/dynamic";
 import type { LocaleResources, SupportedLocale } from "@multica/core/i18n";
 import { reportBootEvent } from "@multica/core/platform/boot-beacon";
-import { AppReadyGate, BootLoadingScreen } from "@/components/boot-loading";
+import { AppReadyGate } from "@/components/boot-loading";
 
 export interface LocaleBundleProps {
   children: (resources: Record<string, LocaleResources>) => ReactNode;
@@ -12,8 +12,6 @@ export interface LocaleBundleProps {
 
 // Keep SSR enabled: the same bundle must be ready for server rendering and
 // hydration. The resource callback stays within the client component tree.
-const loading = () => <BootLoadingScreen reason="locale-chunk" />;
-
 function trackedLoader(
   locale: SupportedLocale,
   load: () => Promise<{ default: ComponentType<LocaleBundleProps> }>,
@@ -37,15 +35,15 @@ function trackedLoader(
 }
 
 const BUNDLES: Record<SupportedLocale, ComponentType<LocaleBundleProps>> = {
-  en: dynamic<LocaleBundleProps>(trackedLoader("en", () => import("./bundles/en")), { loading }),
-  "zh-Hans": dynamic<LocaleBundleProps>(trackedLoader("zh-Hans", () => import("./bundles/zh-Hans")), { loading }),
-  "zh-Hant": dynamic<LocaleBundleProps>(trackedLoader("zh-Hant", () => import("./bundles/zh-Hant")), { loading }),
-  ko: dynamic<LocaleBundleProps>(trackedLoader("ko", () => import("./bundles/ko")), { loading }),
-  ja: dynamic<LocaleBundleProps>(trackedLoader("ja", () => import("./bundles/ja")), { loading }),
-  fr: dynamic<LocaleBundleProps>(trackedLoader("fr", () => import("./bundles/fr")), { loading }),
-  es: dynamic<LocaleBundleProps>(trackedLoader("es", () => import("./bundles/es")), { loading }),
-  ru: dynamic<LocaleBundleProps>(trackedLoader("ru", () => import("./bundles/ru")), { loading }),
-  "pt-BR": dynamic<LocaleBundleProps>(trackedLoader("pt-BR", () => import("./bundles/pt-BR")), { loading }),
+  en: dynamic<LocaleBundleProps>(trackedLoader("en", () => import("./bundles/en"))),
+  "zh-Hans": dynamic<LocaleBundleProps>(trackedLoader("zh-Hans", () => import("./bundles/zh-Hans"))),
+  "zh-Hant": dynamic<LocaleBundleProps>(trackedLoader("zh-Hant", () => import("./bundles/zh-Hant"))),
+  ko: dynamic<LocaleBundleProps>(trackedLoader("ko", () => import("./bundles/ko"))),
+  ja: dynamic<LocaleBundleProps>(trackedLoader("ja", () => import("./bundles/ja"))),
+  fr: dynamic<LocaleBundleProps>(trackedLoader("fr", () => import("./bundles/fr"))),
+  es: dynamic<LocaleBundleProps>(trackedLoader("es", () => import("./bundles/es"))),
+  ru: dynamic<LocaleBundleProps>(trackedLoader("ru", () => import("./bundles/ru"))),
+  "pt-BR": dynamic<LocaleBundleProps>(trackedLoader("pt-BR", () => import("./bundles/pt-BR"))),
 };
 
 export function LocaleBundle({
