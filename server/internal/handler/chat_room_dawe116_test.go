@@ -49,6 +49,42 @@ func TestRoomReplyRequestsHelpDawe116AcceptanceRequestsAndObjects(t *testing.T) 
 			content: "你帮忙不少，辛苦。",
 			want:    false,
 		},
+		{
+			name:    "completion asking user to check effect after done",
+			content: "可以了，你帮忙看看效果。",
+			want:    false,
+		},
+		{
+			name:    "completion no-problem asking user to check effect",
+			content: "没问题了，你帮忙看看效果。",
+			want:    false,
+		},
+		{
+			name:    "narrative about checking logs without completion marker",
+			content: "帮忙看下日志发现是超时。",
+			want:    false,
+		},
+		// Problem context before a genuine request must not suppress it.
+		{
+			name:    "already stuck context before request",
+			content: "已经卡住了，你帮忙看一下",
+			want:    true,
+		},
+		{
+			name:    "already tried context before handoff",
+			content: "已经试过了还是不行，让后端来接手",
+			want:    true,
+		},
+		{
+			name:    "already reproduced context before handoff",
+			content: "这个报错已经复现了，让后端处理一下",
+			want:    true,
+		},
+		{
+			name:    "previous error context before request",
+			content: "之前那个报错，你帮忙看一下",
+			want:    true,
+		},
 		// DAWE-115 direct requests stay true.
 		{
 			name:    "direct request ni bangmang kan yixia",

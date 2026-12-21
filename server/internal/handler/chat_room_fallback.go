@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgtype"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
@@ -149,7 +150,7 @@ func (h *Handler) handleRoomTaskCompletionFallback(ctx context.Context, room db.
 	}
 }
 
-var roomHelpCompletionRe = regexp.MustCompile(`已经|现已|刚才|刚刚|之前|上次|曾经|处理完|改了|改好|修好|弄好|搞定|好了|恢复正常|已(?:修复|解决|处理|改|完成|恢复|正常|知悉|同步|验证|通过|修改|排查|确认)|(?:修复|解决|处理|恢复|完成)了`)
+var roomHelpCompletionRe = regexp.MustCompile(`已经|现已|刚才|刚刚|之前|上次|曾经|处理完|弄完|做完|写完|可以了|没问题了|改了|改好|修好|弄好|搞定|好了|恢复正常|已(?:修复|解决|处理|改|完成|恢复|正常|知悉|同步|验证|通过|修改|排查|确认)|(?:修复|解决|处理|恢复|完成)了`)
 
 var roomHelpRequestPatterns = []*regexp.Regexp{
 	// Explicit polite/request framing before a help action. A follow-up check
@@ -195,13 +196,6 @@ var roomHelpRequestPatterns = []*regexp.Regexp{
 // reports and must not promote a standby on their own.
 func roomReplyHasExplicitHelpRequest(content string) bool {
 	text := strings.ToLower(content)
-	// A reply that reports completed work is a normal completion, not a
-	// request for help, even if it embeds a request-like phrase earlier in the
-	// message (for example "改好了，你看一下效果。" or
-	// "帮忙看下日志发现是超时，已经修复。").
-	if roomHelpCompletionRe.MatchString(text) {
-		return false
-	}
 	for _, re := range roomHelpRequestPatterns {
 		for _, loc := range re.FindAllStringIndex(text, -1) {
 			if roomReplyHelpMatchAllowed(text, loc[0], loc[1]) {
@@ -235,8 +229,22 @@ func roomReplyHelpMatchAllowed(text string, start, end int) bool {
 
 	// Same-clause context: negation or past markers earlier in this clause also
 	// rule out a request (e.g. "目前不需要你帮忙", "不需要你帮忙").
+	// Patterns may include the leading clause delimiter in the match, so skip it
+	// before locating the phrase and its clause boundaries. Markers in earlier
+	// clauses are problem context ("已经卡住了，你帮忙看一下").
 	const clauseDelims = "。！？!?；;，,\n：:"
-	clauseStart := strings.LastIndexAny(text[:start], clauseDelims) + 1
+	phraseStart := start
+	if phraseStart < end {
+		r, size := utf8.DecodeRuneInString(text[phraseStart:])
+		if strings.ContainsRune("，,。；;！!？? \t\r\n", r) {
+			phraseStart += size
+		}
+	}
+	clauseStart := 0
+	if idx := strings.LastIndexAny(text[:phraseStart], clauseDelims); idx >= 0 {
+		_, size := utf8.DecodeRuneInString(text[idx:])
+		clauseStart = idx + size
+	}
 	clauseEnd := len(text)
 	if idx := strings.IndexAny(text[clauseStart:], clauseDelims); idx >= 0 {
 		clauseEnd = clauseStart + idx
@@ -244,7 +252,7 @@ func roomReplyHelpMatchAllowed(text string, start, end int) bool {
 	if clauseEnd < end {
 		clauseEnd = end
 	}
-	clausePrefix := strings.TrimSpace(text[clauseStart:start])
+	clausePrefix := strings.TrimSpace(text[clauseStart:phraseStart])
 	clause := text[clauseStart:clauseEnd]
 	for _, marker := range []string{
 		"不需要", "不用", "不必", "无需", "没必要", "没有必要", "不要", "不能", "无法",
@@ -268,6 +276,14 @@ func roomReplyHelpMatchAllowed(text string, start, end int) bool {
 	// Reject declarative/relative/completed continuations right after the match
 	// in the same clause: "你接手前…", "帮我改的那个…", "帮忙处理好了…",
 	// "让后端帮忙查了一下…", "需要帮忙的事项…".
+	// A completion report after the candidate phrase means the reply reports
+	// finished work rather than asking for help ("你处理这个问题很快，已经好了。",
+	// "帮忙看下日志发现是超时，已经修复。"). Markers before the match are kept as
+	// problem context so "已经卡住了，你帮忙看一下" still promotes.
+	if roomHelpCompletionRe.MatchString(text[end:]) {
+		return false
+	}
+
 	remainder := strings.TrimSpace(text[end:clauseEnd])
 	if remainder != "" {
 		if strings.ContainsAny(remainder, "了过") {
@@ -281,8 +297,13 @@ func roomReplyHelpMatchAllowed(text string, start, end int) bool {
 			return false
 		}
 		// Asking the user to review/confirm the result is acceptance, not a
-		// request to a standby ("改好了，你看一下效果。").
-		if strings.HasPrefix(remainder, "效果") {
+		// request to a standby ("改好了，你看一下效果。" / "你帮忙看看效果。").
+		if strings.Contains(remainder, "效果") {
+			return false
+		}
+		// A past-tense narrative such as "帮忙看下日志发现是超时" is a report,
+		// not an imperative request.
+		if strings.Contains(remainder, "发现") {
 			return false
 		}
 		runes := []rune(remainder)
