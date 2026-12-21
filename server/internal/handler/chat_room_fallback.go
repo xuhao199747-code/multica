@@ -149,6 +149,8 @@ func (h *Handler) handleRoomTaskCompletionFallback(ctx context.Context, room db.
 	}
 }
 
+var roomHelpCompletionRe = regexp.MustCompile(`已经|现已|刚才|刚刚|之前|上次|曾经|处理完|改了|改好|修好|弄好|搞定|好了|恢复正常|已(?:修复|解决|处理|改|完成|恢复|正常|知悉|同步|验证|通过|修改|排查|确认)|(?:修复|解决|处理|恢复|完成)了`)
+
 var roomHelpRequestPatterns = []*regexp.Regexp{
 	// Explicit polite/request framing before a help action. A follow-up check
 	// still rejects relative clauses such as "帮我改的那个缓存问题…".
@@ -157,18 +159,25 @@ var roomHelpRequestPatterns = []*regexp.Regexp{
 	// Bare "你接手/你帮忙" is not enough: completion reports say "你接手前…"
 	// and "这次是你帮忙排查的".
 	regexp.MustCompile(`(?:^|[，,。；;！!？?\s])(?:你|您)(?:来|先|快|快来|赶紧|直接)(?:接手|帮忙|帮一下|帮我|支援|兜底|顶一下|接一下|看一下|处理)`),
-	// Direct request to the addressed agent: "你帮忙看一下" / "你帮我看一下" /
-	// "你看一下这个问题". Completion reports with "了/过/的" right after the
-	// match are rejected by roomReplyHelpMatchAllowed.
-	regexp.MustCompile(`(?:^|[，,。；;！!？?\s])(?:你|您)(?:帮忙|帮我|帮看|帮一下|看一下|看下|处理)(?:一下|下)?(?:吧|好吗|行吗|可以吗)?`),
+	// Direct request to the addressed agent with a help action:
+	// "你帮忙看一下" / "你帮我看一下" / "这个你帮忙看一下" /
+	// "你帮忙处理一下这个报错". A bare "你帮忙" is not enough ("你帮忙不少").
+	// "确认" is intentionally not an action here: "你帮忙确认一下" is an
+	// acceptance request for the user rather than a request to a standby.
+	regexp.MustCompile(`(?:^|[，,。；;！!？?\s])(?:这个|那个|这|那)?(?:你|您)(?:帮忙|帮我|帮一下|帮帮忙|帮看)(?:看一下|看下|看|处理|查|接手|接一下|改|修|解决|支援|兜底|顶一下)(?:一下|下)?(?:吧|好吗|行吗|可以吗)?`),
+	// Direct request with a single look/takeover action: "你看一下这个问题" /
+	// "你处理一下这个报错". Completion reports like "你处理完…" are rejected by
+	// the completion-state check below.
+	regexp.MustCompile(`(?:^|[，,。；;！!？?\s])(?:这个|那个|这|那)?(?:你|您)(?:看一下|看下|处理|接手|支援|兜底)(?:一下|下)?(?:吧|好吗|行吗|可以吗)?`),
 	// Direct appeal with an explicit request tail ("…吧/好吗/行吗").
 	regexp.MustCompile(`(?:^|[，,。；;！!？?\s])(?:你|您)(?:接手|帮忙|帮一下|帮我|支援|兜底|顶一下|接一下|看一下|处理)(?:一下|下)?(?:吧|好吗|行吗|可以吗)`),
 	// Question-form request: "你能/能否/可以…接手吗？"
 	regexp.MustCompile(`(?:你|您)(?:能|能不能|能否|可以|可不可以|愿意)[^。！？!?\n]{0,12}(?:接手|帮忙|帮一下|帮我|支援|兜底|顶一下|接一下|看一下|看下|处理)[^。！？!?\n]{0,4}[吗？?]`),
 	// Handoff ask at a clause start, limited to imperative phrasing: "让后端来
-	// 接手" / "叫他接手一下" / "找同事帮一下". Declarative reports such as
-	// "让后端帮忙查了一下" or mid-sentence "我让后端接手后…" must not match.
-	regexp.MustCompile(`(?:^|[，,。；;！!？?\s])(?:让|叫|找)[^。！？!?\n，,]{0,8}(?:来|去)?(?:接手|帮忙|支援|兜底|顶一下|处理)(?:一下|下|看|查|确认|修|改)?(?:一下吧|一下|下|吧|好吗|行吗|可以吗)?(?:[。！？!?，,；;：:]|$)`),
+	// 接手这个问题" / "让后端帮忙查一下这个报错" / "叫研发帮忙确认一下这个报错" /
+	// "找同事看一下". Declarative reports such as "让后端帮忙查了一下" or
+	// mid-sentence "我让后端接手后…" must not match.
+	regexp.MustCompile(`(?:^|[，,。；;！!？?\s])(?:让|叫|找)[^。！？!?\n，,]{0,8}?(?:来|去)?(?:帮忙|接手|支援|兜底|顶一下|处理|查|确认|看)(?:一下|下)?(?:吧|好吗|行吗|可以吗)?`),
 	// Explicit need for help ("我这边需要帮忙，请接手处理").
 	regexp.MustCompile(`(?:需要|急需)[^。！？!?\n]{0,12}(?:帮忙|支援|协助|接手|求助)`),
 	// Imperative "来帮/快来接手" at a clause boundary.
@@ -186,6 +195,13 @@ var roomHelpRequestPatterns = []*regexp.Regexp{
 // reports and must not promote a standby on their own.
 func roomReplyHasExplicitHelpRequest(content string) bool {
 	text := strings.ToLower(content)
+	// A reply that reports completed work is a normal completion, not a
+	// request for help, even if it embeds a request-like phrase earlier in the
+	// message (for example "改好了，你看一下效果。" or
+	// "帮忙看下日志发现是超时，已经修复。").
+	if roomHelpCompletionRe.MatchString(text) {
+		return false
+	}
 	for _, re := range roomHelpRequestPatterns {
 		for _, loc := range re.FindAllStringIndex(text, -1) {
 			if roomReplyHelpMatchAllowed(text, loc[0], loc[1]) {
@@ -260,7 +276,13 @@ func roomReplyHelpMatchAllowed(text string, start, end int) bool {
 		if strings.HasPrefix(remainder, "的") ||
 			strings.HasPrefix(remainder, "后") ||
 			strings.HasPrefix(remainder, "前") ||
-			strings.HasPrefix(remainder, "时") {
+			strings.HasPrefix(remainder, "时") ||
+			strings.HasPrefix(remainder, "完") {
+			return false
+		}
+		// Asking the user to review/confirm the result is acceptance, not a
+		// request to a standby ("改好了，你看一下效果。").
+		if strings.HasPrefix(remainder, "效果") {
 			return false
 		}
 		runes := []rune(remainder)
