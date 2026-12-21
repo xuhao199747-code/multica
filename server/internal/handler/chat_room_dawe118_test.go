@@ -309,6 +309,48 @@ func TestRoomReplyRequestsHelpDawe118ExplicitSignalsOnly(t *testing.T) {
 			content: "找我们来处理",
 			want:    false,
 		},
+		// 第二人称裸「你 + 接手/解决」陈述句与「…后」时间从句不得误提升。
+		{
+			name:    "statement you solve this issue quickly",
+			content: "你解决这个问题很快，已经好了。",
+			want:    false,
+		},
+		{
+			name:    "statement you solved this error timely",
+			content: "你解决这个报错很及时。",
+			want:    false,
+		},
+		{
+			name:    "statement you solved it timely and done",
+			content: "你解决得很及时，已经好了。",
+			want:    false,
+		},
+		{
+			name:    "temporal clause let backend solve then recovered",
+			content: "让后端解决这个问题后，系统恢复了。",
+			want:    false,
+		},
+		{
+			name:    "temporal clause let backend solve a bit then recovered",
+			content: "让后端解决一下这个问题后，系统恢复了。",
+			want:    false,
+		},
+		{
+			name:    "statement you took over this issue smoothly",
+			content: "你接手这个问题很顺利",
+			want:    false,
+		},
+		// 带请求特征的第二人称强移交仍为 true。
+		{
+			name:    "this you take over with trailing ba",
+			content: "这个你接手吧",
+			want:    true,
+		},
+		{
+			name:    "you solve with trailing yixia",
+			content: "你解决一下这个问题",
+			want:    true,
+		},
 		// 否定/声明式强动词仍不得提升。
 		{
 			name:    "negated takeover request",

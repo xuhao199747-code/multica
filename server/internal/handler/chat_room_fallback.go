@@ -168,9 +168,16 @@ var roomHelpRequestPatterns = []*regexp.Regexp{
 	// Explicit need directed at a strong handoff action:
 	// "需要你帮忙接手处理" / "这边需要 @备选 接手处理" / "这个问题需要你解决一下".
 	regexp.MustCompile(`(?:需要|急需)[^。！？!?\n，,]{0,24}?(?:接手|接一下|接过来|兜底|支援|顶一下|来处理|来解决|解决|帮忙处理|帮忙解决)`),
-	// Second-person imperative with a strong handoff action:
-	// "你来接手" / "你来接手吧" / "你帮忙接手处理" / "你来解决一下这个问题".
-	regexp.MustCompile(`(?:^|[，,。；;！!？?\s])(?:这个|那个|这|那|部分)?(?:你|您)(?:来|先|快|快来|赶紧|直接)?(?:帮忙)?(?:接手|接一下|接过来|兜底|支援|顶一下|来处理|来解决|解决)`),
+	// Second-person imperative with an explicit imperative lead:
+	// "你来接手" / "你来接手吧" / "你来解决一下这个问题".
+	regexp.MustCompile(`(?:^|[，,。；;！!？?\s])(?:这个|那个|这|那|部分)?(?:你|您)(?:来|先|快|快来|赶紧|直接)(?:帮忙)?(?:接手|接一下|接过来|兜底|支援|顶一下|来处理|来解决|解决)`),
+	// Second-person with "帮忙" framing:
+	// "你帮忙接手处理" / "你帮忙解决一下".
+	regexp.MustCompile(`(?:^|[，,。；;！!？?\s])(?:这个|那个|这|那|部分)?(?:你|您)帮忙(?:接手|接一下|接过来|兜底|支援|顶一下|来处理|来解决|解决)`),
+	// Second-person bare strong action with a request tail:
+	// "这个你接手吧" / "你解决一下" / "你接手好吗". Statements such as
+	// "你解决这个问题很快" / "你接手这个问题很顺利" must not match.
+	regexp.MustCompile(`(?:^|[，,。；;！!？?\s])(?:这个|那个|这|那|部分)?(?:你|您)(?:接手|接一下|接过来|兜底|支援|顶一下|来处理|来解决|解决)(?:(?:一下|下)(?:吧|好吗|行吗|可以吗)?|吧|好吗|行吗|可以吗)`),
 	// Question-form strong handoff request: "这个问题你能接手吗？"
 	regexp.MustCompile(`(?:你|您)(?:能|能不能|能否|可以|可不可以|愿意)[^。！？!?\n]{0,12}?(?:接手|接一下|接过来|兜底|支援|顶一下|帮忙处理|帮忙解决|来处理|来解决|解决)[^。！？!?\n]{0,6}[吗？?]`),
 	// Third-party directive to a strong handoff action. The target span
@@ -224,6 +231,14 @@ func roomReplyHelpMatchAllowed(text string, start, end int) bool {
 		clauseEnd = end
 	}
 	clause := text[clauseStart:clauseEnd]
+	trimmedClause := strings.TrimSpace(clause)
+	// A clause ending in 后/时 is a completed or temporal subordinate clause
+	// ("让后端解决这个问题后，系统恢复了"), not a request.
+	for _, suffix := range []string{"后", "时", "的时候"} {
+		if strings.HasSuffix(trimmedClause, suffix) {
+			return false
+		}
+	}
 
 	negationScope := strings.ReplaceAll(clause, "能不能", "")
 	negationScope = strings.ReplaceAll(negationScope, "可不可以", "")

@@ -55,6 +55,30 @@ func TestChatRoomDB_Dawe118_DeliveryRepliesDoNotPromoteStandby(t *testing.T) {
 			name:  "first person let me handle it",
 			reply: "让我来处理吧。",
 		},
+		{
+			name:  "statement you solve this issue quickly",
+			reply: "你解决这个问题很快，已经好了。",
+		},
+		{
+			name:  "statement you solved this error timely",
+			reply: "你解决这个报错很及时。",
+		},
+		{
+			name:  "statement you solved it timely and done",
+			reply: "你解决得很及时，已经好了。",
+		},
+		{
+			name:  "temporal clause let backend solve then recovered",
+			reply: "让后端解决这个问题后，系统恢复了。",
+		},
+		{
+			name:  "temporal clause let backend solve a bit then recovered",
+			reply: "让后端解决一下这个问题后，系统恢复了。",
+		},
+		{
+			name:  "statement you took over this issue smoothly",
+			reply: "你接手这个问题很顺利",
+		},
 	}
 
 	for _, tc := range replies {
