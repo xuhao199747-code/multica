@@ -163,6 +163,11 @@ func (h *Handler) SweepStaleChatRoomTasksWithTimeouts(ctx context.Context, timeo
 		if h.fallbackReminderTask(ctx, room, updated) {
 			continue
 		}
+		// DAWE-108: a timed-out primary hands the same trigger message to its
+		// standby instead of only asking the user to retry.
+		if len(h.triggerRoomTaskFallbacks(ctx, room, updated, "timeout")) > 0 {
+			continue
+		}
 		agentName := "该 Agent"
 		if agent, aerr := h.Queries.GetAgent(ctx, updated.OwnerAgentID); aerr == nil && agent.Name != "" {
 			agentName = agent.Name

@@ -331,3 +331,115 @@ func TestRoomTaskRouteMetadataClassification(t *testing.T) {
 		t.Fatal("explicit rule task misclassified")
 	}
 }
+
+func TestRoomMentionRouteResolutionSemantics(t *testing.T) {
+	infos := []roomMemberInfo{
+		testRoomMemberInfo("11111111-1111-1111-1111-111111111111", "冬狮郎-接单", "", ""),
+		testRoomMemberInfo("22222222-2222-2222-2222-222222222222", "涅茧利-研发", "", ""),
+		testRoomMemberInfo("33333333-3333-3333-3333-333333333333", "白哉-设计", "", ""),
+	}
+	names := func(in []roomMemberInfo) string {
+		var out []string
+		for _, info := range in {
+			out = append(out, info.Agent.Name)
+		}
+		return strings.Join(out, ",")
+	}
+	cases := []struct {
+		name         string
+		input        string
+		wantTargets  string
+		wantFallback string
+		wantAll      bool
+		wantMode     string
+		wantReason   string
+	}{
+		{
+			name:        "single mention",
+			input:       "@冬狮郎-接单 按这个改",
+			wantTargets: "冬狮郎-接单",
+			wantMode:    "mention",
+		},
+		{
+			name:        "at all",
+			input:       "@all 都出来",
+			wantTargets: "冬狮郎-接单,涅茧利-研发,白哉-设计",
+			wantAll:     true,
+			wantMode:    "mention_all",
+		},
+		{
+			name:         "conditional fallback",
+			input:        "@冬狮郎-接单 按这个改；如果还是卡着，@涅茧利-研发 直接接手。",
+			wantTargets:  "冬狮郎-接单",
+			wantFallback: "涅茧利-研发",
+			wantMode:     "mention_fallback",
+			wantReason:   "conditional",
+		},
+		{
+			name:         "conditional fallback with mention links",
+			input:        "[@冬狮郎-接单](mention://agent/11111111-1111-1111-1111-111111111111) 先做；不行再 [@涅茧利-研发](mention://agent/22222222-2222-2222-2222-222222222222) 接手",
+			wantTargets:  "冬狮郎-接单",
+			wantFallback: "涅茧利-研发",
+			wantMode:     "mention_fallback",
+			wantReason:   "conditional",
+		},
+		{
+			name:        "explicit parallel together",
+			input:       "@冬狮郎-接单 @涅茧利-研发 你们一起看一下",
+			wantTargets: "冬狮郎-接单,涅茧利-研发",
+			wantMode:    "mention_parallel",
+		},
+		{
+			name:        "explicit parallel separately",
+			input:       "@冬狮郎-接单，@涅茧利-研发 你们分别看一下",
+			wantTargets: "冬狮郎-接单,涅茧利-研发",
+			wantMode:    "mention_parallel",
+		},
+		{
+			name:         "unknown multi mention only first runs",
+			input:        "@冬狮郎-接单 @涅茧利-研发 处理一下",
+			wantTargets:  "冬狮郎-接单",
+			wantFallback: "涅茧利-研发",
+			wantMode:     "mention_fallback",
+			wantReason:   "ambiguous",
+		},
+		{
+			name:         "order follows text not roster",
+			input:        "@涅茧利-研发 先看；@冬狮郎-接单 也看看",
+			wantTargets:  "涅茧利-研发",
+			wantFallback: "冬狮郎-接单",
+			wantMode:     "mention_fallback",
+			wantReason:   "ambiguous",
+		},
+		{
+			name:         "duplicate mention deduped",
+			input:        "@冬狮郎-接单 先改；如果卡住，@涅茧利-研发 接手，再 @涅茧利-研发 兜底",
+			wantTargets:  "冬狮郎-接单",
+			wantFallback: "涅茧利-研发",
+			wantMode:     "mention_fallback",
+			wantReason:   "conditional",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			targets, fallbacks, all, mode, reason := roomMentionRouteResolution(tc.input, infos)
+			if names(targets) != tc.wantTargets || names(fallbacks) != tc.wantFallback ||
+				all != tc.wantAll || mode != tc.wantMode || reason != tc.wantReason {
+				t.Fatalf("roomMentionRouteResolution(%q) = targets[%s] fallbacks[%s] all=%v mode=%s reason=%s; want targets[%s] fallbacks[%s] all=%v mode=%s reason=%s",
+					tc.input, names(targets), names(fallbacks), all, mode, reason,
+					tc.wantTargets, tc.wantFallback, tc.wantAll, tc.wantMode, tc.wantReason)
+			}
+		})
+	}
+}
+
+func TestMatchRoomMentionsOrderedPreservesTextOrder(t *testing.T) {
+	infos := []roomMemberInfo{
+		testRoomMemberInfo("11111111-1111-1111-1111-111111111111", "冬狮郎-接单", "", ""),
+		testRoomMemberInfo("22222222-2222-2222-2222-222222222222", "涅茧利-研发", "", ""),
+	}
+	ordered := matchRoomMentionsOrdered("@涅茧利 先看，然后 @冬狮郎 接手", infos)
+	if len(ordered) != 2 || ordered[0].Agent.Name != "涅茧利-研发" || ordered[1].Agent.Name != "冬狮郎-接单" {
+		t.Fatalf("ordered mentions = %+v, want 涅茧利-研发 then 冬狮郎-接单", ordered)
+	}
+}

@@ -219,6 +219,7 @@ func (q *Queries) DeleteChatRoomRows(ctx context.Context, roomID pgtype.UUID, ta
 		"chat_room_member": true, "chat_room_message": true, "chat_room_task": true,
 		"chat_room_memory": true, "chat_room_summary": true, "chat_room_approval": true,
 		"chat_room_routine": true, "chat_room_routine_run": true,
+		"chat_room_message_claim": true, "chat_room_task_fallback": true,
 	}
 	for _, table := range tables {
 		if !allowed[table] {
@@ -1547,4 +1548,212 @@ func (q *Queries) ListAgentTaskLanes(ctx context.Context, taskIDs []pgtype.UUID)
 		out = append(out, item)
 	}
 	return out, rows.Err()
+}
+
+// ---- DAWE-108 message claims & fallback standbys ----
+
+const chatRoomMessageClaimColumns = `
+	id, room_id, message_id, claim_key, owner_agent_id, room_task_id, state, created_at, updated_at`
+
+func scanChatRoomMessageClaim(row pgx.Row) (ChatRoomMessageClaim, error) {
+	var c ChatRoomMessageClaim
+	err := row.Scan(&c.ID, &c.RoomID, &c.MessageID, &c.ClaimKey, &c.OwnerAgentID,
+		&c.RoomTaskID, &c.State, &c.CreatedAt, &c.UpdatedAt)
+	return c, err
+}
+
+// ClaimChatRoomMessage atomically inserts the claim key. The UNIQUE(claim_key)
+// constraint makes concurrent/duplicate dispatch attempts for the same message
+// (or the same parallel target) safe: exactly one caller wins, the rest get
+// ok=false and are never dispatched.
+func (q *Queries) ClaimChatRoomMessage(ctx context.Context, id, roomID, messageID, ownerAgentID pgtype.UUID, claimKey string) (ChatRoomMessageClaim, bool, error) {
+	row := q.db.QueryRow(ctx, `
+		INSERT INTO chat_room_message_claim (id, room_id, message_id, owner_agent_id, claim_key)
+		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (claim_key) DO NOTHING
+		RETURNING `+chatRoomMessageClaimColumns,
+		id, roomID, messageID, ownerAgentID, claimKey)
+	c, err := scanChatRoomMessageClaim(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ChatRoomMessageClaim{}, false, nil
+	}
+	if err != nil {
+		return ChatRoomMessageClaim{}, false, err
+	}
+	return c, true, nil
+}
+
+func (q *Queries) GetChatRoomMessageClaimByKey(ctx context.Context, claimKey string) (ChatRoomMessageClaim, error) {
+	return scanChatRoomMessageClaim(q.db.QueryRow(ctx,
+		`SELECT `+chatRoomMessageClaimColumns+` FROM chat_room_message_claim WHERE claim_key = $1`, claimKey))
+}
+
+func (q *Queries) AttachChatRoomMessageClaimTask(ctx context.Context, id, roomTaskID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, `
+		UPDATE chat_room_message_claim SET room_task_id = $2, updated_at = now() WHERE id = $1`, id, roomTaskID)
+	return err
+}
+
+func (q *Queries) ReleaseChatRoomMessageClaim(ctx context.Context, id pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, `DELETE FROM chat_room_message_claim WHERE id = $1`, id)
+	return err
+}
+
+// TransferChatRoomMessageClaim hands one claimed message from the primary
+// agent to its standby only when the primary still owns the claim. The atomic
+// WHERE predicate makes concurrent fallback triggers at most one winner.
+func (q *Queries) TransferChatRoomMessageClaim(ctx context.Context, claimKey string, roomID, messageID, fromAgentID, toAgentID pgtype.UUID) (bool, error) {
+	tag, err := q.db.Exec(ctx, `
+		UPDATE chat_room_message_claim
+		SET owner_agent_id = $5, room_task_id = NULL, state = 'claimed', updated_at = now()
+		WHERE claim_key = $1 AND room_id = $2 AND message_id = $3
+		  AND owner_agent_id = $4 AND state = 'claimed'`,
+		claimKey, roomID, messageID, fromAgentID, toAgentID)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// RevertChatRoomMessageClaim restores claim ownership after a fallback task
+// failed to enqueue.
+func (q *Queries) RevertChatRoomMessageClaim(ctx context.Context, claimKey string, roomID, messageID, fromAgentID, toAgentID, previousTaskID pgtype.UUID) (bool, error) {
+	tag, err := q.db.Exec(ctx, `
+		UPDATE chat_room_message_claim
+		SET owner_agent_id = $5, room_task_id = $6, updated_at = now()
+		WHERE claim_key = $1 AND room_id = $2 AND message_id = $3
+		  AND owner_agent_id = $4 AND state = 'claimed'`,
+		claimKey, roomID, messageID, fromAgentID, toAgentID, previousTaskID)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+const chatRoomTaskFallbackColumns = `
+	id, room_id, trigger_message_id, primary_room_task_id, primary_agent_id,
+	fallback_agent_id, state, reason, triggered_room_task_id, triggered_at,
+	created_at, updated_at`
+
+func scanChatRoomTaskFallback(row pgx.Row) (ChatRoomTaskFallback, error) {
+	var f ChatRoomTaskFallback
+	err := row.Scan(&f.ID, &f.RoomID, &f.TriggerMessageID, &f.PrimaryRoomTaskID,
+		&f.PrimaryAgentID, &f.FallbackAgentID, &f.State, &f.Reason,
+		&f.TriggeredRoomTaskID, &f.TriggeredAt, &f.CreatedAt, &f.UpdatedAt)
+	return f, err
+}
+
+type CreateChatRoomTaskFallbackParams struct {
+	ID                pgtype.UUID
+	RoomID            pgtype.UUID
+	TriggerMessageID  pgtype.UUID
+	PrimaryRoomTaskID pgtype.UUID
+	PrimaryAgentID    pgtype.UUID
+	FallbackAgentID   pgtype.UUID
+	Reason            string
+}
+
+// CreateChatRoomTaskFallback records a standby member once per (room, trigger
+// message, fallback agent). Repeated dispatch or duplicate seconds become
+// no-ops.
+func (q *Queries) CreateChatRoomTaskFallback(ctx context.Context, arg CreateChatRoomTaskFallbackParams) (ChatRoomTaskFallback, bool, error) {
+	if arg.Reason == "" {
+		arg.Reason = "conditional"
+	}
+	row := q.db.QueryRow(ctx, `
+		INSERT INTO chat_room_task_fallback (id, room_id, trigger_message_id, primary_room_task_id,
+			primary_agent_id, fallback_agent_id, reason)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)
+		ON CONFLICT (room_id, trigger_message_id, fallback_agent_id) DO UPDATE
+		SET primary_room_task_id = COALESCE(chat_room_task_fallback.primary_room_task_id, EXCLUDED.primary_room_task_id),
+		    primary_agent_id = EXCLUDED.primary_agent_id,
+		    updated_at = now()
+		WHERE chat_room_task_fallback.state = 'standby'
+		RETURNING `+chatRoomTaskFallbackColumns,
+		arg.ID, arg.RoomID, arg.TriggerMessageID, arg.PrimaryRoomTaskID,
+		arg.PrimaryAgentID, arg.FallbackAgentID, arg.Reason)
+	f, err := scanChatRoomTaskFallback(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ChatRoomTaskFallback{}, false, nil
+	}
+	if err != nil {
+		return ChatRoomTaskFallback{}, false, err
+	}
+	return f, true, nil
+}
+
+func (q *Queries) ListStandbyChatRoomTaskFallbacksForTask(ctx context.Context, roomID, primaryTaskID, triggerMessageID, primaryAgentID pgtype.UUID) ([]ChatRoomTaskFallback, error) {
+	rows, err := q.db.Query(ctx, `
+		SELECT `+chatRoomTaskFallbackColumns+` FROM chat_room_task_fallback
+		WHERE room_id = $1 AND state = 'standby'
+		  AND (primary_room_task_id = $2
+		       OR (primary_room_task_id IS NULL AND trigger_message_id = $3 AND primary_agent_id = $4))
+		ORDER BY created_at ASC, id ASC`, roomID, primaryTaskID, triggerMessageID, primaryAgentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ChatRoomTaskFallback
+	for rows.Next() {
+		f, err := scanChatRoomTaskFallback(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+func (q *Queries) MarkChatRoomTaskFallbackTriggered(ctx context.Context, id, primaryAgentID pgtype.UUID) (ChatRoomTaskFallback, bool, error) {
+	f, err := scanChatRoomTaskFallback(q.db.QueryRow(ctx, `
+		UPDATE chat_room_task_fallback
+		SET state = 'triggered', triggered_at = now(), updated_at = now()
+		WHERE id = $1 AND state = 'standby' AND primary_agent_id = $2
+		RETURNING `+chatRoomTaskFallbackColumns, id, primaryAgentID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ChatRoomTaskFallback{}, false, nil
+	}
+	if err != nil {
+		return ChatRoomTaskFallback{}, false, err
+	}
+	return f, true, nil
+}
+
+func (q *Queries) AttachChatRoomTaskFallbackResult(ctx context.Context, id, roomTaskID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, `
+		UPDATE chat_room_task_fallback
+		SET triggered_room_task_id = $2, updated_at = now() WHERE id = $1`, id, roomTaskID)
+	return err
+}
+
+func (q *Queries) RevertTriggeredChatRoomTaskFallback(ctx context.Context, id pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, `
+		UPDATE chat_room_task_fallback
+		SET state = 'standby', triggered_at = NULL, triggered_room_task_id = NULL, updated_at = now()
+		WHERE id = $1 AND state = 'triggered'`, id)
+	return err
+}
+
+func (q *Queries) CancelStandbyChatRoomTaskFallbacks(ctx context.Context, roomID, primaryTaskID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, `
+		UPDATE chat_room_task_fallback
+		SET state = 'cancelled', updated_at = now()
+		WHERE room_id = $1 AND primary_room_task_id = $2 AND state = 'standby'`, roomID, primaryTaskID)
+	return err
+}
+
+// ReassignStandbyChatRoomTaskFallbacks moves remaining standby members to the
+// newly promoted fallback task so a second failure/timeout can promote the
+// next standby, while keeping the already-triggered row unchanged.
+func (q *Queries) ReassignStandbyChatRoomTaskFallbacks(ctx context.Context, roomID, oldPrimaryTaskID, newPrimaryTaskID, newPrimaryAgentID, promotedAgentID pgtype.UUID, reason string) error {
+	_, err := q.db.Exec(ctx, `
+		UPDATE chat_room_task_fallback
+		SET primary_room_task_id = $3,
+		    primary_agent_id = $4,
+		    reason = CASE WHEN $6 <> '' THEN $6 ELSE reason END,
+		    updated_at = now()
+		WHERE room_id = $1 AND primary_room_task_id = $2
+		  AND state = 'standby' AND fallback_agent_id <> $5`,
+		roomID, oldPrimaryTaskID, newPrimaryTaskID, newPrimaryAgentID, promotedAgentID, reason)
+	return err
 }

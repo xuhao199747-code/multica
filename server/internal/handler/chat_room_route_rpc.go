@@ -412,7 +412,7 @@ func (h *Handler) routeChatRoomMessageAsync(
 		}
 		return
 	}
-	created := h.dispatchRoomMessageTargets(ctx, room, msg, userID, route.Targets, route.Mode, route.Greeting)
+	created := h.dispatchRoomMessageTargetsWithFallbacks(ctx, room, msg, userID, route.Targets, route.Mode, route.Greeting, route.Fallbacks, route.FallbackReason)
 	if len(created) > 0 {
 		h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
 			"room_id": uuidToString(room.ID),

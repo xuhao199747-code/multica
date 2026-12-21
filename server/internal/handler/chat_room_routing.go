@@ -58,9 +58,11 @@ type roomMemberInfo struct {
 }
 
 type roomMessageRoute struct {
-	Mode     string // mention, mention_all, natural_all, plain_callout, reply, continue, single, duty_route, leader_fallback
-	Targets  []roomMemberInfo
-	Greeting bool
+	Mode           string // mention, mention_all, mention_parallel, mention_fallback, natural_all, plain_callout, reply, continue, single, duty_route, leader_fallback
+	Targets        []roomMemberInfo
+	Fallbacks      []roomMemberInfo
+	FallbackReason string
+	Greeting       bool
 }
 
 func (h *Handler) availableRoomMemberInfos(ctx context.Context, members []db.ChatRoomMember) []roomMemberInfo {
@@ -166,6 +168,159 @@ func matchRoomMentions(content string, infos []roomMemberInfo) (targets []roomMe
 		}
 	}
 	return targets, false
+}
+
+// matchRoomMentionsOrdered returns explicit @mentions in the order they appear
+// in the message text. Canonical mention links and plain @name tokens share
+// one deduplicated order so the first @ is stable regardless of roster order.
+func matchRoomMentionsOrdered(content string, infos []roomMemberInfo) []roomMemberInfo {
+	byID := make(map[string]roomMemberInfo, len(infos))
+	for _, info := range infos {
+		byID[strings.ToLower(uuidToString(info.Member.AgentID))] = info
+	}
+	type hit struct {
+		pos  int
+		info roomMemberInfo
+	}
+	var hits []hit
+	lower := strings.ToLower(content)
+	masked := []byte(lower)
+	for _, idx := range chatRoomMentionLinkRe.FindAllStringSubmatchIndex(content, -1) {
+		if len(idx) < 4 {
+			continue
+		}
+		id := strings.ToLower(content[idx[2]:idx[3]])
+		if info, ok := byID[id]; ok {
+			hits = append(hits, hit{pos: idx[0], info: info})
+		}
+		// Mask the whole markdown link so the plain "@名字" inside its label
+		// is not counted a second time.
+		for i := idx[0]; i < idx[1] && i < len(masked); i++ {
+			masked[i] = ' '
+		}
+	}
+	candidates := roomNameCandidates(infos)
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return len([]rune(candidates[i].name)) > len([]rune(candidates[j].name))
+	})
+	for _, cand := range candidates {
+		needle := []byte("@" + strings.ToLower(cand.name))
+		if len(needle) == 0 {
+			continue
+		}
+		for {
+			from := 0
+			found := -1
+			// Release spans already consumed by longer names are masked with
+			// spaces, so scan the remaining visible bytes linearly.
+			for from+len(needle) <= len(masked) {
+				idx := -1
+				for i := from; i+len(needle) <= len(masked); i++ {
+					match := true
+					for j := range needle {
+						if masked[i+j] != needle[j] {
+							match = false
+							break
+						}
+					}
+					if match {
+						idx = i
+						break
+					}
+				}
+				if idx < 0 {
+					break
+				}
+				found = idx
+				break
+			}
+			if found < 0 {
+				break
+			}
+			hits = append(hits, hit{pos: found, info: cand.info})
+			for i := found; i < found+len(needle) && i < len(masked); i++ {
+				masked[i] = ' '
+			}
+		}
+	}
+	sort.SliceStable(hits, func(i, j int) bool { return hits[i].pos < hits[j].pos })
+	seen := map[string]bool{}
+	out := make([]roomMemberInfo, 0, len(hits))
+	for _, h := range hits {
+		key := strings.ToLower(uuidToString(h.info.Member.AgentID))
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, h.info)
+	}
+	return out
+}
+
+// roomParallelMentionCues are explicit "everyone/multiple people work in
+// parallel" expressions. When a multi-@ message matches one of these, all
+// mentioned members are dispatched at once as before.
+var roomParallelMentionCues = []string{
+	"你们都", "你们俩", "你俩", "两位都", "两个都", "都出来", "都来", "都上",
+	"一起看", "一起做", "一起改", "一起处理", "一起聊", "一起讨论", "一起搞",
+	"一起完成", "一起上", "一起", "同时", "并行", "分别", "各自", "分头", "分工",
+	"全员", "全体", "所有人", "大家", "all",
+}
+
+// roomConditionalFallbackCues describe a primary + conditional standby
+// instruction such as "如果还是卡着，@B 直接接手" or "不行找 @B".
+var roomConditionalFallbackCues = []string{
+	"如果", "要是", "万一", "实在不行", "真不行", "不行", "卡住", "卡着", "卡了", "卡顿",
+	"搞不定", "没搞定", "处理不了", "解决不了", "失败", "超时", "无响应", "没响应",
+	"接手", "兜底", "备选", "备用", "再找", "再让", "再叫", "需要帮忙", "求助",
+	"支援", "顶一下", "忙不过来", "如果还是",
+}
+
+func isRoomParallelMentionCue(content string) bool {
+	normalized := normalizeRoomCueText(content)
+	if normalized == "" {
+		return false
+	}
+	for _, cue := range roomParallelMentionCues {
+		if strings.Contains(normalized, cue) {
+			return true
+		}
+	}
+	return false
+}
+
+func isRoomConditionalFallbackCue(content string) bool {
+	normalized := normalizeRoomCueText(content)
+	if normalized == "" {
+		return false
+	}
+	for _, cue := range roomConditionalFallbackCues {
+		if strings.Contains(normalized, cue) {
+			return true
+		}
+	}
+	return false
+}
+
+func roomMentionRouteResolution(content string, infos []roomMemberInfo) (targets, fallbacks []roomMemberInfo, all bool, mode, fallbackReason string) {
+	if containsRoomAllMention(content) {
+		return append([]roomMemberInfo(nil), infos...), nil, true, "mention_all", ""
+	}
+	ordered := matchRoomMentionsOrdered(content, infos)
+	switch len(ordered) {
+	case 0:
+		return nil, nil, false, "", ""
+	case 1:
+		return ordered, nil, false, "mention", ""
+	}
+	if isRoomParallelMentionCue(content) {
+		return ordered, nil, false, "mention_parallel", ""
+	}
+	reason := "ambiguous"
+	if isRoomConditionalFallbackCue(content) {
+		reason = "conditional"
+	}
+	return ordered[:1], ordered[1:], false, "mention_fallback", reason
 }
 
 // roomMemberNameCandidates returns the full roster name plus a conservative
@@ -440,12 +595,17 @@ func (h *Handler) resolveRoomMessageRoute(
 	if len(infos) == 0 {
 		return roomMessageRoute{}, nil
 	}
-	mentions, all := matchRoomMentions(content, infos)
+	mentions, fallbacks, all, mentionMode, fallbackReason := roomMentionRouteResolution(content, infos)
 	if all {
 		return roomMessageRoute{Mode: "mention_all", Targets: mentions}, nil
 	}
 	if len(mentions) > 0 {
-		return roomMessageRoute{Mode: "mention", Targets: mentions}, nil
+		return roomMessageRoute{
+			Mode:           mentionMode,
+			Targets:        mentions,
+			Fallbacks:      fallbacks,
+			FallbackReason: fallbackReason,
+		}, nil
 	}
 	if isRoomNaturalAllCall(content) {
 		return roomMessageRoute{Mode: "natural_all", Targets: infos}, nil
@@ -560,6 +720,26 @@ func roomInstructionForRoute(triggerContent, mode string) string {
 	return triggerContent
 }
 
+// roomRouteAllowsParallel reports whether a route mode intentionally wakes
+// multiple members at the same time. Exclusive routes claim the whole message
+// so only one agent can execute it; parallel routes claim per (message, agent)
+// so an explicit @all or "你们一起/分别" broadcast still wakes everyone.
+func roomRouteAllowsParallel(mode string, targetCount int) bool {
+	switch mode {
+	case "mention_all", "mention_parallel", "natural_all", "plain_callout", "route_auto":
+		return true
+	}
+	return mode == "mention" && targetCount > 1
+}
+
+func roomMessageClaimKey(roomID, messageID, agentID pgtype.UUID, parallel bool) string {
+	base := "room:" + uuidToString(roomID) + ":msg:" + uuidToString(messageID)
+	if parallel {
+		return base + ":agent:" + uuidToString(agentID)
+	}
+	return base
+}
+
 // dispatchRoomMessageTargets enqueues visible root tasks for the selected
 // members and records auto_routed metadata so their completion is treated as a
 // direct group reply (no forced leader summary).
@@ -572,6 +752,24 @@ func (h *Handler) dispatchRoomMessageTargets(
 	mode string,
 	greeting bool,
 ) []db.ChatRoomTask {
+	return h.dispatchRoomMessageTargetsWithFallbacks(ctx, room, triggerMsg, requestedBy, targets, mode, greeting, nil, "")
+}
+
+// dispatchRoomMessageTargetsWithFallbacks adds DAWE-108 message claims and
+// standby fallbacks on top of ordinary dispatch. The first target owns the
+// exclusive claim for the trigger message; any extra mention is only recorded
+// as standby. Parallel routes keep claiming per target so @all is unchanged.
+func (h *Handler) dispatchRoomMessageTargetsWithFallbacks(
+	ctx context.Context,
+	room db.ChatRoom,
+	triggerMsg db.ChatRoomMessage,
+	requestedBy pgtype.UUID,
+	targets []roomMemberInfo,
+	mode string,
+	greeting bool,
+	fallbacks []roomMemberInfo,
+	fallbackReason string,
+) []db.ChatRoomTask {
 	created := make([]db.ChatRoomTask, 0, len(targets))
 	targetIDs := make([]string, 0, len(targets))
 	targetNames := make([]string, 0, len(targets))
@@ -579,18 +777,26 @@ func (h *Handler) dispatchRoomMessageTargets(
 		targetIDs = append(targetIDs, uuidToString(target.Member.AgentID))
 		targetNames = append(targetNames, target.Agent.Name)
 	}
+	fallbackIDs := make([]string, 0, len(fallbacks))
+	fallbackNames := make([]string, 0, len(fallbacks))
+	for _, fb := range fallbacks {
+		fallbackIDs = append(fallbackIDs, uuidToString(fb.Member.AgentID))
+		fallbackNames = append(fallbackNames, fb.Agent.Name)
+	}
 	source := "duty_route"
 	switch mode {
-	case "mention", "mention_all", "natural_all", "plain_callout", "reply", "single":
+	case "mention", "mention_all", "mention_parallel", "mention_fallback", "natural_all", "plain_callout", "reply", "single":
 		source = "explicit_rule"
-	case "continue":
+	case "continue", "fallback_standby":
 		source = "explicit_rule"
 	case "leader_fallback":
 		source = "fallback"
 	case "route_leader", "route_continue", "route_auto":
 		source = "duty_route"
 	}
+	parallel := roomRouteAllowsParallel(mode, len(targets))
 	var failedTargets []string
+	var primaryTaskID pgtype.UUID
 	for _, target := range targets {
 		// DAWE-100: an online runtime that advertises the reserved room_reply
 		// lane gets a real-time reply lane. If that runtime is offline, fail
@@ -602,21 +808,70 @@ func (h *Handler) dispatchRoomMessageTargets(
 			failedTargets = append(failedTargets, fmt.Sprintf("%s（离线）", target.Agent.Name))
 			continue
 		}
+		var claim db.ChatRoomMessageClaim
+		hasClaim := false
+		claimKey := roomMessageClaimKey(room.ID, triggerMsg.ID, target.Member.AgentID, parallel)
+		if triggerMsg.ID.Valid {
+			c, won, cerr := h.Queries.ClaimChatRoomMessage(ctx, dbid.NewV7(), room.ID, triggerMsg.ID, target.Member.AgentID, claimKey)
+			if cerr != nil {
+				slog.Warn("chat room: claim message failed",
+					"room_id", uuidToString(room.ID),
+					"agent_id", uuidToString(target.Member.AgentID),
+					"mode", mode, "error", cerr)
+				failedTargets = append(failedTargets, target.Agent.Name)
+				continue
+			}
+			if !won {
+				// Atomic rejection: another agent already owns this message.
+				// Record the late/second target as a standby instead of
+				// creating a second task.
+				if !parallel {
+					if existing, gerr := h.Queries.GetChatRoomMessageClaimByKey(ctx, claimKey); gerr == nil {
+						_, _, _ = h.Queries.CreateChatRoomTaskFallback(ctx, db.CreateChatRoomTaskFallbackParams{
+							ID:                dbid.NewV7(),
+							RoomID:            room.ID,
+							TriggerMessageID:  triggerMsg.ID,
+							PrimaryRoomTaskID: existing.RoomTaskID,
+							PrimaryAgentID:    existing.OwnerAgentID,
+							FallbackAgentID:   target.Member.AgentID,
+							Reason:            "claim_conflict",
+						})
+					}
+				}
+				slog.Info("chat room: duplicate dispatch claim rejected",
+					"room_id", uuidToString(room.ID),
+					"message_id", uuidToString(triggerMsg.ID),
+					"agent_id", uuidToString(target.Member.AgentID),
+					"mode", mode)
+				continue
+			}
+			claim = c
+			hasClaim = true
+		}
 		instruction := roomInstructionForRoute(triggerMsg.Content, mode)
 		if strings.TrimSpace(instruction) == "" {
 			instruction = "大王发来了附件，请查看并回应。"
 		}
 		expected := roomExpectedReply(target.Member.Role, greeting, mode)
+		meta := map[string]any{
+			"route_source":       source,
+			"route_target_ids":   targetIDs,
+			"route_target_names": targetNames,
+		}
+		if len(fallbacks) > 0 {
+			meta["fallback_agent_ids"] = fallbackIDs
+			meta["fallback_agent_names"] = fallbackNames
+			meta["fallback_reason"] = fallbackReason
+		}
 		roomTask, terr := h.createAndEnqueueRoomRootTask(
 			ctx, room, target.Member.AgentID, target.Member.Role,
 			instruction, expected, triggerMsg.ID, requestedBy, false,
-			roomTaskMetadata(true, mode, map[string]any{
-				"route_source":       source,
-				"route_target_ids":   targetIDs,
-				"route_target_names": targetNames,
-			}),
+			roomTaskMetadata(true, mode, meta),
 		)
 		if terr != nil {
+			if hasClaim {
+				_ = h.Queries.ReleaseChatRoomMessageClaim(ctx, claim.ID)
+			}
 			slog.Warn("chat room: enqueue routed root task failed",
 				"room_id", uuidToString(room.ID),
 				"agent_id", uuidToString(target.Member.AgentID),
@@ -624,7 +879,40 @@ func (h *Handler) dispatchRoomMessageTargets(
 			failedTargets = append(failedTargets, target.Agent.Name)
 			continue
 		}
+		if hasClaim {
+			if aerr := h.Queries.AttachChatRoomMessageClaimTask(ctx, claim.ID, roomTask.ID); aerr != nil {
+				slog.Warn("chat room: attach claim task failed",
+					"room_id", uuidToString(room.ID),
+					"room_task_id", uuidToString(roomTask.ID), "error", aerr)
+			}
+		}
+		if !primaryTaskID.Valid {
+			primaryTaskID = roomTask.ID
+		}
 		created = append(created, roomTask)
+	}
+	if len(created) > 0 && len(fallbacks) > 0 && triggerMsg.ID.Valid && len(targets) == 1 {
+		for _, fb := range fallbacks {
+			if _, _, ferr := h.Queries.CreateChatRoomTaskFallback(ctx, db.CreateChatRoomTaskFallbackParams{
+				ID:                dbid.NewV7(),
+				RoomID:            room.ID,
+				TriggerMessageID:  triggerMsg.ID,
+				PrimaryRoomTaskID: primaryTaskID,
+				PrimaryAgentID:    targets[0].Member.AgentID,
+				FallbackAgentID:   fb.Member.AgentID,
+				Reason:            fallbackReason,
+			}); ferr != nil {
+				slog.Warn("chat room: record fallback standby failed",
+					"room_id", uuidToString(room.ID),
+					"fallback_agent_id", uuidToString(fb.Member.AgentID), "error", ferr)
+			}
+		}
+	}
+	// If the primary could not be dispatched at all (offline/no runtime) and a
+	// standby exists, hand the user's message to the standby immediately.
+	if len(created) == 0 && len(fallbacks) > 0 && triggerMsg.ID.Valid && len(targets) == 1 {
+		return h.dispatchRoomMessageTargetsWithFallbacks(ctx, room, triggerMsg, requestedBy,
+			fallbacks[:1], "mention_fallback", greeting, fallbacks[1:], "primary_dispatch_failed")
 	}
 	if len(failedTargets) > 0 {
 		h.postRoomSystemMessage(ctx, room, fmt.Sprintf("这条消息暂时没能交给：%s。请稍后再试或 @ 其他成员。", strings.Join(failedTargets, "、")))

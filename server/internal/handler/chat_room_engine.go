@@ -313,9 +313,16 @@ func (h *Handler) chatRoomAfterTaskTerminal(ctx context.Context, agentTaskID pgt
 	switch status {
 	case "failed":
 		if rt.State == "running" || rt.State == "queued" {
-			_, _ = h.Queries.UpdateChatRoomTaskState(ctx, rt.ID, "failed", pgtype.UUID{}, pgtype.UUID{})
+			if updated, uerr := h.Queries.UpdateChatRoomTaskState(ctx, rt.ID, "failed", pgtype.UUID{}, pgtype.UUID{}); uerr == nil {
+				rt = updated
+			}
 		}
 		if h.fallbackReminderTask(ctx, room, rt) {
+			return
+		}
+		// DAWE-108: a failed primary hands the same trigger message to its
+		// standby before showing the generic retry notice.
+		if len(h.triggerRoomTaskFallbacks(ctx, room, rt, "failed")) > 0 {
 			return
 		}
 		seq, serr := h.Queries.NextChatRoomSequence(ctx, room.ID)
@@ -347,6 +354,9 @@ func (h *Handler) chatRoomAfterTaskTerminal(ctx context.Context, agentTaskID pgt
 			h.publishChatRoom(protocol.EventChatRoomUpdated, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
 				"room_id": uuidToString(room.ID),
 			})
+			// DAWE-108: promote a standby only when the primary explicitly asks
+			// for help, otherwise release the standby for this turn.
+			h.handleRoomTaskCompletionFallback(ctx, room, fresh)
 			// DAWE-78: a leader reply that @mentions members pulls them in
 			// naturally on the server (also works on legacy 0.13.0 runtimes
 			// without the room CLI).

@@ -151,3 +151,30 @@ type ChatRoomRoutineRun struct {
 	FinishedAt       pgtype.Timestamptz `json:"finished_at"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 }
+
+type ChatRoomMessageClaim struct {
+	ID           pgtype.UUID        `json:"id"`
+	RoomID       pgtype.UUID        `json:"room_id"`
+	MessageID    pgtype.UUID        `json:"message_id"`
+	ClaimKey     string             `json:"claim_key"`
+	OwnerAgentID pgtype.UUID        `json:"owner_agent_id"`
+	RoomTaskID   pgtype.UUID        `json:"room_task_id"`
+	State        string             `json:"state"`
+	CreatedAt    pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
+}
+
+type ChatRoomTaskFallback struct {
+	ID                  pgtype.UUID        `json:"id"`
+	RoomID              pgtype.UUID        `json:"room_id"`
+	TriggerMessageID    pgtype.UUID        `json:"trigger_message_id"`
+	PrimaryRoomTaskID   pgtype.UUID        `json:"primary_room_task_id"`
+	PrimaryAgentID      pgtype.UUID        `json:"primary_agent_id"`
+	FallbackAgentID     pgtype.UUID        `json:"fallback_agent_id"`
+	State               string             `json:"state"`
+	Reason              string             `json:"reason"`
+	TriggeredRoomTaskID pgtype.UUID        `json:"triggered_room_task_id"`
+	TriggeredAt         pgtype.Timestamptz `json:"triggered_at"`
+	CreatedAt           pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt           pgtype.Timestamptz `json:"updated_at"`
+}
