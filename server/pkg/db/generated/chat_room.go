@@ -18,6 +18,7 @@ import (
 const chatRoomColumns = `
 	id, workspace_id, project_id, squad_id, creator_id, lead_agent_id,
 	title, instructions, status, next_sequence, last_read_sequence, memory_reviewed_through, pinned_at,
+	last_visible_reply_agent_id, last_visible_reply_at, last_visible_reply_source, routing_started_at,
 	created_at, updated_at`
 
 // chatRoomVisibleMessageFilter hides legacy system route hints ("这题交给 XX")
@@ -31,6 +32,7 @@ func scanChatRoom(row pgx.Row) (ChatRoom, error) {
 	err := row.Scan(
 		&r.ID, &r.WorkspaceID, &r.ProjectID, &r.SquadID, &r.CreatorID, &r.LeadAgentID,
 		&r.Title, &r.Instructions, &r.Status, &r.NextSequence, &r.LastReadSequence, &r.MemoryReviewedThrough, &r.PinnedAt,
+		&r.LastVisibleReplyAgentID, &r.LastVisibleReplyAt, &r.LastVisibleReplySource, &r.RoutingStartedAt,
 		&r.CreatedAt, &r.UpdatedAt,
 	)
 	return r, err
@@ -80,6 +82,7 @@ func (q *Queries) ListChatRoomsByCreator(ctx context.Context, workspaceID, creat
 		SELECT chat_room.id, chat_room.workspace_id, chat_room.project_id, chat_room.squad_id,
 		       chat_room.creator_id, chat_room.lead_agent_id, chat_room.title, chat_room.instructions,
 		       chat_room.status, chat_room.next_sequence, chat_room.last_read_sequence, chat_room.memory_reviewed_through, chat_room.pinned_at,
+		       chat_room.last_visible_reply_agent_id, chat_room.last_visible_reply_at, chat_room.last_visible_reply_source, chat_room.routing_started_at,
 		       chat_room.created_at, chat_room.updated_at,
 		       COALESCE(lm.content, ''),
 		       COALESCE(lm.sender_type, ''),
@@ -112,6 +115,7 @@ func (q *Queries) ListChatRoomsByCreator(ctx context.Context, workspaceID, creat
 		if err := rows.Scan(
 			&r.ID, &r.WorkspaceID, &r.ProjectID, &r.SquadID, &r.CreatorID, &r.LeadAgentID,
 			&r.Title, &r.Instructions, &r.Status, &r.NextSequence, &r.LastReadSequence, &r.MemoryReviewedThrough, &r.PinnedAt,
+			&r.LastVisibleReplyAgentID, &r.LastVisibleReplyAt, &r.LastVisibleReplySource, &r.RoutingStartedAt,
 			&r.CreatedAt, &r.UpdatedAt,
 			&r.LastMessageContent, &r.LastMessageSenderType, &r.LastMessageSenderID, &r.LastMessageAt,
 			&r.MemberCount, &r.PendingApprovalCount, &r.ActiveTaskCount,
@@ -1052,44 +1056,43 @@ func (q *Queries) ClaimChatRoomTaskNotification(ctx context.Context, id pgtype.U
 	return tag.RowsAffected() > 0, nil
 }
 
-// ClaimChatRoomTaskTerminal claims the single post-terminal handling for a
-// completed or failed hidden task (for example the leader routing decision)
-// even when the task ended in a non-completed state.
-func (q *Queries) ClaimChatRoomTaskTerminal(ctx context.Context, id pgtype.UUID) (bool, error) {
+// SetChatRoomRoutingStartedAt records the transient model-routing wait state
+// on the room. It replaces the old hidden route task as the assigning
+// indicator source and is cleared on every exit path.
+func (q *Queries) SetChatRoomRoutingStartedAt(ctx context.Context, roomID pgtype.UUID, at pgtype.Timestamptz) error {
+	_, err := q.db.Exec(ctx, `UPDATE chat_room SET routing_started_at = $2 WHERE id = $1`, roomID, at)
+	return err
+}
+
+// ClearStaleChatRoomRoutingStartedAt drops the transient routing wait state
+// left behind by a crashed server process so the UI indicator cannot linger.
+func (q *Queries) ClearStaleChatRoomRoutingStartedAt(ctx context.Context, before time.Time) (int64, error) {
 	tag, err := q.db.Exec(ctx, `
-		UPDATE chat_room_task SET result_notified = true, updated_at = now()
-		WHERE id = $1 AND result_notified = false AND state IN ('completed', 'failed', 'cancelled')`, id)
+		UPDATE chat_room SET routing_started_at = NULL
+		WHERE routing_started_at IS NOT NULL AND routing_started_at < $1`, before)
 	if err != nil {
-		return false, err
+		return 0, err
 	}
-	return tag.RowsAffected() > 0, nil
+	return tag.RowsAffected(), nil
 }
 
-// HasActiveChatRoomTaskByKind reports whether a room currently has a
-// queued or running task of the given kind. Backed by an indexed SQL EXISTS
-// rather than scanning a recent task page in Go.
-func (q *Queries) HasActiveChatRoomTaskByKind(ctx context.Context, roomID pgtype.UUID, kind string) (bool, error) {
-	var exists bool
-	err := q.db.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM chat_room_task
-			WHERE room_id = $1 AND kind = $2 AND state IN ('queued', 'running')
-		)`, roomID, kind).Scan(&exists)
-	return exists, err
+// ClearChatRoomRoutingStartedAt clears the transient assigning state.
+func (q *Queries) ClearChatRoomRoutingStartedAt(ctx context.Context, roomID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, `UPDATE chat_room SET routing_started_at = NULL WHERE id = $1`, roomID)
+	return err
 }
 
-// ListStaleChatRoomRouteTasks returns only active route tasks whose creation
-// time is older than the route deadline, so a dedicated short-interval sweeper
-// can enforce the hard fallback SLA independently of the other task types.
-func (q *Queries) ListStaleChatRoomRouteTasks(ctx context.Context, routeBefore time.Time, limit int) ([]ChatRoomTask, error) {
-	rows, err := q.db.Query(ctx, `
-		SELECT `+chatRoomTaskColumns+` FROM chat_room_task
-		WHERE state IN ('queued', 'running') AND kind = 'route' AND created_at < $1
-		ORDER BY created_at ASC LIMIT $2`, routeBefore, limit)
-	if err != nil {
-		return nil, err
-	}
-	return scanChatRoomTasks(rows)
+// UpdateChatRoomLastVisibleReply atomically records the latest visible reply
+// target for no-@ continuation. A single UPDATE keeps the agent/time/source
+// triple consistent across simultaneous completions and restarts.
+func (q *Queries) UpdateChatRoomLastVisibleReply(ctx context.Context, roomID, agentID pgtype.UUID, source string, at time.Time) error {
+	_, err := q.db.Exec(ctx, `
+		UPDATE chat_room
+		SET last_visible_reply_agent_id = $2,
+		    last_visible_reply_at = $3,
+		    last_visible_reply_source = $4
+		WHERE id = $1`, roomID, agentID, at, source)
+	return err
 }
 
 // DutyAgentBinding marks a user agent as the platform-level hidden duty agent.

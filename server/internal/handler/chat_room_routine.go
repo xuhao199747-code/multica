@@ -1076,9 +1076,9 @@ func (h *Handler) DispatchChatRoomRoutineForPlan(ctx context.Context, routineArg
 			return fail(rerr)
 		}
 		if route.Mode == "duty_route" {
-			// A scheduled routine must deliver reliably; keep the
-			// hidden route reserved for live human messages and fall back to
-			// the leader when no explicit target matched.
+			// DAWE-99: the lightweight model route is a live-send path with a
+			// short wait budget. A scheduled routine must deliver reliably, so
+			// it falls back to the leader when no explicit rule matched.
 			route = h.roomLeaderFallbackRoute(ctx, room, members)
 		}
 		targets = route.Targets

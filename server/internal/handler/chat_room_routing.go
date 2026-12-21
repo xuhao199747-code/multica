@@ -16,15 +16,25 @@ import (
 	"github.com/multica-ai/multica/server/internal/service"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/dbid"
-	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
-// DAWE-91 room routing. Hard rules only cover explicit instructions (explicit
-// @mentions, @all/natural all-calls, direct name callouts, reply-to, continue,
-// single-member rooms). Every other message goes to the workspace duty agent's
-// hidden model routing turn; when it is unavailable or returns an invalid
-// decision we fall back to the room leader. There is no server-side LLM path
-// and no keyword-based member selection.
+// DAWE-91 / DAWE-99 room routing. Deterministic rules resolve explicit
+// instructions synchronously; every remaining message goes through the online
+// workspace duty runtime as a lightweight server→daemon request/response
+// (never a hidden task row) and falls back to the room leader on any failure.
+// There is no server-side LLM path and no keyword-based member selection.
+//
+// Decision order:
+//   1. @all / natural all-call
+//   2. explicit @member / direct plain-name callout
+//   3. reply to a message -> the replied agent
+//   4. single-member room -> that member
+//   5. "继续/接着做" -> effective original owner (never hidden maintenance or
+//      leader-fallback tasks); if no valid owner, continue to the route layer
+//   6. continuation: within the window (default 10m) the last visible member
+//      reply is online and available -> the same member (mode continue)
+//   7. lightweight model routing via the duty runtime (duty_route)
+//   8. leader fallback
 
 const (
 	chatRoomRouteMaxTargets         = 4
@@ -240,6 +250,38 @@ func containsRoomAllMention(content string) bool {
 		strings.Contains(content, "@所有人")
 }
 
+// roomTaskUsesFallbackRoute reports whether a visible task was created as a
+// leader fallback rather than by an explicit rule or model decision. Leader
+// fallback replies never establish either a continue-owner or continuation
+// target.
+func roomTaskUsesFallbackRoute(t db.ChatRoomTask) bool {
+	if len(t.Metadata) == 0 {
+		return false
+	}
+	var meta struct {
+		RouteMode   string `json:"route_mode"`
+		RouteSource string `json:"route_source"`
+	}
+	if err := json.Unmarshal(t.Metadata, &meta); err != nil {
+		return false
+	}
+	return meta.RouteMode == "leader_fallback" || meta.RouteSource == "fallback"
+}
+
+func roomTaskUsesReminderRoute(t db.ChatRoomTask) bool {
+	if len(t.Metadata) == 0 {
+		return false
+	}
+	var meta struct {
+		RouteMode   string `json:"route_mode"`
+		RouteSource string `json:"route_source"`
+	}
+	if err := json.Unmarshal(t.Metadata, &meta); err != nil {
+		return false
+	}
+	return meta.RouteMode == "reminder" || meta.RouteSource == "reminder"
+}
+
 func roomLatestTaskOwner(ctx context.Context, h *Handler, room db.ChatRoom, infos []roomMemberInfo) (roomMemberInfo, bool) {
 	tasks, err := h.Queries.ListChatRoomTasks(ctx, room.ID, 60)
 	if err != nil {
@@ -257,7 +299,15 @@ func roomLatestTaskOwner(ctx context.Context, h *Handler, room db.ChatRoom, info
 		if t.State == "failed" || t.State == "cancelled" {
 			continue
 		}
+		if roomTaskUsesFallbackRoute(t) || roomTaskUsesReminderRoute(t) {
+			continue
+		}
 		if info, ok := roomMemberInfoByID(infos, t.OwnerAgentID); ok {
+			// An offline/unavailable original owner is not a valid continue
+			// target: return to the route layer instead of queueing blindly.
+			if !h.roomMemberOnlineAvailable(ctx, info) {
+				return roomMemberInfo{}, false
+			}
 			return info, true
 		}
 	}
@@ -375,10 +425,8 @@ func matchRoomPlainNameCallouts(content string, infos []roomMemberInfo) []roomMe
 	return out
 }
 
-// resolveRoomMessageRoute implements the explicit-instruction routing order:
-// @all -> explicit @members -> natural all-call -> plain name callout ->
-// reply-to member -> continue owner -> single member -> duty model route ->
-// leader fallback.
+// resolveRoomMessageRoute implements the deterministic-first routing order
+// documented at the top of this file. It never writes a route task.
 func (h *Handler) resolveRoomMessageRoute(
 	ctx context.Context,
 	room db.ChatRoom,
@@ -408,24 +456,36 @@ func (h *Handler) resolveRoomMessageRoute(
 			return roomMessageRoute{Mode: "reply", Targets: []roomMemberInfo{info}}, nil
 		}
 	}
+	if len(infos) == 1 {
+		return roomMessageRoute{Mode: "single", Targets: infos}, nil
+	}
 	if isRoomContinueIntent(content) {
 		if info, ok := roomLatestTaskOwner(ctx, h, room, infos); ok {
 			return roomMessageRoute{Mode: "continue", Targets: []roomMemberInfo{info}}, nil
 		}
+		// No valid original owner: an explicit "继续" returns to the route
+		// layer rather than continuing an unrelated recent replier.
+		return h.roomModelRouteOrLeader(ctx, room, infos), nil
 	}
-	if len(infos) == 1 {
-		return roomMessageRoute{Mode: "single", Targets: infos}, nil
+	if info, ok := h.roomContinuationTarget(ctx, room, infos); ok {
+		return roomMessageRoute{Mode: "continue", Targets: []roomMemberInfo{info}}, nil
+	}
+	return h.roomModelRouteOrLeader(ctx, room, infos), nil
+}
+
+// roomModelRouteOrLeader selects the lightweight model route only when the
+// workspace duty agent is enabled, online, available, and its runtime
+// advertises the lightweight route capability. Otherwise the leader answers
+// immediately (old 0.13.0 runtimes never wait for an unsupported request).
+func (h *Handler) roomModelRouteOrLeader(ctx context.Context, room db.ChatRoom, infos []roomMemberInfo) roomMessageRoute {
+	if duty, derr := h.resolveChatRoomDutyAgent(ctx, room.WorkspaceID); derr == nil &&
+		duty.Config.Enabled && duty.Available && dutyRouteRPCSupported(duty) && h.ChatRoomRouteCaller != nil {
+		return roomMessageRoute{Mode: "duty_route"}
 	}
 	if info, ok := roomLeaderInfo(infos, room); ok {
-		// Only the workspace duty agent may run model-assisted routing. When
-		// it is unconfigured, disabled, offline, or unsupported, fall back to
-		// the room leader directly — never to a server-side LLM path.
-		if duty, derr := h.resolveChatRoomDutyAgent(ctx, room.WorkspaceID); derr == nil && duty.Config.Enabled && duty.Available {
-			return roomMessageRoute{Mode: "duty_route"}, nil
-		}
-		return roomMessageRoute{Mode: "leader_fallback", Targets: []roomMemberInfo{info}}, nil
+		return roomMessageRoute{Mode: "leader_fallback", Targets: []roomMemberInfo{info}}
 	}
-	return roomMessageRoute{Mode: "leader_fallback", Targets: infos[:1]}, nil
+	return roomMessageRoute{Mode: "leader_fallback", Targets: infos[:1]}
 }
 
 // roomLeaderFallbackRoute builds the immediate leader-only route used when a
@@ -659,83 +719,6 @@ func truncateRoomRunes(s string, max int) string {
 	return string(r[:max]) + "…"
 }
 
-func (h *Handler) enqueueRoomRouteTask(ctx context.Context, room db.ChatRoom, triggerMsg db.ChatRoomMessage, requestedBy pgtype.UUID) (db.ChatRoomTask, error) {
-	members, err := h.Queries.ListChatRoomMembers(ctx, room.ID)
-	if err != nil {
-		return db.ChatRoomTask{}, err
-	}
-	infos := h.availableRoomMemberInfos(ctx, members)
-	instruction := h.buildRoomRoutingInstruction(ctx, room, infos, triggerMsg)
-	meta, _ := json.Marshal(map[string]any{
-		"trigger_content":  triggerMsg.Content,
-		"trigger_sequence": triggerMsg.Sequence,
-	})
-	rt, err := h.Queries.CreateChatRoomTask(ctx, db.CreateChatRoomTaskParams{
-		ID:               dbid.NewV7(),
-		RoomID:           room.ID,
-		OwnerAgentID:     room.LeadAgentID,
-		Kind:             service.ChatRoomInternalKindRoute,
-		State:            "queued",
-		Instruction:      instruction,
-		ExpectedResult:   "路由决策 JSON only.",
-		TriggerMessageID: triggerMsg.ID,
-		RequestedByType:  "member",
-		RequestedByID:    requestedBy,
-		Metadata:         meta,
-	})
-	if err != nil {
-		return db.ChatRoomTask{}, err
-	}
-	return h.enqueueRoomTask(ctx, room, rt)
-}
-
-// enqueueDutyRoomRouteTask creates the hidden route task owned by the
-// workspace duty agent. The partial unique index on (room_id, kind) for active
-// hidden tasks guarantees concurrent sends produce at most one active route;
-// callers fall back to the leader when created is false.
-func (h *Handler) enqueueDutyRoomRouteTask(
-	ctx context.Context,
-	room db.ChatRoom,
-	triggerMsg db.ChatRoomMessage,
-	requestedBy pgtype.UUID,
-	dutyAgentID pgtype.UUID,
-) (db.ChatRoomTask, bool, error) {
-	members, err := h.Queries.ListChatRoomMembers(ctx, room.ID)
-	if err != nil {
-		return db.ChatRoomTask{}, false, err
-	}
-	infos := h.availableRoomMemberInfos(ctx, members)
-	instruction := chatRoomRoutingSystemPrompt + "\n\n" + h.buildRoomRoutingInstruction(ctx, room, infos, triggerMsg)
-	meta, _ := json.Marshal(map[string]any{
-		"trigger_content":  triggerMsg.Content,
-		"trigger_sequence": triggerMsg.Sequence,
-		"duty_agent_id":    uuidToString(dutyAgentID),
-	})
-	rt, created, err := h.Queries.CreateChatRoomInternalTaskIfAbsent(ctx, db.CreateChatRoomTaskParams{
-		ID:               dbid.NewV7(),
-		RoomID:           room.ID,
-		OwnerAgentID:     dutyAgentID,
-		Kind:             service.ChatRoomInternalKindRoute,
-		Instruction:      instruction,
-		ExpectedResult:   "路由决策 JSON only.",
-		TriggerMessageID: triggerMsg.ID,
-		RequestedByType:  "member",
-		RequestedByID:    requestedBy,
-		Metadata:         meta,
-	})
-	if err != nil {
-		return db.ChatRoomTask{}, false, err
-	}
-	if !created {
-		return db.ChatRoomTask{}, false, nil
-	}
-	enqueued, err := h.enqueueRoomTask(ctx, room, rt)
-	if err != nil {
-		return enqueued, false, err
-	}
-	return enqueued, true, nil
-}
-
 type roomRouteReminder struct {
 	Text     string `json:"text"`
 	FireAt   string `json:"fire_at"`
@@ -836,261 +819,6 @@ func resolveRoomRouteAgent(token string, infos []roomMemberInfo) (roomMemberInfo
 		}
 	}
 	return roomMemberInfo{}, false
-}
-
-func (h *Handler) mergeRoomRouteTaskMetadata(ctx context.Context, rt db.ChatRoomTask, fields map[string]any) {
-	if len(fields) == 0 {
-		return
-	}
-	raw, _ := json.Marshal(fields)
-	if err := h.Queries.UpdateChatRoomTaskMetadata(ctx, rt.ID, raw); err != nil {
-		slog.Warn("chat room route: update task metadata failed",
-			"room_id", uuidToString(rt.RoomID), "room_task_id", uuidToString(rt.ID), "error", err)
-	}
-}
-
-// chatRoomRouteTaskTerminal applies a hidden routing task result. It is
-// single-shot via ClaimChatRoomTaskTerminal and always falls back to the leader
-// on any failure, invalid output, unknown/ambiguous member, or empty target.
-func (h *Handler) chatRoomRouteTaskTerminal(ctx context.Context, room db.ChatRoom, rt db.ChatRoomTask, status string, agentTaskID pgtype.UUID) {
-	if status == "failed" && rt.State != "failed" && rt.State != "cancelled" && rt.State != "completed" {
-		if updated, uerr := h.Queries.UpdateChatRoomTaskState(ctx, rt.ID, "failed", pgtype.UUID{}, pgtype.UUID{}); uerr == nil {
-			rt = updated
-		}
-	}
-	claimed, err := h.Queries.ClaimChatRoomTaskTerminal(ctx, rt.ID)
-	if err != nil || !claimed {
-		return
-	}
-	fallback := func(reason string, extra map[string]any) {
-		fields := map[string]any{
-			"route_source":          "duty_route",
-			"route_fallback_reason": reason,
-		}
-		for k, v := range extra {
-			fields[k] = v
-		}
-		h.mergeRoomRouteTaskMetadata(ctx, rt, fields)
-		h.applyRoomRouteFallback(ctx, room, rt)
-	}
-	if status == "failed" {
-		fallback("task_failed", nil)
-		return
-	}
-	if status != "completed" {
-		return
-	}
-	agentTask, err := h.Queries.GetAgentTask(ctx, agentTaskID)
-	if err != nil {
-		fallback("result_missing", nil)
-		return
-	}
-	var payload protocol.TaskCompletedPayload
-	if err := json.Unmarshal(agentTask.Result, &payload); err != nil {
-		fallback("result_invalid", nil)
-		return
-	}
-	output := strings.TrimSpace(utilDecodeEscapedAgentOutput(payload.Output))
-	decision, err := parseRoomRouteDecision(output)
-	if err != nil {
-		slog.Warn("chat room route: invalid output, falling back to leader",
-			"room_id", uuidToString(room.ID), "room_task_id", uuidToString(rt.ID), "error", err)
-		fallback("invalid_output", map[string]any{
-			"route_output": truncateRoomRunes(output, 1000),
-			"route_error":  err.Error(),
-		})
-		return
-	}
-	triggerMsg, err := h.roomRouteTriggerMessage(ctx, room, rt)
-	if err != nil {
-		slog.Warn("chat room route: trigger message missing",
-			"room_id", uuidToString(room.ID), "room_task_id", uuidToString(rt.ID), "error", err)
-		return
-	}
-	members, err := h.Queries.ListChatRoomMembers(ctx, room.ID)
-	if err != nil {
-		fallback("members_unavailable", nil)
-		return
-	}
-	infos := h.availableRoomMemberInfos(ctx, members)
-	if len(infos) == 0 {
-		return
-	}
-	requestedBy := rt.RequestedByID
-	if !requestedBy.Valid {
-		requestedBy = room.CreatorID
-	}
-
-	switch decision.Action {
-	case "remind":
-		if decision.Reminder == nil {
-			fallback("invalid_reminder", map[string]any{"route_decision": decision})
-			return
-		}
-		wakeup, localFireAt, tz, cerr := h.createRoomReminderFromRoute(ctx, room, rt, triggerMsg, *decision.Reminder)
-		if cerr != nil {
-			slog.Warn("chat room route: create reminder failed",
-				"room_id", uuidToString(room.ID), "room_task_id", uuidToString(rt.ID), "error", cerr)
-			fallback("reminder_create_failed", map[string]any{"route_decision": decision})
-			return
-		}
-		h.mergeRoomRouteTaskMetadata(ctx, rt, map[string]any{
-			"route_source":       "duty_route",
-			"route_decision":     decision,
-			"reminder_id":        uuidToString(wakeup.ID),
-			"wakeup_id":          uuidToString(wakeup.ID),
-			"reminder_fire_at":   localFireAt.Format(time.RFC3339),
-			"reminder_timezone":  tz,
-			"route_target_ids":   []string{},
-			"route_target_names": []string{},
-		})
-		h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{"room_id": uuidToString(room.ID)})
-		return
-	case "continue":
-		if owner, ok := roomLatestTaskOwner(ctx, h, room, infos); ok {
-			created := h.dispatchRoomMessageTargets(ctx, room, triggerMsg, requestedBy, []roomMemberInfo{owner}, "route_continue", false)
-			if len(created) > 0 {
-				h.mergeRoomRouteTaskMetadata(ctx, rt, map[string]any{
-					"route_source":       "duty_route",
-					"route_decision":     decision,
-					"route_target_ids":   []string{uuidToString(owner.Member.AgentID)},
-					"route_target_names": []string{owner.Agent.Name},
-				})
-				h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{"room_id": uuidToString(room.ID)})
-				return
-			}
-		}
-		fallback("no_continue_owner", map[string]any{"route_decision": decision})
-		return
-	case "leader":
-		if info, ok := roomLeaderInfo(infos, room); ok {
-			created := h.dispatchRoomMessageTargets(ctx, room, triggerMsg, requestedBy, []roomMemberInfo{info}, "route_leader", false)
-			if len(created) > 0 {
-				h.mergeRoomRouteTaskMetadata(ctx, rt, map[string]any{
-					"route_source":       "duty_route",
-					"route_decision":     decision,
-					"route_target_ids":   []string{uuidToString(info.Member.AgentID)},
-					"route_target_names": []string{info.Agent.Name},
-				})
-				h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{"room_id": uuidToString(room.ID)})
-				return
-			}
-		}
-		fallback("leader_unavailable", map[string]any{"route_decision": decision})
-		return
-	case "reply":
-		var targets []roomMemberInfo
-		seen := map[string]bool{}
-		unknown := false
-		for _, token := range decision.Agents {
-			info, ok := resolveRoomRouteAgent(token, infos)
-			if !ok {
-				unknown = true
-				break
-			}
-			key := uuidToString(info.Member.AgentID)
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			targets = append(targets, info)
-		}
-		if unknown {
-			fallback("unknown_agent", map[string]any{"route_decision": decision})
-			return
-		}
-		if len(targets) == 0 || len(targets) > chatRoomRouteMaxTargets {
-			fallback("invalid_target_count", map[string]any{"route_decision": decision})
-			return
-		}
-		created := h.dispatchRoomMessageTargets(ctx, room, triggerMsg, requestedBy, targets, "route_auto", false)
-		if len(created) == 0 {
-			fallback("dispatch_failed", map[string]any{"route_decision": decision})
-			return
-		}
-		targetIDs := make([]string, 0, len(targets))
-		targetNames := make([]string, 0, len(targets))
-		for _, t := range targets {
-			targetIDs = append(targetIDs, uuidToString(t.Member.AgentID))
-			targetNames = append(targetNames, t.Agent.Name)
-		}
-		h.mergeRoomRouteTaskMetadata(ctx, rt, map[string]any{
-			"route_source":       "duty_route",
-			"route_decision":     decision,
-			"route_target_ids":   targetIDs,
-			"route_target_names": targetNames,
-		})
-		h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{"room_id": uuidToString(room.ID)})
-		return
-	default:
-		fallback("invalid_action", map[string]any{"route_decision": decision})
-		return
-	}
-}
-
-func (h *Handler) roomRouteTriggerMessage(ctx context.Context, room db.ChatRoom, rt db.ChatRoomTask) (db.ChatRoomMessage, error) {
-	if rt.TriggerMessageID.Valid {
-		if msg, err := h.Queries.GetChatRoomMessage(ctx, rt.TriggerMessageID); err == nil && msg.RoomID == room.ID {
-			return msg, nil
-		}
-	}
-	var meta struct {
-		TriggerContent  string `json:"trigger_content"`
-		TriggerSequence int64  `json:"trigger_sequence"`
-	}
-	_ = json.Unmarshal(rt.Metadata, &meta)
-	if strings.TrimSpace(meta.TriggerContent) == "" {
-		return db.ChatRoomMessage{}, fmt.Errorf("route task %s missing trigger message", uuidToString(rt.ID))
-	}
-	// Fall back to a synthetic in-memory trigger for dispatch instruction.
-	return db.ChatRoomMessage{
-		RoomID:      room.ID,
-		Sequence:    meta.TriggerSequence,
-		SenderType:  "member",
-		SenderID:    room.CreatorID,
-		Content:     meta.TriggerContent,
-		MessageKind: "message",
-	}, nil
-}
-
-// applyRoomRouteFallback hands the original message to the leader as a normal
-// visible reply. It is idempotent per trigger message so a timed-out route and
-// a late completion can never double-dispatch.
-func (h *Handler) applyRoomRouteFallback(ctx context.Context, room db.ChatRoom, rt db.ChatRoomTask) {
-	triggerMsg, err := h.roomRouteTriggerMessage(ctx, room, rt)
-	if err != nil {
-		slog.Warn("chat room route fallback: trigger message missing", "room_id", uuidToString(room.ID), "room_task_id", uuidToString(rt.ID), "error", err)
-		return
-	}
-	// Never duplicate a visible task already created for this trigger message.
-	if tasks, terr := h.Queries.ListChatRoomTasks(ctx, room.ID, 100); terr == nil {
-		for _, t := range tasks {
-			if service.IsInternalChatRoomKind(t.Kind) {
-				continue
-			}
-			if t.TriggerMessageID.Valid && triggerMsg.ID.Valid && uuidToString(t.TriggerMessageID) == uuidToString(triggerMsg.ID) {
-				return
-			}
-		}
-	}
-	members, err := h.Queries.ListChatRoomMembers(ctx, room.ID)
-	if err != nil {
-		return
-	}
-	infos := h.availableRoomMemberInfos(ctx, members)
-	leader, ok := roomLeaderInfo(infos, room)
-	if !ok {
-		return
-	}
-	requestedBy := rt.RequestedByID
-	if !requestedBy.Valid {
-		requestedBy = room.CreatorID
-	}
-	created := h.dispatchRoomMessageTargets(ctx, room, triggerMsg, requestedBy, []roomMemberInfo{leader}, "leader_fallback", false)
-	if len(created) == 0 {
-		return
-	}
-	h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{"room_id": uuidToString(room.ID)})
 }
 
 // ---- Leader reply @member parsing (works on old 0.13.0 runtimes) ----

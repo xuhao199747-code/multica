@@ -3,7 +3,9 @@ package handler
 import (
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
@@ -272,5 +274,60 @@ func TestParseRoomRememberForgetCommands(t *testing.T) {
 		if _, ok := parseRoomForgetCommand(input); ok {
 			t.Errorf("parseRoomForgetCommand(%q) should not match normal prose", input)
 		}
+	}
+}
+
+func TestRoomRoutingPendingUsesTransientRoomField(t *testing.T) {
+	now := time.Now()
+	pending := db.ChatRoom{RoutingStartedAt: pgtype.Timestamptz{Time: now, Valid: true}}
+	if !roomRoutingPending(pending) {
+		t.Fatal("fresh routing_started_at should report routing pending")
+	}
+	empty := db.ChatRoom{}
+	if roomRoutingPending(empty) {
+		t.Fatal("room without routing_started_at must not report routing pending")
+	}
+	stale := db.ChatRoom{RoutingStartedAt: pgtype.Timestamptz{Time: now.Add(-chatRoomRoutingPendingStaleAfter - time.Second), Valid: true}}
+	if roomRoutingPending(stale) {
+		t.Fatal("stale routing_started_at must expire instead of sticking forever")
+	}
+}
+
+func TestRoomRoutingEnvOverrides(t *testing.T) {
+	t.Setenv(chatRoomRouteBudgetEnv, "")
+	t.Setenv(chatRoomRouteCoalesceEnv, "")
+	t.Setenv(chatRoomContinuationWindowEnv, "")
+	if got := chatRoomRouteWaitBudget(); got != defaultChatRoomRouteWaitBudget {
+		t.Fatalf("default route budget = %s", got)
+	}
+	if got := chatRoomContinuationWindow(); got != 10*time.Minute {
+		t.Fatalf("default continuation window = %s, want 10m", got)
+	}
+	t.Setenv(chatRoomRouteBudgetEnv, "2500")
+	t.Setenv(chatRoomRouteCoalesceEnv, "0")
+	t.Setenv(chatRoomContinuationWindowEnv, "60000")
+	if got := chatRoomRouteWaitBudget(); got != 2500*time.Millisecond {
+		t.Fatalf("override route budget = %s, want 2.5s", got)
+	}
+	if got := chatRoomRouteCoalesceWindow(); got != 0 {
+		t.Fatalf("override coalesce window = %s, want 0", got)
+	}
+	if got := chatRoomContinuationWindow(); got != time.Minute {
+		t.Fatalf("override continuation window = %s, want 1m", got)
+	}
+}
+
+func TestRoomTaskRouteMetadataClassification(t *testing.T) {
+	fallback := db.ChatRoomTask{Metadata: []byte(`{"route_mode":"leader_fallback","route_source":"fallback"}`)}
+	if !roomTaskUsesFallbackRoute(fallback) {
+		t.Fatal("leader_fallback metadata not detected")
+	}
+	reminder := db.ChatRoomTask{Metadata: []byte(`{"route_mode":"reminder","route_source":"reminder"}`)}
+	if roomTaskUsesFallbackRoute(reminder) || !roomTaskUsesReminderRoute(reminder) {
+		t.Fatal("reminder metadata misclassified")
+	}
+	normal := db.ChatRoomTask{Metadata: []byte(`{"route_mode":"continue","route_source":"explicit_rule"}`)}
+	if roomTaskUsesFallbackRoute(normal) || roomTaskUsesReminderRoute(normal) {
+		t.Fatal("explicit rule task misclassified")
 	}
 }

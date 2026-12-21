@@ -148,6 +148,9 @@ func (h *Handler) roomReminderTargets(
 			return nil
 		}
 		if route.Mode == "duty_route" {
+			// DAWE-99: reminder fire delivery is server-scheduled and has no
+			// live send waiting on a lightweight runtime route; fall back to
+			// the leader when no deterministic rule matched.
 			route = h.roomLeaderFallbackRoute(ctx, room, members)
 		}
 		if len(route.Targets) > 0 {

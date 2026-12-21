@@ -200,6 +200,21 @@ func (d *Daemon) runTaskWakeupConnection(ctx context.Context, runtimeIDs []strin
 			return nil, errWSRPCWriteBufferFull
 		}
 	})
+	// routeSend carries server→daemon chat room route responses over the
+	// same single-writer queue as RPC/heartbeat frames.
+	routeSend := func(frame []byte) bool {
+		sendMu.Lock()
+		defer sendMu.Unlock()
+		if sendClosed {
+			return false
+		}
+		select {
+		case writes <- &wsOutbound{data: frame}:
+			return true
+		default:
+			return false
+		}
+	}
 	// A (re)connect may be a freshly-upgraded server: re-probe the batch claim
 	// route rather than staying on the legacy fallback forever (MUL-4257).
 	d.batchClaimUnsupported.Store(false)
@@ -213,7 +228,7 @@ func (d *Daemon) runTaskWakeupConnection(ctx context.Context, runtimeIDs []strin
 
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- d.readTaskWakeupMessagesForConnection(conn, taskWakeups, wsRPCGeneration)
+		errCh <- d.readTaskWakeupMessagesForConnectionWithRoute(conn, taskWakeups, wsRPCGeneration, routeSend)
 	}()
 
 	// Defer cleanup must shut goroutines down in this order:
@@ -386,6 +401,10 @@ func (d *Daemon) readTaskWakeupMessages(conn *websocket.Conn, taskWakeups chan<-
 }
 
 func (d *Daemon) readTaskWakeupMessagesForConnection(conn *websocket.Conn, taskWakeups chan<- taskWakeup, wsRPCGeneration uint64) error {
+	return d.readTaskWakeupMessagesForConnectionWithRoute(conn, taskWakeups, wsRPCGeneration, nil)
+}
+
+func (d *Daemon) readTaskWakeupMessagesForConnectionWithRoute(conn *websocket.Conn, taskWakeups chan<- taskWakeup, wsRPCGeneration uint64, routeSend func([]byte) bool) error {
 	d.configureTaskWakeupReadLiveness(conn)
 	for {
 		_, raw, err := conn.ReadMessage()
@@ -477,6 +496,18 @@ func (d *Daemon) readTaskWakeupMessagesForConnection(conn *websocket.Conn, taskW
 				continue
 			}
 			d.wsRPC.deliver(resp)
+		case protocol.EventDaemonChatRoomRouteRequest:
+			var req protocol.ChatRoomRouteRequestPayload
+			if err := json.Unmarshal(msg.Payload, &req); err != nil || req.RequestID == "" {
+				d.logger.Debug("chat room route request invalid payload", "error", err)
+				continue
+			}
+			if routeSend == nil {
+				continue
+			}
+			// Own goroutine: the one-shot model call must not stall the read
+			// pump for other frames on this connection.
+			go d.handleChatRoomRouteRequest(req, routeSend)
 		}
 	}
 }

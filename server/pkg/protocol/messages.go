@@ -129,6 +129,11 @@ const (
 	// run with the fixed duty prompt only, no agent persona/skills/MCP, and
 	// provider-level tool restrictions that hard-block write side effects.
 	DaemonCapabilityChatRoomDutyIsolatedV1 = "chat-room-duty-isolated-v1"
+	// DaemonCapabilityChatRoomRouteV1 advertises that the daemon answers the
+	// lightweight server→daemon group-chat route request over its existing WS
+	// connection using its own configured model. Older runtimes (including
+	// 0.13.0) omit it; the server then uses rule routing + leader fallback.
+	DaemonCapabilityChatRoomRouteV1 = "chat-room-route-v1"
 
 	TaskSupplementFailureTurnNotStarted   = "turn_not_started"
 	TaskSupplementFailureProviderRejected = "provider_rejected"
@@ -624,4 +629,65 @@ type DaemonHeartbeatPendingLocalSkills struct {
 type DaemonHeartbeatPendingLocalSkillImport struct {
 	ID       string `json:"id"`
 	SkillKey string `json:"skill_key"`
+}
+
+// ChatRoomRouteMemberPayload is one roster member in a lightweight group-chat
+// route request. Responsibilities come from the existing Agent/Squad profile
+// description; no per-room hand-written duty config is needed.
+type ChatRoomRouteMemberPayload struct {
+	AgentID     string `json:"agent_id"`
+	Name        string `json:"name"`
+	Role        string `json:"role"`
+	Description string `json:"description,omitempty"`
+	IsLeader    bool   `json:"is_leader,omitempty"`
+}
+
+// ChatRoomRouteMessagePayload is one recent visible room message sent to the
+// route model. Only the minimum needed context is included.
+type ChatRoomRouteMessagePayload struct {
+	Sequence   int64  `json:"sequence"`
+	SenderType string `json:"sender_type"`
+	SenderName string `json:"sender_name,omitempty"`
+	Content    string `json:"content"`
+	Kind       string `json:"kind,omitempty"`
+}
+
+// ChatRoomRouteOpenTaskPayload is one active visible room task.
+type ChatRoomRouteOpenTaskPayload struct {
+	OwnerAgentID string `json:"owner_agent_id"`
+	OwnerName    string `json:"owner_name,omitempty"`
+	Kind         string `json:"kind"`
+	State        string `json:"state"`
+}
+
+// ChatRoomRouteRequestPayload is the server→daemon lightweight routing request.
+// Prompt carries the fixed strict-JSON routing instruction; the structured
+// fields mirror the same room context and carry no unrelated sensitive data.
+type ChatRoomRouteRequestPayload struct {
+	RequestID       string                         `json:"request_id"`
+	RuntimeID       string                         `json:"runtime_id"`
+	WorkspaceID     string                         `json:"workspace_id"`
+	RoomID          string                         `json:"room_id"`
+	Title           string                         `json:"title"`
+	Instructions    string                         `json:"instructions,omitempty"`
+	LeadName        string                         `json:"lead_name,omitempty"`
+	Members         []ChatRoomRouteMemberPayload   `json:"members"`
+	RecentMessages  []ChatRoomRouteMessagePayload  `json:"recent_messages,omitempty"`
+	OpenTasks       []ChatRoomRouteOpenTaskPayload `json:"open_tasks,omitempty"`
+	TriggerSequence int64                          `json:"trigger_sequence"`
+	TriggerContent  string                         `json:"trigger_content"`
+	CoalescedCount  int                            `json:"coalesced_count,omitempty"`
+	Prompt          string                         `json:"prompt"`
+	Model           string                         `json:"model,omitempty"`
+	TimeoutMs       int64                          `json:"timeout_ms,omitempty"`
+}
+
+// ChatRoomRouteResponsePayload is the daemon→server reply. Output is the raw
+// model output; the server strictly parses the route decision JSON, and any
+// transport error/empty output falls back to the room leader.
+type ChatRoomRouteResponsePayload struct {
+	RequestID string `json:"request_id"`
+	RuntimeID string `json:"runtime_id"`
+	Output    string `json:"output,omitempty"`
+	Error     string `json:"error,omitempty"`
 }

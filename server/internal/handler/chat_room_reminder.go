@@ -8,6 +8,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/service"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
@@ -56,8 +57,8 @@ func parseRoomReminderFireAt(rem roomRouteReminder) (time.Time, *time.Location, 
 func (h *Handler) createRoomReminderFromRoute(
 	ctx context.Context,
 	room db.ChatRoom,
-	rt db.ChatRoomTask,
 	triggerMsg db.ChatRoomMessage,
+	requester pgtype.UUID,
 	rem roomRouteReminder,
 ) (db.ChatWakeup, time.Time, string, error) {
 	fireAtUTC, loc, tz, err := parseRoomReminderFireAt(rem)
@@ -68,10 +69,13 @@ func (h *Handler) createRoomReminderFromRoute(
 		return db.ChatWakeup{}, time.Time{}, "", errors.New("reminder trigger message is missing")
 	}
 	text := strings.TrimSpace(rem.Text)
-	requester := rt.RequestedByID
 	if !requester.Valid {
 		requester = room.CreatorID
 	}
+	// DAWE-99: reminders are created from the lightweight runtime route, so
+	// there is no hidden source route task anymore. SourceRoomMessageID still
+	// ties the wakeup to the triggering human message and the service's
+	// room-content dedupe keeps repeated routing idempotent.
 	created, err := h.chatWakeups().CreateRoom(ctx, room.ID, service.RoomWakeupCreate{
 		ChatWakeupInput: service.ChatWakeupInput{
 			Title:       text,
@@ -79,7 +83,6 @@ func (h *Handler) createRoomReminderFromRoute(
 			At:          &fireAtUTC,
 		},
 		RequesterID:         requester,
-		SourceRoomTaskID:    rt.ID,
 		SourceRoomMessageID: triggerMsg.ID,
 		TargetMode:          "route",
 		Timezone:            tz,

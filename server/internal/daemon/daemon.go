@@ -711,6 +711,11 @@ type Daemon struct {
 	// detached, callers fall back to HTTP.
 	wsRPC *wsRPCClient
 
+	// chatRoomRouteFn optionally overrides the one-shot model execution used
+	// by server→daemon lightweight group-chat routing (DAWE-99). Nil runs the
+	// runtime's configured provider CLI without creating a task.
+	chatRoomRouteFn func(ctx context.Context, req protocol.ChatRoomRouteRequestPayload) (string, error)
+
 	// batchClaimUnsupported is set once a batch claim gets a 404 from the
 	// server (no /api/daemon/tasks/claim route — an un-upgraded server), so
 	// subsequent polls skip WS+batch and use the legacy per-runtime claim

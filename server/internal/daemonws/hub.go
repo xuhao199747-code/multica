@@ -3,6 +3,7 @@ package daemonws
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -384,6 +385,9 @@ type Hub struct {
 	rpcMu sync.RWMutex
 	onRPC RPCHandler
 
+	routeMu      sync.Mutex
+	routePending map[string]chan protocol.ChatRoomRouteResponsePayload
+
 	kindMu       sync.RWMutex
 	kindRecorder MessageKindRecorder
 }
@@ -403,6 +407,7 @@ func NewHub() *Hub {
 		byWorkspace:        make(map[string]map[*client]bool),
 		byUser:             make(map[string]map[*client]bool),
 		runtimeGoneSeenIDs: make(map[string]struct{}, runtimeGoneDedupCapacity),
+		routePending:       make(map[string]chan protocol.ChatRoomRouteResponsePayload),
 	}
 }
 
@@ -447,6 +452,72 @@ func (h *Hub) rpcHandler() RPCHandler {
 // SetMessageKindRecorder installs an optional callback fired exactly once per
 // inbound daemon WebSocket frame. Used by the metrics layer to count traffic
 // by handler kind without hard-coupling the hub to any specific collector.
+// CallChatRoomRoute sends one lightweight group-chat route request to a live
+// daemon connection for runtimeID and waits for its correlated response. The
+// request never enters the task queue. A missing connection, write failure,
+// disconnect, timeout, or ctx cancellation returns an error so the caller
+// falls back to the room leader; callers must treat every error as "no
+// decision" and never retry into a duplicate dispatch.
+func (h *Hub) CallChatRoomRoute(ctx context.Context, runtimeID string, req protocol.ChatRoomRouteRequestPayload) (protocol.ChatRoomRouteResponsePayload, error) {
+	if h == nil || runtimeID == "" || req.RequestID == "" {
+		return protocol.ChatRoomRouteResponsePayload{}, errors.New("chat room route: request unavailable")
+	}
+	frame, err := json.Marshal(protocol.Message{
+		Type:    protocol.EventDaemonChatRoomRouteRequest,
+		Payload: mustMarshalRaw(req),
+	})
+	if err != nil {
+		return protocol.ChatRoomRouteResponsePayload{}, err
+	}
+	ch := make(chan protocol.ChatRoomRouteResponsePayload, 1)
+	h.routeMu.Lock()
+	if h.routePending == nil {
+		h.routePending = make(map[string]chan protocol.ChatRoomRouteResponsePayload)
+	}
+	h.routePending[req.RequestID] = ch
+	h.routeMu.Unlock()
+	defer func() {
+		h.routeMu.Lock()
+		delete(h.routePending, req.RequestID)
+		h.routeMu.Unlock()
+	}()
+
+	h.mu.RLock()
+	var target *client
+	for c := range h.byRuntime[runtimeID] {
+		if c.trySend(frame) {
+			target = c
+			break
+		}
+	}
+	h.mu.RUnlock()
+	if target == nil {
+		return protocol.ChatRoomRouteResponsePayload{}, errors.New("chat room route: runtime offline")
+	}
+	select {
+	case resp := <-ch:
+		return resp, nil
+	case <-ctx.Done():
+		return protocol.ChatRoomRouteResponsePayload{}, ctx.Err()
+	}
+}
+
+func (h *Hub) deliverChatRoomRouteResponse(resp protocol.ChatRoomRouteResponsePayload) {
+	if h == nil || resp.RequestID == "" {
+		return
+	}
+	h.routeMu.Lock()
+	ch := h.routePending[resp.RequestID]
+	h.routeMu.Unlock()
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- resp:
+	default:
+	}
+}
+
 func (h *Hub) SetMessageKindRecorder(rec MessageKindRecorder) {
 	if h == nil {
 		return
@@ -1058,6 +1129,13 @@ func (c *client) handleFrame(raw []byte) {
 		c.handleHeartbeatFrame(msg.Payload)
 	case protocol.EventDaemonRPCRequest:
 		c.handleRPCFrame(msg.Payload)
+	case protocol.EventDaemonChatRoomRouteResponse:
+		var resp protocol.ChatRoomRouteResponsePayload
+		if err := json.Unmarshal(msg.Payload, &resp); err != nil {
+			slog.Debug("daemon chat room route response invalid payload", "error", err, "daemon_id", c.identity.DaemonID)
+			return
+		}
+		c.hub.deliverChatRoomRouteResponse(resp)
 	default:
 		// Unknown app messages are intentionally ignored for forward
 		// compatibility with future daemon → server message types.

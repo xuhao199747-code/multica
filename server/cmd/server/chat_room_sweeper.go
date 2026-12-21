@@ -10,7 +10,6 @@ import (
 
 const (
 	chatRoomSweepInterval       = 30 * time.Second
-	chatRoomRouteSweepInterval  = handler.ChatRoomRouteSweepInterval
 	chatRoomMaintenanceInterval = 5 * time.Second
 )
 
@@ -22,16 +21,6 @@ func runChatRoomSweeper(ctx context.Context, h *handler.Handler, timeout time.Du
 	runPeriodicSweep(ctx, chatRoomSweepInterval, func() {
 		if n := h.SweepStaleChatRoomTasks(ctx, timeout, 100); n > 0 {
 			slog.Info("chat room sweeper: closed stale room tasks", "count", n)
-		}
-	})
-}
-
-// runChatRoomRouteSweeper enforces the hard route-fallback deadline (~32s)
-// with a dedicated short sweep interval instead of waiting for the 30s sweeper.
-func runChatRoomRouteSweeper(ctx context.Context, h *handler.Handler, timeout time.Duration) {
-	runPeriodicSweep(ctx, chatRoomRouteSweepInterval, func() {
-		if n := h.SweepStaleChatRoomRouteTasks(ctx, timeout, 100); n > 0 {
-			slog.Info("chat room route sweeper: timed out routes handed to leader", "count", n)
 		}
 	})
 }

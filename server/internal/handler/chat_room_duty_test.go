@@ -19,13 +19,14 @@ import (
 	"github.com/multica-ai/multica/server/internal/testutil"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/dbid"
+	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
 func createDutyAgentTestFixture(t *testing.T) (agentID, runtimeID string) {
 	t.Helper()
 	runtimeID = dbfx.Runtime(t, uniqueRoomName("DutyRuntime"), testutil.Cols{
 		"provider": "opencode",
-		"metadata": testutil.Raw(`'{"cli_version":"0.16.0-phase1.79","capabilities":["chat-room-v1","chat-room-internal-v1","chat-room-duty-v1","chat-room-duty-isolated-v1","rpc-v1"]}'::jsonb`),
+		"metadata": testutil.Raw(`'{"cli_version":"0.16.0-phase1.79","capabilities":["chat-room-v1","chat-room-internal-v1","chat-room-duty-v1","chat-room-duty-isolated-v1","chat-room-route-v1","rpc-v1"]}'::jsonb`),
 		"status":   "online",
 	})
 	agentID = dbfx.Agent(t, uniqueRoomName("DutyAgent"), runtimeID, testutil.Cols{
@@ -37,6 +38,80 @@ func createDutyAgentTestFixture(t *testing.T) (agentID, runtimeID string) {
 		"mcp_config":      testutil.Raw("'[]'::jsonb"),
 	})
 	return agentID, runtimeID
+}
+
+type fakeChatRoomRouteCaller struct {
+	mu      sync.Mutex
+	calls   []protocol.ChatRoomRouteRequestPayload
+	handler func(ctx context.Context, runtimeID string, req protocol.ChatRoomRouteRequestPayload) (protocol.ChatRoomRouteResponsePayload, error)
+}
+
+func (f *fakeChatRoomRouteCaller) CallChatRoomRoute(ctx context.Context, runtimeID string, req protocol.ChatRoomRouteRequestPayload) (protocol.ChatRoomRouteResponsePayload, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, req)
+	fn := f.handler
+	f.mu.Unlock()
+	var resp protocol.ChatRoomRouteResponsePayload
+	var err error
+	if fn != nil {
+		resp, err = fn(ctx, runtimeID, req)
+	} else {
+		resp = protocol.ChatRoomRouteResponsePayload{RequestID: req.RequestID, RuntimeID: runtimeID}
+	}
+	if resp.RequestID == "" {
+		resp.RequestID = req.RequestID
+	}
+	if resp.RuntimeID == "" {
+		resp.RuntimeID = runtimeID
+	}
+	return resp, err
+}
+
+func (f *fakeChatRoomRouteCaller) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.calls)
+}
+
+func (f *fakeChatRoomRouteCaller) requestAt(i int) protocol.ChatRoomRouteRequestPayload {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if i < 0 || i >= len(f.calls) {
+		return protocol.ChatRoomRouteRequestPayload{}
+	}
+	return f.calls[i]
+}
+
+func withRoomRouteCaller(t *testing.T, fn func(ctx context.Context, runtimeID string, req protocol.ChatRoomRouteRequestPayload) (protocol.ChatRoomRouteResponsePayload, error)) *fakeChatRoomRouteCaller {
+	t.Helper()
+	fake := &fakeChatRoomRouteCaller{handler: fn}
+	prev := testHandler.ChatRoomRouteCaller
+	testHandler.ChatRoomRouteCaller = fake
+	t.Cleanup(func() { testHandler.ChatRoomRouteCaller = prev })
+	return fake
+}
+
+func withRoomRouteOutput(t *testing.T, output string) *fakeChatRoomRouteCaller {
+	t.Helper()
+	return withRoomRouteCaller(t, func(_ context.Context, runtimeID string, req protocol.ChatRoomRouteRequestPayload) (protocol.ChatRoomRouteResponsePayload, error) {
+		return protocol.ChatRoomRouteResponsePayload{RequestID: req.RequestID, RuntimeID: runtimeID, Output: output}, nil
+	})
+}
+
+func withRoomRouteOutputs(t *testing.T, outputs ...string) *fakeChatRoomRouteCaller {
+	t.Helper()
+	var mu sync.Mutex
+	next := 0
+	return withRoomRouteCaller(t, func(_ context.Context, runtimeID string, req protocol.ChatRoomRouteRequestPayload) (protocol.ChatRoomRouteResponsePayload, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		out := ""
+		if next < len(outputs) {
+			out = outputs[next]
+			next++
+		}
+		return protocol.ChatRoomRouteResponsePayload{RequestID: req.RequestID, RuntimeID: runtimeID, Output: out}, nil
+	})
 }
 
 func preserveWorkspaceSettingsForTest(t *testing.T) {
@@ -70,87 +145,37 @@ func setupDutyRouteRoom(t *testing.T) (chatRoomTestFixture, string, string) {
 	return fx, dutyAgentID, dutyRuntimeID
 }
 
-func TestChatRoomDuty_RouteTaskHiddenAndCompletedDispatchesMember(t *testing.T) {
+func TestChatRoomDuty_LightweightRouteDispatchesMemberWithoutHiddenTask(t *testing.T) {
 	requireDB(t)
 	ctx := context.Background()
 	fx, dutyAgentID, dutyRuntimeID := setupDutyRouteRoom(t)
 	memberID := fx.Members[1]
 	memberName := fx.Names[memberID]
 
+	fake := withRoomRouteOutput(t, fmt.Sprintf(`{"action":"reply","agents":[%q]}`, memberName))
 	msg, tasks := sendRoomMessage(t, fx.RoomID, "这个合作方案想请两位都出出主意")
-	if len(tasks) != 0 {
-		t.Fatalf("duty route send must return no visible task yet, got %+v", tasks)
+	if len(tasks) != 1 || tasks[0].OwnerAgentID != memberID {
+		t.Fatalf("lightweight route tasks = %+v, want only %s", tasks, memberID)
 	}
+	if got := roomTaskCountByKind(t, fx.RoomID, service.ChatRoomInternalKindRoute); got != 0 {
+		t.Fatalf("lightweight route created %d hidden route tasks, want 0", got)
+	}
+	if got := roomTaskCountByRow(t, `SELECT count(*) FROM agent_task_queue WHERE context->>'chat_room_id' = $1 AND agent_id = $2`, fx.RoomID, dutyAgentID); got != 0 {
+		t.Fatalf("lightweight route queued %d duty agent tasks, want 0", got)
+	}
+	if fake.callCount() != 1 {
+		t.Fatalf("route RPC calls = %d, want 1", fake.callCount())
+	}
+	req := fake.requestAt(0)
+	if req.RuntimeID != dutyRuntimeID || req.RoomID != fx.RoomID || req.TriggerContent == "" || len(req.Members) < 2 {
+		t.Fatalf("route request missing shared context: %+v", req)
+	}
+	if !strings.Contains(req.Prompt, "按职责匹配而不是按字面关键词") || len(req.RecentMessages) == 0 {
+		t.Fatalf("route request missing strict prompt or recent messages")
+	}
+	// The persisted message still exists and the visible task points to it.
 	if msg.ID == "" {
-		t.Fatal("duty route send did not persist message")
-	}
-	route := roomTaskByKind(t, fx.RoomID, service.ChatRoomInternalKindRoute)
-	if uuidToString(route.OwnerAgentID) != dutyAgentID {
-		t.Fatalf("route owner = %s, want duty agent %s", uuidToString(route.OwnerAgentID), dutyAgentID)
-	}
-	if route.State != "queued" || !route.AgentTaskID.Valid {
-		t.Fatalf("route task = %+v, want queued with agent task", route)
-	}
-
-	// Hidden from every human-facing room task surface.
-	roomTasksResp := callChatRoomHandler(t, testHandler.ListChatRoomTasks, http.MethodGet, "/api/chat/rooms/"+fx.RoomID+"/tasks", nil, map[string]string{"roomId": fx.RoomID})
-	if roomTasksResp.Code != http.StatusOK {
-		t.Fatalf("ListChatRoomTasks: %d %s", roomTasksResp.Code, roomTasksResp.Body.String())
-	}
-	if strings.Contains(roomTasksResp.Body.String(), uuidToString(route.ID)) {
-		t.Fatalf("ListChatRoomTasks leaked hidden route task: %s", roomTasksResp.Body.String())
-	}
-
-	// Duty agent is not a room member; claim must still succeed.
-	if _, err := testHandler.Queries.GetChatRoomMember(ctx, parseUUID(fx.RoomID), parseUUID(dutyAgentID)); err == nil {
-		t.Fatal("duty agent unexpectedly is a room member")
-	}
-	claim := claimNextRoomTask(t, dutyRuntimeID)
-	if claim.ChatRoom == nil || claim.ChatRoom.InternalKind != service.ChatRoomInternalKindRoute {
-		t.Fatalf("duty claim = %+v, want hidden route context", claim)
-	}
-	startRoomAgentTask(t, claim.ID)
-
-	// Task history for the duty agent must not expose the hidden run.
-	tasksReq := newRequest(http.MethodGet, "/api/agents/"+dutyAgentID+"/tasks", nil)
-	tasksReq = withURLParam(tasksReq, "id", dutyAgentID)
-	w := httptest.NewRecorder()
-	testHandler.ListAgentTasks(w, tasksReq)
-	if w.Code != http.StatusOK {
-		t.Fatalf("ListAgentTasks: %d %s", w.Code, w.Body.String())
-	}
-	if strings.Contains(w.Body.String(), claim.ID) {
-		t.Fatalf("ListAgentTasks leaked hidden duty route task: %s", w.Body.String())
-	}
-	snapshotReq := newRequest(http.MethodGet, "/api/agent-task-snapshot", nil)
-	snapshotReq = withChatTestWorkspaceCtx(t, snapshotReq)
-	sw := httptest.NewRecorder()
-	testHandler.ListWorkspaceAgentTaskSnapshot(sw, snapshotReq)
-	if sw.Code != http.StatusOK {
-		t.Fatalf("ListWorkspaceAgentTaskSnapshot: %d %s", sw.Code, sw.Body.String())
-	}
-	if strings.Contains(sw.Body.String(), claim.ID) {
-		t.Fatalf("workspace task snapshot leaked hidden duty task: %s", sw.Body.String())
-	}
-	detailReq := newRequest(http.MethodGet, "/api/tasks/"+claim.ID+"/messages", nil)
-	detailReq = withChatTestWorkspaceCtx(t, detailReq)
-	detailReq = withURLParam(detailReq, "taskId", claim.ID)
-	dw := httptest.NewRecorder()
-	testHandler.ListTaskMessagesByUser(dw, detailReq)
-	if dw.Code != http.StatusNotFound {
-		t.Fatalf("task detail for hidden duty task = %d, want 404: %s", dw.Code, dw.Body.String())
-	}
-
-	out, _ := json.Marshal(map[string]any{"action": "reply", "agents": []string{memberName}})
-	completeRoomAgentTask(t, claim.ID, string(out), "")
-
-	// Route completion created a visible root task for the chosen member.
-	var ownerID string
-	if err := testPool.QueryRow(ctx, `SELECT owner_agent_id::text FROM chat_room_task WHERE room_id = $1 AND kind = 'root' ORDER BY created_at DESC LIMIT 1`, fx.RoomID).Scan(&ownerID); err != nil {
-		t.Fatalf("visible root task not created: %v", err)
-	}
-	if ownerID != memberID {
-		t.Fatalf("dispatched owner = %s, want %s", ownerID, memberID)
+		t.Fatal("route send did not persist message")
 	}
 	var dutyMessages int
 	if err := testPool.QueryRow(ctx, `SELECT count(*) FROM chat_room_message WHERE room_id = $1 AND sender_type = 'agent' AND sender_id = $2`, fx.RoomID, dutyAgentID).Scan(&dutyMessages); err != nil {
@@ -159,29 +184,23 @@ func TestChatRoomDuty_RouteTaskHiddenAndCompletedDispatchesMember(t *testing.T) 
 	if dutyMessages != 0 {
 		t.Fatalf("duty agent wrote %d visible messages, want 0", dutyMessages)
 	}
-	if got := roomTaskByID(t, uuidToString(route.ID)).State; got != "completed" {
-		t.Fatalf("route state = %q, want completed", got)
-	}
 }
-
-func TestChatRoomDuty_OfflineAndTimeoutFallbackWithinSLA(t *testing.T) {
+func TestChatRoomDuty_OfflineAndTimeoutFallbackWithoutHiddenTask(t *testing.T) {
 	requireDB(t)
 	ctx := context.Background()
 	fx, _, dutyRuntimeID := setupDutyRouteRoom(t)
 
-	// Contract: route deadline is 30s and the 2s sweep cadence bounds the
-	// worst-case fallback to about 32s.
-	if got := DefaultChatRoomRouteTaskTimeout + ChatRoomRouteSweepInterval; got > 32*time.Second {
-		t.Fatalf("route worst-case fallback = %s, want <= 32s", got)
-	}
-
-	// Runtime offline before send: immediate leader fallback, no hidden route.
+	// Offline runtime: no RPC attempt, immediate leader fallback.
+	fake := withRoomRouteOutput(t, `{"action":"leader"}`)
 	if _, err := testPool.Exec(ctx, `UPDATE agent_runtime SET status = 'offline' WHERE id = $1`, dutyRuntimeID); err != nil {
 		t.Fatalf("offline duty runtime: %v", err)
 	}
 	_, offlineTasks := sendRoomMessage(t, fx.RoomID, "这个合作方案想请两位都出出主意")
 	if len(offlineTasks) != 1 || offlineTasks[0].OwnerAgentID != fx.LeadID {
 		t.Fatalf("offline fallback tasks = %+v, want leader %s", offlineTasks, fx.LeadID)
+	}
+	if fake.callCount() != 0 {
+		t.Fatalf("offline duty runtime received %d route RPC calls, want 0", fake.callCount())
 	}
 	if got := roomTaskCountByKind(t, fx.RoomID, service.ChatRoomInternalKindRoute); got != 0 {
 		t.Fatalf("offline send created %d hidden route tasks, want 0", got)
@@ -190,44 +209,31 @@ func TestChatRoomDuty_OfflineAndTimeoutFallbackWithinSLA(t *testing.T) {
 		t.Fatalf("online duty runtime: %v", err)
 	}
 
-	// Runtime online: hidden route queued, then times out via the dedicated sweeper.
+	// Online runtime that times out: bounded lightweight wait, then leader fallback.
+	t.Setenv(chatRoomRouteBudgetEnv, "120")
+	t.Setenv(chatRoomRouteCoalesceEnv, "0")
+	blocking := withRoomRouteCaller(t, func(callCtx context.Context, _ string, _ protocol.ChatRoomRouteRequestPayload) (protocol.ChatRoomRouteResponsePayload, error) {
+		<-callCtx.Done()
+		return protocol.ChatRoomRouteResponsePayload{}, callCtx.Err()
+	})
 	fx2 := newChatRoomTestFixture(t, "", 2)
 	setRoomAgentProfile(t, fx2.Members[1], "负责视觉设计、海报和界面配色", "")
 	setRoomAgentProfile(t, fx2.Members[2], "负责运营推广、市场活动和内容策划", "")
+	start := time.Now()
 	_, routedTasks := sendRoomMessage(t, fx2.RoomID, "这个合作方案想请两位都出出主意")
-	if len(routedTasks) != 0 {
-		t.Fatalf("online duty route returned visible tasks too early: %+v", routedTasks)
+	elapsed := time.Since(start)
+	if len(routedTasks) != 1 || routedTasks[0].OwnerAgentID != fx2.LeadID {
+		t.Fatalf("timeout fallback tasks = %+v, want only leader %s", routedTasks, fx2.LeadID)
 	}
-	route := roomTaskByKind(t, fx2.RoomID, service.ChatRoomInternalKindRoute)
-	if detail := getChatRoomDetail(t, fx2.RoomID); !detail.Routing || detail.ActiveTasks != 0 {
-		t.Fatalf("detail while routing = routing:%v active_tasks:%d, want routing:true active_tasks:0", detail.Routing, detail.ActiveTasks)
+	if blocking.callCount() != 1 {
+		t.Fatalf("timeout route RPC calls = %d, want 1", blocking.callCount())
 	}
-	if listed := findListedRoom(t, listChatRoomsViaHandler(t), fx2.RoomID); !listed.Routing || listed.ActiveTasks != 0 {
-		t.Fatalf("list while routing = routing:%v active_tasks:%d, want routing:true active_tasks:0", listed.Routing, listed.ActiveTasks)
+	t.Logf("offline fallback: 0 route calls; timeout fallback elapsed=%s with test budget 120ms", elapsed)
+	if elapsed > 2*time.Second {
+		t.Fatalf("timeout fallback took %s, want bounded near the 120ms test budget", elapsed)
 	}
-	// A route aged 13s must now survive (the previous 12s timeout cut real ~11s
-	// model runs off right at the boundary).
-	if _, err := testPool.Exec(ctx, `UPDATE chat_room_task SET created_at = now() - interval '13 seconds' WHERE id = $1`, uuidToString(route.ID)); err != nil {
-		t.Fatalf("age route task: %v", err)
-	}
-	if n := testHandler.SweepStaleChatRoomRouteTasks(ctx, DefaultChatRoomRouteTaskTimeout, 100); n != 0 {
-		t.Fatalf("30s route timeout swept route aged 13s: %d", n)
-	}
-	if _, err := testPool.Exec(ctx, `UPDATE chat_room_task SET created_at = now() - interval '31 seconds' WHERE id = $1`, uuidToString(route.ID)); err != nil {
-		t.Fatalf("age route task past timeout: %v", err)
-	}
-	if n := testHandler.SweepStaleChatRoomRouteTasks(ctx, DefaultChatRoomRouteTaskTimeout, 100); n == 0 {
-		t.Fatal("route sweeper did not fail stale route task")
-	}
-	var leaderRoot int
-	if err := testPool.QueryRow(ctx, `SELECT count(*) FROM chat_room_task WHERE room_id = $1 AND kind = 'root' AND owner_agent_id = $2`, fx2.RoomID, fx2.LeadID).Scan(&leaderRoot); err != nil {
-		t.Fatalf("count leader fallback root: %v", err)
-	}
-	if leaderRoot != 1 {
-		t.Fatalf("leader fallback root count = %d, want 1", leaderRoot)
-	}
-	if got := roomTaskByID(t, uuidToString(route.ID)).State; got != "failed" {
-		t.Fatalf("stale route state = %q, want failed", got)
+	if got := roomTaskCountByKind(t, fx2.RoomID, service.ChatRoomInternalKindRoute); got != 0 {
+		t.Fatalf("timeout send created %d hidden route tasks, want 0", got)
 	}
 	if detail := getChatRoomDetail(t, fx2.RoomID); detail.Routing || detail.ActiveTasks != 1 {
 		t.Fatalf("detail after timeout fallback = routing:%v active_tasks:%d, want routing:false active_tasks:1", detail.Routing, detail.ActiveTasks)
@@ -235,87 +241,76 @@ func TestChatRoomDuty_OfflineAndTimeoutFallbackWithinSLA(t *testing.T) {
 	if listed := findListedRoom(t, listChatRoomsViaHandler(t), fx2.RoomID); listed.Routing || listed.ActiveTasks != 1 {
 		t.Fatalf("list after timeout fallback = routing:%v active_tasks:%d, want routing:false active_tasks:1", listed.Routing, listed.ActiveTasks)
 	}
-	if n := testHandler.SweepStaleChatRoomRouteTasks(ctx, DefaultChatRoomRouteTaskTimeout, 100); n != 0 {
-		t.Fatalf("second route sweep changed %d tasks, want 0", n)
-	}
 }
-
 func TestChatRoomDuty_RoutingStateSignalThroughSendAndCompletion(t *testing.T) {
 	requireDB(t)
-	fx, _, dutyRuntimeID := setupDutyRouteRoom(t)
+	fx, _, _ := setupDutyRouteRoom(t)
 	memberID := fx.Members[1]
 	memberName := fx.Names[memberID]
+	t.Setenv(chatRoomRouteBudgetEnv, "3000")
+	t.Setenv(chatRoomRouteCoalesceEnv, "0")
 
-	w := callChatRoomHandler(t, testHandler.SendChatRoomMessage, http.MethodPost, "/api/chat/rooms/"+fx.RoomID+"/messages",
-		map[string]any{"content": "这个合作方案想请两位都出出主意"}, map[string]string{"roomId": fx.RoomID})
-	if w.Code != http.StatusCreated {
-		t.Fatalf("SendChatRoomMessage: expected 201, got %d: %s", w.Code, w.Body.String())
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	withRoomRouteCaller(t, func(_ context.Context, runtimeID string, req protocol.ChatRoomRouteRequestPayload) (protocol.ChatRoomRouteResponsePayload, error) {
+		once.Do(func() { close(started) })
+		<-release
+		return protocol.ChatRoomRouteResponsePayload{RequestID: req.RequestID, RuntimeID: runtimeID, Output: fmt.Sprintf(`{"action":"reply","agents":[%q]}`, memberName)}, nil
+	})
+
+	type sendResult struct {
+		routing bool
+		tasks   []ChatRoomTaskResponse
+		code    int
+		body    string
 	}
-	var sendResp struct {
-		Routing bool                   `json:"routing"`
-		Tasks   []ChatRoomTaskResponse `json:"tasks"`
+	done := make(chan sendResult, 1)
+	go func() {
+		w := callChatRoomHandler(t, testHandler.SendChatRoomMessage, http.MethodPost, "/api/chat/rooms/"+fx.RoomID+"/messages",
+			map[string]any{"content": "这个合作方案想请两位都出出主意"}, map[string]string{"roomId": fx.RoomID})
+		var resp struct {
+			Routing bool                   `json:"routing"`
+			Tasks   []ChatRoomTaskResponse `json:"tasks"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &resp)
+		done <- sendResult{routing: resp.Routing, tasks: resp.Tasks, code: w.Code, body: w.Body.String()}
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("route RPC did not start")
 	}
-	if err := json.Unmarshal(w.Body.Bytes(), &sendResp); err != nil {
-		t.Fatalf("decode send response: %v", err)
-	}
-	if !sendResp.Routing || len(sendResp.Tasks) != 0 {
-		t.Fatalf("duty route send response = routing:%v tasks:%+v, want routing:true and no visible tasks", sendResp.Routing, sendResp.Tasks)
-	}
+	// While the lightweight request is in flight the assigning state is visible
+	// and no hidden route task exists.
 	if detail := getChatRoomDetail(t, fx.RoomID); !detail.Routing || detail.ActiveTasks != 0 {
 		t.Fatalf("detail while routing = routing:%v active_tasks:%d, want routing:true active_tasks:0", detail.Routing, detail.ActiveTasks)
 	}
 	if listed := findListedRoom(t, listChatRoomsViaHandler(t), fx.RoomID); !listed.Routing || listed.ActiveTasks != 0 {
 		t.Fatalf("list while routing = routing:%v active_tasks:%d, want routing:true active_tasks:0", listed.Routing, listed.ActiveTasks)
 	}
-
-	claim := claimNextRoomTask(t, dutyRuntimeID)
-	if claim.ChatRoom == nil || claim.ChatRoom.InternalKind != service.ChatRoomInternalKindRoute {
-		t.Fatalf("duty claim = %+v, want hidden route context", claim)
+	if got := roomTaskCountByKind(t, fx.RoomID, service.ChatRoomInternalKindRoute); got != 0 {
+		t.Fatalf("pending routing wrote %d hidden route tasks, want 0", got)
 	}
-	startRoomAgentTask(t, claim.ID)
-	out, _ := json.Marshal(map[string]any{"action": "reply", "agents": []string{memberName}})
-	completeRoomAgentTask(t, claim.ID, string(out), "")
-
+	close(release)
+	res := <-done
+	if res.code != http.StatusCreated || res.routing || len(res.tasks) != 1 || res.tasks[0].OwnerAgentID != memberID {
+		t.Fatalf("send response = code:%d routing:%v tasks:%+v body:%s, want dispatched %s", res.code, res.routing, res.tasks, res.body, memberID)
+	}
 	if detail := getChatRoomDetail(t, fx.RoomID); detail.Routing || detail.ActiveTasks != 1 {
 		t.Fatalf("detail after dispatch = routing:%v active_tasks:%d, want routing:false active_tasks:1", detail.Routing, detail.ActiveTasks)
 	}
 	if listed := findListedRoom(t, listChatRoomsViaHandler(t), fx.RoomID); listed.Routing || listed.ActiveTasks != 1 {
 		t.Fatalf("list after dispatch = routing:%v active_tasks:%d, want routing:false active_tasks:1", listed.Routing, listed.ActiveTasks)
 	}
-
-	// A failed routing turn must also clear the assigning state via leader fallback.
-	fx2 := newChatRoomTestFixture(t, "", 2)
-	setRoomAgentProfile(t, fx2.Members[1], "负责视觉设计、海报和界面配色", "")
-	setRoomAgentProfile(t, fx2.Members[2], "负责运营推广、市场活动和内容策划", "")
-	w = callChatRoomHandler(t, testHandler.SendChatRoomMessage, http.MethodPost, "/api/chat/rooms/"+fx2.RoomID+"/messages",
-		map[string]any{"content": "这个合作方案想请两位都出出主意"}, map[string]string{"roomId": fx2.RoomID})
-	if w.Code != http.StatusCreated {
-		t.Fatalf("second SendChatRoomMessage: expected 201, got %d: %s", w.Code, w.Body.String())
-	}
-	if detail := getChatRoomDetail(t, fx2.RoomID); !detail.Routing {
-		t.Fatal("second room did not report routing before failure")
-	}
-	failed := claimNextRoomTask(t, dutyRuntimeID)
-	if failed.ChatRoom == nil || failed.ChatRoom.InternalKind != service.ChatRoomInternalKindRoute {
-		t.Fatalf("second duty claim = %+v, want hidden route context", failed)
-	}
-	startRoomAgentTask(t, failed.ID)
-	failReq := withURLParam(newOwnerDaemonRequest(http.MethodPost, "/fail", map[string]any{"error": "route failed"}), "taskId", failed.ID)
-	testutil.Call(t, testHandler.FailTask, failReq).Want(http.StatusOK)
-	if detail := getChatRoomDetail(t, fx2.RoomID); detail.Routing || detail.ActiveTasks != 1 {
-		t.Fatalf("detail after failed route = routing:%v active_tasks:%d, want routing:false active_tasks:1", detail.Routing, detail.ActiveTasks)
-	}
-	if listed := findListedRoom(t, listChatRoomsViaHandler(t), fx2.RoomID); listed.Routing || listed.ActiveTasks != 1 {
-		t.Fatalf("list after failed route = routing:%v active_tasks:%d, want routing:false active_tasks:1", listed.Routing, listed.ActiveTasks)
-	}
 }
-
-func TestChatRoomDuty_BusyRuntimeFallsBackWithoutPreempting(t *testing.T) {
+func TestChatRoomDuty_BusyRuntimeDoesNotQueueOrBlockRouteRPC(t *testing.T) {
 	requireDB(t)
 	ctx := context.Background()
 	fx, dutyAgentID, dutyRuntimeID := setupDutyRouteRoom(t)
+	memberID := fx.Members[1]
+	withRoomRouteOutput(t, fmt.Sprintf(`{"action":"reply","agents":[%q]}`, fx.Names[memberID]))
 
-	// Simulate a long-running task occupying the duty agent.
 	busyTaskID := dbfx.Task(t, dutyAgentID, testutil.Cols{
 		"runtime_id": dutyRuntimeID,
 		"status":     "running",
@@ -324,15 +319,8 @@ func TestChatRoomDuty_BusyRuntimeFallsBackWithoutPreempting(t *testing.T) {
 		"context":    testutil.Raw(`'{"note":"long-running"}'::jsonb`),
 	})
 	_, tasks := sendRoomMessage(t, fx.RoomID, "这个合作方案想请两位都出出主意")
-	if len(tasks) != 0 {
-		t.Fatalf("busy runtime route returned visible tasks immediately: %+v", tasks)
-	}
-	route := roomTaskByKind(t, fx.RoomID, service.ChatRoomInternalKindRoute)
-	if _, err := testPool.Exec(ctx, `UPDATE chat_room_task SET created_at = now() - interval '31 seconds' WHERE id = $1`, uuidToString(route.ID)); err != nil {
-		t.Fatalf("age route task: %v", err)
-	}
-	if n := testHandler.SweepStaleChatRoomRouteTasks(ctx, DefaultChatRoomRouteTaskTimeout, 100); n == 0 {
-		t.Fatal("route sweeper did not fail route queued behind busy runtime")
+	if len(tasks) != 1 || tasks[0].OwnerAgentID != memberID {
+		t.Fatalf("busy runtime route tasks = %+v, want dispatched %s without queueing", tasks, memberID)
 	}
 	var state string
 	if err := testPool.QueryRow(ctx, `SELECT status FROM agent_task_queue WHERE id = $1`, busyTaskID).Scan(&state); err != nil {
@@ -341,56 +329,53 @@ func TestChatRoomDuty_BusyRuntimeFallsBackWithoutPreempting(t *testing.T) {
 	if state != "running" {
 		t.Fatalf("busy duty task state = %q, want running (must not be preempted)", state)
 	}
-	var leaderRoot int
-	if err := testPool.QueryRow(ctx, `SELECT count(*) FROM chat_room_task WHERE room_id = $1 AND kind = 'root' AND owner_agent_id = $2`, fx.RoomID, fx.LeadID).Scan(&leaderRoot); err != nil {
-		t.Fatalf("count leader fallback: %v", err)
-	}
-	if leaderRoot != 1 {
-		t.Fatalf("leader fallback root count = %d, want 1", leaderRoot)
+	if got := roomTaskCountByKind(t, fx.RoomID, service.ChatRoomInternalKindRoute); got != 0 {
+		t.Fatalf("busy runtime route created %d hidden route tasks, want 0", got)
 	}
 }
-
-func TestChatRoomDuty_ConcurrentRouteCreationDeduped(t *testing.T) {
+func TestChatRoomDuty_ConcurrentSendsCoalesceIntoOneRouteRequest(t *testing.T) {
 	requireDB(t)
-	fx, dutyAgentID, _ := setupDutyRouteRoom(t)
-	ctx := context.Background()
-	const n = 8
+	fx, _, _ := setupDutyRouteRoom(t)
+	t.Setenv(chatRoomRouteCoalesceEnv, "120")
+	t.Setenv(chatRoomRouteBudgetEnv, "3000")
+	memberID := fx.Members[1]
+	memberName := fx.Names[memberID]
+	fake := withRoomRouteCaller(t, func(_ context.Context, runtimeID string, req protocol.ChatRoomRouteRequestPayload) (protocol.ChatRoomRouteResponsePayload, error) {
+		time.Sleep(80 * time.Millisecond)
+		return protocol.ChatRoomRouteResponsePayload{RequestID: req.RequestID, RuntimeID: runtimeID, Output: fmt.Sprintf(`{"action":"reply","agents":[%q]}`, memberName)}, nil
+	})
+	const n = 5
 	var wg sync.WaitGroup
-	var mu sync.Mutex
-	created := 0
+	errs := make(chan string, n)
 	for i := 0; i < n; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_, ok, err := testHandler.Queries.CreateChatRoomInternalTaskIfAbsent(ctx, db.CreateChatRoomTaskParams{
-				ID:             dbid.NewV7(),
-				RoomID:         parseUUID(fx.RoomID),
-				OwnerAgentID:   parseUUID(dutyAgentID),
-				Kind:           service.ChatRoomInternalKindRoute,
-				Instruction:    "route",
-				ExpectedResult: "json",
-				Metadata:       []byte(fmt.Sprintf(`{"i":%d}`, i)),
-			})
-			if err != nil {
-				t.Errorf("concurrent create: %v", err)
-				return
-			}
-			if ok {
-				mu.Lock()
-				created++
-				mu.Unlock()
+			w := callChatRoomHandler(t, testHandler.SendChatRoomMessage, http.MethodPost, "/api/chat/rooms/"+fx.RoomID+"/messages",
+				map[string]any{"content": fmt.Sprintf("这个合作方案想请大家出出主意 %d", i)}, map[string]string{"roomId": fx.RoomID})
+			if w.Code != http.StatusCreated {
+				errs <- fmt.Sprintf("send %d: %d %s", i, w.Code, w.Body.String())
 			}
 		}(i)
 	}
 	wg.Wait()
-	if created != 1 {
-		t.Fatalf("concurrent route inserts created %d, want 1", created)
+	close(errs)
+	for msg := range errs {
+		t.Fatal(msg)
 	}
-	if got := roomTaskCountByKind(t, fx.RoomID, service.ChatRoomInternalKindRoute); got != 1 {
-		t.Fatalf("route task row count = %d, want 1", got)
+	if fake.callCount() != 1 {
+		t.Fatalf("coalesced route RPC calls = %d, want 1 for %d rapid messages", fake.callCount(), n)
+	}
+	if got := roomTaskCountByRow(t, `SELECT count(*) FROM chat_room_task WHERE room_id = $1 AND kind = 'root'`, fx.RoomID); got != 1 {
+		t.Fatalf("coalesced dispatch root tasks = %d, want 1", got)
+	}
+	if got := roomTaskCountByRow(t, `SELECT count(*) FROM chat_room_message WHERE room_id = $1 AND sender_type = 'member'`, fx.RoomID); got != n {
+		t.Fatalf("persisted member messages = %d, want %d (display order untouched)", got, n)
+	}
+	if got := roomTaskCountByKind(t, fx.RoomID, service.ChatRoomInternalKindRoute); got != 0 {
+		t.Fatalf("coalesced route wrote %d hidden route tasks, want 0", got)
 	}
 }
-
 func TestChatRoomDuty_MaintenanceTasksWriteBackOnOldRuntimeRoom(t *testing.T) {
 	requireDB(t)
 	ctx := context.Background()
@@ -715,25 +700,32 @@ func TestChatRoomDuty_GenericWorkspaceUpdatePreservesDutySettings(t *testing.T) 
 	}
 }
 
-func TestChatRoomDuty_TimeoutThresholds(t *testing.T) {
-	if DefaultChatRoomRouteTaskTimeout != 30*time.Second {
-		t.Fatalf("route timeout = %s, want 30s", DefaultChatRoomRouteTaskTimeout)
+func TestChatRoomDuty_LightweightRouteThresholds(t *testing.T) {
+	t.Setenv(chatRoomRouteBudgetEnv, "")
+	t.Setenv(chatRoomRouteCoalesceEnv, "")
+	t.Setenv(chatRoomContinuationWindowEnv, "")
+	if defaultChatRoomRouteWaitBudget < 3*time.Second || defaultChatRoomRouteWaitBudget > 5*time.Second {
+		t.Fatalf("route wait budget = %s, want within 3-5s", defaultChatRoomRouteWaitBudget)
 	}
-	if ChatRoomRouteSweepInterval != 2*time.Second {
-		t.Fatalf("route sweep interval = %s, want 2s", ChatRoomRouteSweepInterval)
+	if got := chatRoomRouteWaitBudget(); got != defaultChatRoomRouteWaitBudget {
+		t.Fatalf("default route wait budget = %s, want %s", got, defaultChatRoomRouteWaitBudget)
 	}
-	if got := DefaultChatRoomRouteTaskTimeout + ChatRoomRouteSweepInterval; got != 32*time.Second {
-		t.Fatalf("route worst-case fallback = %s, want 32s", got)
+	if defaultChatRoomRouteCoalesceWindow <= 0 || defaultChatRoomRouteCoalesceWindow > time.Second {
+		t.Fatalf("route coalesce window = %s, want a short bounded window", defaultChatRoomRouteCoalesceWindow)
+	}
+	if got := chatRoomContinuationWindow(); got != 10*time.Minute {
+		t.Fatalf("continuation window = %s, want 10m", got)
+	}
+	if chatRoomRoutingPendingStaleAfter <= defaultChatRoomRouteWaitBudget {
+		t.Fatalf("pending stale window %s must exceed route budget %s", chatRoomRoutingPendingStaleAfter, defaultChatRoomRouteWaitBudget)
 	}
 	if DefaultChatRoomInternalTaskTimeout != 5*time.Minute {
 		t.Fatalf("internal maintenance timeout = %s, want 5m", DefaultChatRoomInternalTaskTimeout)
 	}
 }
-
-func TestChatRoomDuty_MaintenanceDefersWhileRouteOrVisibleTaskActive(t *testing.T) {
+func TestChatRoomDuty_MaintenanceDefersWhileRoutingPendingOrVisibleTaskActive(t *testing.T) {
 	requireDB(t)
 	ctx := context.Background()
-	// Active visible task: deterministic @mention creates a queued visible root.
 	fx, _, _ := setupDutyRouteRoom(t)
 	seedRoomMessage(t, fx.RoomID, "历史消息")
 	makeRoomQuiet(t, fx.RoomID)
@@ -746,38 +738,37 @@ func TestChatRoomDuty_MaintenanceDefersWhileRouteOrVisibleTaskActive(t *testing.
 		t.Fatal("maintenance scheduled while a visible task is active")
 	}
 	if got := len(roomInternalTasks(t, fx.RoomID)); got != 0 {
-		t.Fatalf("active visible task did not defer maintenance: %d internal tasks", got)
+		t.Fatalf("active visible task did defer maintenance: %d internal tasks", got)
 	}
 
-	// Active hidden route task: ambiguous message creates a queued route.
+	// Pending lightweight routing state (not a hidden task) also defers upkeep.
 	fx2 := newChatRoomTestFixture(t, "", 2)
-	setRoomAgentProfile(t, fx2.Members[1], "负责视觉设计、海报和界面配色", "")
-	setRoomAgentProfile(t, fx2.Members[2], "负责运营推广、市场活动和内容策划", "")
 	seedRoomMessage(t, fx2.RoomID, "历史消息")
 	makeRoomQuiet(t, fx2.RoomID)
-	_, routed := sendRoomMessage(t, fx2.RoomID, "这个合作方案想请两位都出出主意")
-	if len(routed) != 0 || roomTaskCountByKind(t, fx2.RoomID, service.ChatRoomInternalKindRoute) != 1 {
-		t.Fatalf("expected one active hidden route task, routes=%d visible=%+v", roomTaskCountByKind(t, fx2.RoomID, service.ChatRoomInternalKindRoute), routed)
+	if _, err := testPool.Exec(ctx, `UPDATE chat_room SET routing_started_at = now() WHERE id = $1`, fx2.RoomID); err != nil {
+		t.Fatalf("set routing pending: %v", err)
 	}
-	makeRoomQuiet(t, fx2.RoomID)
 	if testHandler.scheduleChatRoomInternalMaintenance(ctx, parseUUID(fx2.RoomID), time.Now(), ChatRoomInternalQuietPeriod) {
-		t.Fatal("maintenance scheduled while a hidden route task is active")
+		t.Fatal("maintenance scheduled while lightweight routing state is pending")
 	}
-	for _, task := range roomInternalTasks(t, fx2.RoomID) {
-		if task.Kind != service.ChatRoomInternalKindRoute {
-			t.Fatalf("active route did not defer maintenance: %+v", task)
-		}
+	if got := len(roomInternalTasks(t, fx2.RoomID)); got != 0 {
+		t.Fatalf("pending routing did not defer maintenance: %d internal tasks", got)
 	}
 }
-
 func TestChatRoomDuty_InternalTaskTokenCannotCallREST(t *testing.T) {
 	requireDB(t)
 	ctx := context.Background()
 	fx, dutyAgentID, dutyRuntimeID := setupDutyRouteRoom(t)
-	sendRoomMessage(t, fx.RoomID, "这个合作方案想请两位都出出主意")
+	for i := 1; i <= ChatRoomMemoryReviewMinMessages; i++ {
+		seedRoomMessage(t, fx.RoomID, fmt.Sprintf("内部任务令牌测试消息 %d", i))
+	}
+	makeRoomQuiet(t, fx.RoomID)
+	if !testHandler.scheduleChatRoomInternalMaintenance(ctx, parseUUID(fx.RoomID), time.Now(), ChatRoomInternalQuietPeriod) {
+		t.Fatal("maintenance scheduler did not create hidden tasks")
+	}
 	claim := claimNextRoomTask(t, dutyRuntimeID)
-	if claim.ChatRoom == nil || claim.ChatRoom.InternalKind != service.ChatRoomInternalKindRoute {
-		t.Fatalf("duty claim = %+v, want route", claim)
+	if claim.ChatRoom == nil || claim.ChatRoom.InternalKind == "" {
+		t.Fatalf("duty claim = %+v, want hidden internal task", claim)
 	}
 	token := "mat_duty_internal_" + strings.ReplaceAll(claim.ID, "-", "")[:16]
 	hash := auth.HashToken(token)
@@ -808,7 +799,6 @@ func TestChatRoomDuty_InternalTaskTokenCannotCallREST(t *testing.T) {
 		t.Fatal("internal task token request reached handler")
 	}
 }
-
 func TestChatRoomDuty_PlatformMarkerAndOrdinaryTaskGuards(t *testing.T) {
 	requireDB(t)
 	ctx := context.Background()
@@ -927,9 +917,12 @@ func TestChatRoomDuty_HiddenTaskClaimStripsProfileSkillsAndMcp(t *testing.T) {
 		t.Fatalf("seed duty agent profile: %v", err)
 	}
 
-	_, tasks := sendRoomMessage(t, fx.RoomID, "这个合作方案想请两位都出出主意")
-	if len(tasks) != 0 {
-		t.Fatalf("duty route must stay hidden, got tasks %+v", tasks)
+	for i := 1; i <= ChatRoomMemoryReviewMinMessages; i++ {
+		seedRoomMessage(t, fx.RoomID, fmt.Sprintf("隐藏任务隔离测试消息 %d", i))
+	}
+	makeRoomQuiet(t, fx.RoomID)
+	if !testHandler.scheduleChatRoomInternalMaintenance(ctx, parseUUID(fx.RoomID), time.Now(), ChatRoomInternalQuietPeriod) {
+		t.Fatal("maintenance scheduler did not create hidden tasks")
 	}
 	claim := claimNextRoomTask(t, dutyRuntimeID)
 	if claim.Agent == nil {
@@ -954,13 +947,13 @@ func TestChatRoomDuty_HiddenTaskClaimStripsProfileSkillsAndMcp(t *testing.T) {
 		t.Fatalf("hidden duty claim leaked external tools/apps: apps=%d plugin=%d remote=%d",
 			len(claim.ConnectedApps), len(claim.PluginHookTools), len(claim.RemoteMCPConnections))
 	}
-	if claim.ChatRoom == nil || claim.ChatRoom.InternalKind != service.ChatRoomInternalKindRoute {
+	if claim.ChatRoom == nil || claim.ChatRoom.InternalKind != service.ChatRoomInternalKindMemoryReview {
 		t.Fatalf("hidden duty room context = %+v", claim.ChatRoom)
 	}
 	if claim.ChatRoom.Instructions != "" {
 		t.Fatalf("hidden duty claim leaked room instructions: %q", claim.ChatRoom.Instructions)
 	}
-	if !strings.Contains(claim.ChatRoom.Instruction, "lightweight message router") {
-		t.Fatalf("route task missing fixed routing prompt: %.200s", claim.ChatRoom.Instruction)
+	if strings.Contains(claim.ChatRoom.Instruction, "multica room assign") {
+		t.Fatalf("route/maintenance prompt leaked room tools: %.200s", claim.ChatRoom.Instruction)
 	}
 }

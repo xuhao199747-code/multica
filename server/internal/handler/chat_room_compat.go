@@ -59,6 +59,13 @@ func runtimeSupportsChatRoomDuty(metadata []byte) bool {
 	return runtimeHasCapability(metadata, protocol.DaemonCapabilityChatRoomDutyIsolatedV1)
 }
 
+// runtimeSupportsChatRoomRouteRPC gates the lightweight server→daemon model
+// routing request (DAWE-99). Old runtimes (including 0.13.0) don't advertise
+// it and go straight to rule routing + leader fallback without waiting.
+func runtimeSupportsChatRoomRouteRPC(metadata []byte) bool {
+	return runtimeHasCapability(metadata, protocol.DaemonCapabilityChatRoomRouteV1)
+}
+
 // dutyProviderSupported mirrors the daemon's fail-closed provider allowlist:
 // only providers that can hard-disable tools for hidden duty runs can host a
 // duty agent.

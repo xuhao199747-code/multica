@@ -187,7 +187,7 @@ func (h *Handler) scheduleDutyChatRoomMaintenance(ctx context.Context, room db.C
 	if visible, verr := h.Queries.CountActiveVisibleChatRoomTasks(ctx, room.ID); verr == nil && visible > 0 {
 		return false
 	}
-	if routing, rerr := h.Queries.HasActiveChatRoomTaskByKind(ctx, room.ID, service.ChatRoomInternalKindRoute); rerr == nil && routing {
+	if roomRoutingPending(room) {
 		return false
 	}
 	roomKey := uuidToString(room.ID)

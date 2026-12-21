@@ -230,14 +230,21 @@ type RuntimeRecoveryNotifier interface {
 }
 
 type Handler struct {
-	InboxReads             *inboxread.Guard
-	InboxTrimmer           *inbox.Trimmer // nil leaves inboxes untrimmed
-	Queries                *db.Queries
-	ReadSelector           *dbreader.Selector
-	DB                     dbExecutor
-	TxStarter              txStarter
-	Hub                    *realtime.Hub
-	DaemonHub              *daemonws.Hub
+	InboxReads   *inboxread.Guard
+	InboxTrimmer *inbox.Trimmer // nil leaves inboxes untrimmed
+	Queries      *db.Queries
+	ReadSelector *dbreader.Selector
+	DB           dbExecutor
+	TxStarter    txStarter
+	Hub          *realtime.Hub
+	DaemonHub    *daemonws.Hub
+	// ChatRoomRouteCaller carries the lightweight server→daemon group-chat
+	// route request over the daemon's existing WS connection (DAWE-99). Nil
+	// makes model routing unavailable and falls back to the room leader.
+	ChatRoomRouteCaller ChatRoomRouteCaller
+	// roomRouteState coalesces rapid unmentioned messages per room into one
+	// lightweight runtime route request. Pointer so Handler stays copy-safe.
+	roomRouteState         *roomRouteState
 	DaemonProfileRefresh   RuntimeProfileRefreshNotifier
 	DaemonWorkspaceRefresh WorkspaceSetRefreshNotifier
 	DaemonRuntimeGone      RuntimeGoneNotifier

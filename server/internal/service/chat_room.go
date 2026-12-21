@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -20,8 +21,10 @@ import (
 const (
 	ChatRoomInternalKindMemoryReview = "memory_review"
 	ChatRoomInternalKindRoomSummary  = "room_summary"
-	// ChatRoomInternalKindRoute is the hidden, short-lived leader routing
-	// decision for unmentioned room messages (DAWE-78).
+	// ChatRoomInternalKindRoute is the legacy hidden route-task kind from
+	// DAWE-78. DAWE-99 routes unmentioned messages over a lightweight runtime
+	// request and never creates new rows of this kind; it stays recognized so
+	// pre-upgrade queued rows stay hidden and are retired by the sweeper.
 	ChatRoomInternalKindRoute = "route"
 
 	// ChatRoomUserTaskPriority is the queue priority for human-facing room
@@ -224,6 +227,20 @@ func (s *TaskService) completeChatRoomTaskTx(
 		}
 		resultMessageID = msg.ID
 	}
+	if body != "" {
+		// DAWE-99: only a visible member-agent reply updates the persisted
+		// continuation target. A leader fallback records its source so the
+		// next unmentioned message returns to the route layer instead of
+		// continuing the fallback leader; reminder-fire replies never become
+		// a continuation target either. This single UPDATE keeps agent/time/
+		// source consistent across concurrent completions and restarts.
+		source := chatRoomTaskCompletionContinuationSource(roomTask)
+		if source != "" {
+			if err := qtx.UpdateChatRoomLastVisibleReply(ctx, roomTask.RoomID, roomTask.OwnerAgentID, source, time.Now().UTC()); err != nil {
+				return fmt.Errorf("update room last visible reply: %w", err)
+			}
+		}
+	}
 	if _, err := qtx.UpdateChatRoomTaskState(ctx, roomTask.ID, "completed", resultMessageID, pgtype.UUID{}); err != nil {
 		return fmt.Errorf("complete chat room task: %w", err)
 	}
@@ -234,4 +251,27 @@ func (s *TaskService) completeChatRoomTaskTx(
 		"has_output", body != "",
 	)
 	return nil
+}
+
+// chatRoomTaskCompletionContinuationSource maps a completed visible room task
+// to the continuation source persisted on the room. Empty skips the update.
+func chatRoomTaskCompletionContinuationSource(roomTask db.ChatRoomTask) string {
+	if len(roomTask.Metadata) == 0 {
+		return "member_reply"
+	}
+	var meta struct {
+		RouteMode   string `json:"route_mode"`
+		RouteSource string `json:"route_source"`
+	}
+	if err := json.Unmarshal(roomTask.Metadata, &meta); err != nil {
+		return "member_reply"
+	}
+	switch {
+	case meta.RouteMode == "leader_fallback" || meta.RouteSource == "fallback":
+		return "leader_fallback"
+	case meta.RouteMode == "reminder" || meta.RouteSource == "reminder":
+		return ""
+	default:
+		return "member_reply"
+	}
 }

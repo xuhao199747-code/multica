@@ -1451,13 +1451,12 @@ func cleanChatRoomSummaryOutput(raw string) string {
 
 func (h *Handler) chatRoomAfterInternalTaskTerminal(ctx context.Context, room db.ChatRoom, rt db.ChatRoomTask, status string, agentTaskID pgtype.UUID) {
 	if rt.Kind == service.ChatRoomInternalKindRoute {
-		h.chatRoomRouteTaskTerminal(ctx, room, rt, status, agentTaskID)
-		// The hidden route task is now terminal (completed or failed), so the
-		// assigning state must clear in every open list/room view even if the
-		// terminal handler fell back without creating a visible task.
-		h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
-			"room_id": uuidToString(room.ID),
-		})
+		// DAWE-99: new routing never creates hidden route tasks. A legacy
+		// queued route task from before the upgrade is retired silently; the
+		// lightweight request path owns dispatch/fallback now.
+		if rt.State == "queued" || rt.State == "running" {
+			_, _ = h.Queries.UpdateChatRoomTaskState(ctx, rt.ID, "failed", pgtype.UUID{}, pgtype.UUID{})
+		}
 		return
 	}
 	if status == "failed" {

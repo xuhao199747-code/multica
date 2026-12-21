@@ -23,15 +23,7 @@ const (
 	// around two minutes, so 5 minutes leaves room for normal completion while
 	// still releasing a truly stuck runtime.
 	DefaultChatRoomInternalTaskTimeout = 5 * time.Minute
-	// DefaultChatRoomRouteTaskTimeout bounds the hidden routing turn. Real
-	// runtime routing can take ~11s+, so 30s leaves headroom; together with the
-	// dedicated 2s route sweeper worst-case fallback is about 32s.
-	DefaultChatRoomRouteTaskTimeout = 30 * time.Second
-	// ChatRoomRouteSweepInterval is the dedicated short sweep cadence for
-	// hidden route tasks. It is independent from the 30s visible-task sweeper
-	// so the 30s deadline is enforced within about 32s.
-	ChatRoomRouteSweepInterval = 2 * time.Second
-	chatRoomSweepBatchSize     = 100
+	chatRoomSweepBatchSize             = 100
 )
 
 // SweepStaleChatRoomTasks fails queued/running room tasks whose last state
@@ -40,67 +32,6 @@ const (
 // never keeps showing a permanently-running task.
 func (h *Handler) SweepStaleChatRoomTasks(ctx context.Context, timeout time.Duration, limit int) int {
 	return h.SweepStaleChatRoomTasksWithTimeouts(ctx, timeout, DefaultChatRoomInternalTaskTimeout, limit)
-}
-
-// SweepStaleChatRoomRouteTasks is the dedicated short-cadence backstop for
-// hidden route tasks. A route task's deadline is measured from creation, not
-// last update, so a late claim cannot reset the SLA clock. Any stale route is
-// cancelled, failed and idempotently handed to the leader.
-func (h *Handler) SweepStaleChatRoomRouteTasks(ctx context.Context, routeTimeout time.Duration, limit int) int {
-	if routeTimeout <= 0 {
-		routeTimeout = DefaultChatRoomRouteTaskTimeout
-	}
-	if limit <= 0 {
-		limit = chatRoomSweepBatchSize
-	}
-	routeBefore := time.Now().Add(-routeTimeout)
-	tasks, err := h.Queries.ListStaleChatRoomRouteTasks(ctx, routeBefore, limit)
-	if err != nil {
-		slog.Warn("chat room route sweeper: list stale routes failed", "error", err)
-		return 0
-	}
-	changed := 0
-	for _, rt := range tasks {
-		if ctx.Err() != nil {
-			break
-		}
-		room, rerr := h.Queries.GetChatRoom(ctx, rt.RoomID)
-		if rerr != nil {
-			slog.Warn("chat room route sweeper: load room failed",
-				"room_id", uuidToString(rt.RoomID), "room_task_id", uuidToString(rt.ID), "error", rerr)
-			continue
-		}
-		if rt.AgentTaskID.Valid {
-			if _, cerr := h.TaskService.CancelTaskWithReason(ctx, rt.AgentTaskID, "群聊路由判断超时，已交给队长处理。", "timeout"); cerr != nil && !errors.Is(cerr, pgx.ErrNoRows) {
-				slog.Warn("chat room route sweeper: cancel agent task failed",
-					"room_id", uuidToString(rt.RoomID), "room_task_id", uuidToString(rt.ID), "error", cerr)
-			}
-		}
-		updated, ok, uerr := h.Queries.FailStaleChatRoomTask(ctx, rt.ID, routeBefore)
-		if uerr != nil {
-			slog.Warn("chat room route sweeper: fail stale route failed",
-				"room_id", uuidToString(rt.RoomID), "room_task_id", uuidToString(rt.ID), "error", uerr)
-			continue
-		}
-		if !ok {
-			continue
-		}
-		changed++
-		slog.Info("chat room route sweeper: timed out route, falling back to leader",
-			"room_id", uuidToString(room.ID), "room_task_id", uuidToString(updated.ID),
-			"age", time.Since(updated.CreatedAt.Time).Round(time.Millisecond))
-		if claimed, cerr := h.Queries.ClaimChatRoomTaskTerminal(ctx, updated.ID); cerr == nil && claimed {
-			h.mergeRoomRouteTaskMetadata(ctx, updated, map[string]any{
-				"route_source":          "duty_route",
-				"route_fallback_reason": "timeout",
-			})
-			h.applyRoomRouteFallback(ctx, room, updated)
-			h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
-				"room_id": uuidToString(room.ID),
-			})
-		}
-	}
-	return changed
 }
 
 // SweepStaleChatRoomTasksWithTimeouts is SweepStaleChatRoomTasks with separate
@@ -117,15 +48,14 @@ func (h *Handler) SweepStaleChatRoomTasksWithTimeouts(ctx context.Context, timeo
 		limit = chatRoomSweepBatchSize
 	}
 	now := time.Now()
+	if _, cerr := h.Queries.ClearStaleChatRoomRoutingStartedAt(ctx, now.Add(-chatRoomRoutingPendingStaleAfter)); cerr != nil {
+		slog.Warn("chat room sweeper: clear stale routing state failed", "error", cerr)
+	}
 	staleBefore := now.Add(-timeout)
 	internalBefore := now.Add(-internalTimeout)
-	// Routing shares the short internal timeout when tests/deployments set a
-	// tighter one, otherwise uses its own short default.
-	routeTimeout := DefaultChatRoomRouteTaskTimeout
-	if internalTimeout < routeTimeout {
-		routeTimeout = internalTimeout
-	}
-	routeBefore := now.Add(-routeTimeout)
+	// Legacy hidden route rows (pre-DAWE-99) use the same internal cutoff and
+	// are retired silently; new routing never creates them.
+	routeBefore := internalBefore
 	tasks, err := h.Queries.ListStaleChatRoomTasks(ctx, internalBefore, routeBefore, staleBefore, limit)
 	if err != nil {
 		slog.Warn("chat room sweeper: list stale tasks failed", "error", err)
@@ -146,8 +76,9 @@ func (h *Handler) SweepStaleChatRoomTasksWithTimeouts(ctx context.Context, timeo
 		cutoff := staleBefore
 		cancelMessage := "这条回复长时间无响应，已自动结束，请重试。"
 		if rt.Kind == service.ChatRoomInternalKindRoute {
+			// Legacy hidden route task: never dispatch or fall back from here.
 			cutoff = routeBefore
-			cancelMessage = "群聊路由判断超时，已交给队长处理。"
+			cancelMessage = "群聊旧版路由任务已下线，已自动结束。"
 		} else if internal {
 			cutoff = internalBefore
 			cancelMessage = "群聊后台整理任务超时，已自动结束。"
@@ -185,18 +116,9 @@ func (h *Handler) SweepStaleChatRoomTasksWithTimeouts(ctx context.Context, timeo
 			"age", time.Since(updated.CreatedAt.Time).Round(time.Second),
 		)
 		if updated.Kind == service.ChatRoomInternalKindRoute {
-			// A timed-out routing decision must never leave the user without a
-			// reply: fall back to the leader (idempotent per trigger message).
-			if claimed, cerr := h.Queries.ClaimChatRoomTaskTerminal(ctx, updated.ID); cerr == nil && claimed {
-				h.mergeRoomRouteTaskMetadata(ctx, updated, map[string]any{
-					"route_source":          "duty_route",
-					"route_fallback_reason": "timeout",
-				})
-				h.applyRoomRouteFallback(ctx, room, updated)
-			}
-			h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
-				"room_id": uuidToString(room.ID),
-			})
+			// Legacy pre-DAWE-99 hidden route tasks retire without dispatch;
+			// they are invisible and their trigger message was already handled
+			// by the new lightweight path after upgrade.
 			continue
 		}
 		if internal {

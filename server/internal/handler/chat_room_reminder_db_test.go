@@ -10,7 +10,9 @@ import (
 func TestChatRoomDB_DutyModelReminderCreatesUnifiedRoomWakeup(t *testing.T) {
 	requireDB(t)
 	ctx := context.Background()
-	fx, _, dutyRuntimeID := setupDutyRouteRoom(t)
+	fx, _, _ := setupDutyRouteRoom(t)
+	t.Setenv(chatRoomRouteCoalesceEnv, "0")
+	t.Setenv(chatRoomRouteBudgetEnv, "1000")
 	loc, err := time.LoadLocation("Asia/Shanghai")
 	if err != nil {
 		t.Fatalf("load timezone: %v", err)
@@ -25,19 +27,18 @@ func TestChatRoomDB_DutyModelReminderCreatesUnifiedRoomWakeup(t *testing.T) {
 			"timezone": "Asia/Shanghai",
 		},
 	})
+	fake := withRoomRouteOutput(t, string(payload))
 
 	triggerMsg, tasks := sendRoomMessage(t, fx.RoomID, "十分钟后提醒我喝水")
 	if len(tasks) != 0 {
-		t.Fatalf("reminder message created visible tasks before routing: %+v", tasks)
+		t.Fatalf("reminder message created visible tasks instead of only the wakeup: %+v", tasks)
 	}
-	routeTask := roomTaskByKind(t, fx.RoomID, "route")
-	claim := claimNextRoomTask(t, dutyRuntimeID)
-	if claim.ChatRoom == nil || claim.ChatRoom.InternalKind != "route" {
-		t.Fatalf("duty claim = %+v, want route", claim)
+	if fake.callCount() != 1 {
+		t.Fatalf("reminder route RPC calls = %d, want 1", fake.callCount())
 	}
-	startRoomAgentTask(t, claim.ID)
-	completeRoomAgentTask(t, claim.ID, string(payload), "")
-
+	if got := roomTaskCountByKind(t, fx.RoomID, "route"); got != 0 {
+		t.Fatalf("reminder route wrote %d hidden route tasks, want 0", got)
+	}
 	if n := roomTaskCountByRow(t, `SELECT count(*) FROM chat_room_routine WHERE room_id = $1`, fx.RoomID); n != 0 {
 		t.Fatalf("group reminder created %d legacy routine row(s), want 0", n)
 	}
@@ -45,8 +46,8 @@ func TestChatRoomDB_DutyModelReminderCreatesUnifiedRoomWakeup(t *testing.T) {
 	var wakeupFireAt time.Time
 	if err := testPool.QueryRow(ctx, `
 		SELECT id::text, scope, chat_room_id::text, agent_id::text, requester_id::text,
-		       title, instruction, kind, status, target_mode, source_room_task_id::text,
-		       source_room_message_id::text, fire_at
+		       title, instruction, kind, status, target_mode,
+		       COALESCE(source_room_task_id::text, ''), source_room_message_id::text, fire_at
 		FROM chat_wakeup WHERE chat_room_id = $1 AND scope = 'room'`, fx.RoomID,
 	).Scan(&id, &scope, &roomID, &agentID, &requesterID, &title, &instruction, &kind,
 		&status, &targetMode, &sourceTaskID, &sourceMsgID, &wakeupFireAt); err != nil {
@@ -54,8 +55,8 @@ func TestChatRoomDB_DutyModelReminderCreatesUnifiedRoomWakeup(t *testing.T) {
 	}
 	if scope != "room" || roomID != fx.RoomID || agentID != fx.LeadID || requesterID != testUserID ||
 		title != "喝水" || instruction != "喝水" || kind != "at" || status != "active" || targetMode != "route" ||
-		sourceTaskID != uuidToString(routeTask.ID) || sourceMsgID != triggerMsg.ID {
-		t.Fatalf("unexpected unified room wakeup: id=%s scope=%s room=%s agent=%s requester=%s title=%q instruction=%q kind=%s status=%s target=%s source_task=%s msg=%s",
+		sourceTaskID != "" || sourceMsgID != triggerMsg.ID {
+		t.Fatalf("unexpected unified room wakeup: id=%s scope=%s room=%s agent=%s requester=%s title=%q instruction=%q kind=%s status=%s target=%s source_task=%q msg=%s",
 			id, scope, roomID, agentID, requesterID, title, instruction, kind, status, targetMode, sourceTaskID, sourceMsgID)
 	}
 	if delta := wakeupFireAt.Sub(fireAt.UTC()); delta < -time.Minute || delta > time.Minute {
@@ -75,7 +76,7 @@ func TestChatRoomDB_DutyModelReminderCreatesUnifiedRoomWakeup(t *testing.T) {
 		t.Fatalf("reminder confirmation cards = %d wakeup_id=%q, want 1 matching %s", cardCount, wakeupIDInCard, id)
 	}
 
-	// Re-running the same duty task is idempotent: same wakeup, one card.
+	// Re-running the same route result is idempotent: same wakeup, one card.
 	room, err := testHandler.Queries.GetChatRoom(ctx, parseUUID(fx.RoomID))
 	if err != nil {
 		t.Fatal(err)
@@ -84,11 +85,7 @@ func TestChatRoomDB_DutyModelReminderCreatesUnifiedRoomWakeup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	storedRoute, err := testHandler.Queries.GetChatRoomTask(ctx, routeTask.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	repeated, _, _, err := testHandler.createRoomReminderFromRoute(ctx, room, storedRoute, storedTrigger, roomRouteReminder{
+	repeated, _, _, err := testHandler.createRoomReminderFromRoute(ctx, room, storedTrigger, parseUUID(testUserID), roomRouteReminder{
 		Text: "喝水", FireAt: fireAt.Format(time.RFC3339), Timezone: "Asia/Shanghai",
 	})
 	if err != nil {

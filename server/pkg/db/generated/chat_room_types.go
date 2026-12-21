@@ -3,21 +3,25 @@ package db
 import "github.com/jackc/pgx/v5/pgtype"
 
 type ChatRoom struct {
-	ID                    pgtype.UUID        `json:"id"`
-	WorkspaceID           pgtype.UUID        `json:"workspace_id"`
-	ProjectID             pgtype.UUID        `json:"project_id"`
-	SquadID               pgtype.UUID        `json:"squad_id"`
-	CreatorID             pgtype.UUID        `json:"creator_id"`
-	LeadAgentID           pgtype.UUID        `json:"lead_agent_id"`
-	Title                 string             `json:"title"`
-	Instructions          string             `json:"instructions"`
-	Status                string             `json:"status"`
-	NextSequence          int64              `json:"next_sequence"`
-	LastReadSequence      int64              `json:"last_read_sequence"`
-	MemoryReviewedThrough int64              `json:"memory_reviewed_through"`
-	PinnedAt              pgtype.Timestamptz `json:"pinned_at"`
-	CreatedAt             pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt             pgtype.Timestamptz `json:"updated_at"`
+	ID                      pgtype.UUID        `json:"id"`
+	WorkspaceID             pgtype.UUID        `json:"workspace_id"`
+	ProjectID               pgtype.UUID        `json:"project_id"`
+	SquadID                 pgtype.UUID        `json:"squad_id"`
+	CreatorID               pgtype.UUID        `json:"creator_id"`
+	LeadAgentID             pgtype.UUID        `json:"lead_agent_id"`
+	Title                   string             `json:"title"`
+	Instructions            string             `json:"instructions"`
+	Status                  string             `json:"status"`
+	NextSequence            int64              `json:"next_sequence"`
+	LastReadSequence        int64              `json:"last_read_sequence"`
+	MemoryReviewedThrough   int64              `json:"memory_reviewed_through"`
+	PinnedAt                pgtype.Timestamptz `json:"pinned_at"`
+	LastVisibleReplyAgentID pgtype.UUID        `json:"last_visible_reply_agent_id"`
+	LastVisibleReplyAt      pgtype.Timestamptz `json:"last_visible_reply_at"`
+	LastVisibleReplySource  string             `json:"last_visible_reply_source"`
+	RoutingStartedAt        pgtype.Timestamptz `json:"routing_started_at"`
+	CreatedAt               pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt               pgtype.Timestamptz `json:"updated_at"`
 }
 
 type ChatRoomMember struct {

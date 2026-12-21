@@ -235,6 +235,7 @@ func daemonCommonCapabilities() []string {
 		protocol.DaemonCapabilityChatRoomInternalV1,
 		protocol.DaemonCapabilityChatRoomDutyV1,
 		protocol.DaemonCapabilityChatRoomDutyIsolatedV1,
+		protocol.DaemonCapabilityChatRoomRouteV1,
 	}
 }
 

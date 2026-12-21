@@ -15,7 +15,6 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/logger"
-	"github.com/multica-ai/multica/server/internal/service"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/dbid"
 	"github.com/multica-ai/multica/server/pkg/protocol"
@@ -350,9 +349,9 @@ func (h *Handler) buildChatRoomResponse(ctx context.Context, room db.ChatRoom, d
 	if active, aerr := h.Queries.CountChatRoomActiveTasks(ctx, room.ID); aerr == nil {
 		resp.ActiveTasks = int(active)
 	}
-	if routing, rerr := h.Queries.HasActiveChatRoomTaskByKind(ctx, room.ID, service.ChatRoomInternalKindRoute); rerr == nil {
-		resp.Routing = routing
-	}
+	// DAWE-99: the assigning indicator reflects the transient lightweight
+	// route wait state on the room, never a hidden route task row.
+	resp.Routing = roomRoutingPending(room)
 	if detail {
 		if summary, serr := h.Queries.GetChatRoomSummary(ctx, room.ID); serr == nil {
 			resp.Summary = chatRoomSummaryToResponse(summary)
@@ -1148,31 +1147,23 @@ func (h *Handler) SendChatRoomMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if route.Mode == "duty_route" {
-		duty, derr := h.resolveChatRoomDutyAgent(r.Context(), room.WorkspaceID)
-		if derr == nil && duty.Config.Enabled && duty.Available {
-			if _, createdRoute, eerr := h.enqueueDutyRoomRouteTask(r.Context(), room, message, parseUUID(userID), duty.Agent.ID); eerr == nil && createdRoute {
-				// Hidden routing is asynchronous: return immediately, never block
-				// the send on a duty-agent run. The route task's completion
-				// dispatches the selected member(s) or falls back to the leader.
-				// Announce the start so lists and the room view can show the
-				// assigning state right away.
-				h.publishChatRoom(protocol.EventChatRoomListChanged, workspaceID, userID, uuidToString(room.ID), map[string]any{
-					"room_id": uuidToString(room.ID),
-				})
-				writeJSON(w, http.StatusCreated, map[string]any{
-					"message": messageResp,
-					"tasks":   chatRoomTasksToResponse(nil),
-					"routing": true,
-				})
-				return
-			}
+		// Route B (DAWE-99): ask the online duty runtime over its existing WS
+		// connection for one lightweight decision. No hidden task is created;
+		// success dispatches the chosen member(s), and every failure path
+		// (offline, timeout, invalid output, unknown member, empty result)
+		// falls back to the leader without broadcasting.
+		created, rerr := h.routeRoomMessageWithRuntime(r.Context(), room, message, parseUUID(userID))
+		if rerr != nil {
+			slog.Warn("chat room route: runtime route failed", "room_id", uuidToString(room.ID), "error", rerr)
 		}
-		// Duty routing unavailable, duplicate active route, or enqueue failed:
-		// hand the message to the leader immediately so nobody waits.
-		route = h.roomLeaderFallbackRoute(r.Context(), room, members)
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"message": messageResp,
+			"tasks":   chatRoomTasksToResponse(created),
+			"routing": false,
+		})
+		return
 	}
-	var created []db.ChatRoomTask
-	created = h.dispatchRoomMessageTargets(r.Context(), room, message, parseUUID(userID), route.Targets, route.Mode, route.Greeting)
+	created := h.dispatchRoomMessageTargets(r.Context(), room, message, parseUUID(userID), route.Targets, route.Mode, route.Greeting)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"message": messageResp,
 		"tasks":   chatRoomTasksToResponse(created),

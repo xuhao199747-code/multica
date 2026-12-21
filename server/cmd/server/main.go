@@ -798,11 +798,6 @@ func main() {
 		chatRoomTaskTimeout = handler.DefaultChatRoomTaskTimeout
 	}
 	go runChatRoomSweeper(sweepCtx, h, chatRoomTaskTimeout)
-	chatRoomRouteTimeout := envDuration("MULTICA_CHAT_ROOM_ROUTE_TIMEOUT", handler.DefaultChatRoomRouteTaskTimeout)
-	if chatRoomRouteTimeout <= 0 {
-		chatRoomRouteTimeout = handler.DefaultChatRoomRouteTaskTimeout
-	}
-	go runChatRoomRouteSweeper(sweepCtx, h, chatRoomRouteTimeout)
 	chatRoomInternalQuiet := envDuration("MULTICA_CHAT_ROOM_INTERNAL_QUIET", handler.ChatRoomInternalQuietPeriod)
 	if chatRoomInternalQuiet <= 0 {
 		chatRoomInternalQuiet = handler.ChatRoomInternalQuietPeriod

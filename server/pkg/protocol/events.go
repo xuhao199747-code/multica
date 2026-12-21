@@ -228,6 +228,12 @@ const (
 	// HTTP fallback) and any future daemon→server RPC.
 	EventDaemonRPCRequest  = "daemon:rpc_request"
 	EventDaemonRPCResponse = "daemon:rpc_response"
+	// Server → daemon lightweight request/response for group-chat model
+	// routing (DAWE-99). The server sends EventDaemonChatRoomRouteRequest and
+	// waits for EventDaemonChatRoomRouteResponse correlated by request_id. It
+	// supersedes the hidden route task and never touches the task queue.
+	EventDaemonChatRoomRouteRequest  = "daemon:chat_room_route_request"
+	EventDaemonChatRoomRouteResponse = "daemon:chat_room_route_response"
 
 	// GitHub integration events
 	EventGitHubInstallationCreated = "github_installation:created"
