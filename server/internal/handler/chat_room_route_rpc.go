@@ -281,14 +281,143 @@ func (h *Handler) requestRoomRouteDecision(
 // roomRouteState holds per-room coalescing batches behind a pointer field so
 // Handler remains safe to copy in tests (no embedded mutex).
 type roomRouteState struct {
-	mu      sync.Mutex
-	batches map[string]*roomRouteBatch
+	mu       sync.Mutex
+	batches  map[string]*roomRouteBatch
+	inflight map[string]int
+	changed  chan struct{}
 }
 
 var roomRouteStateInitMu sync.Mutex
 
 func newRoomRouteState() *roomRouteState {
-	return &roomRouteState{batches: make(map[string]*roomRouteBatch)}
+	return &roomRouteState{
+		batches:  make(map[string]*roomRouteBatch),
+		inflight: make(map[string]int),
+		changed:  make(chan struct{}),
+	}
+}
+
+func (s *roomRouteState) notifyLocked() {
+	if s.changed != nil {
+		close(s.changed)
+	}
+	s.changed = make(chan struct{})
+}
+
+// beginRoomRouteAsync marks an asynchronous routing turn for roomID in flight
+// and returns its completion callback. The count lets tests and shutdown
+// checks wait for routing to settle without coupling the HTTP response to it.
+func (h *Handler) beginRoomRouteAsync(roomID string) func() {
+	state := h.roomRoutes()
+	state.mu.Lock()
+	if state.inflight == nil {
+		state.inflight = make(map[string]int)
+	}
+	state.inflight[roomID]++
+	state.notifyLocked()
+	state.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			state.mu.Lock()
+			if n := state.inflight[roomID]; n <= 1 {
+				delete(state.inflight, roomID)
+			} else {
+				state.inflight[roomID] = n - 1
+			}
+			state.notifyLocked()
+			state.mu.Unlock()
+		})
+	}
+}
+
+// waitRoomRouteIdle blocks until no asynchronous routing turn is active for
+// roomID or ctx ends. Used by tests to observe post-send dispatch outcomes.
+func (h *Handler) waitRoomRouteIdle(ctx context.Context, roomID string) error {
+	for {
+		state := h.roomRoutes()
+		state.mu.Lock()
+		pending := state.inflight[roomID] > 0
+		changed := state.changed
+		state.mu.Unlock()
+		if !pending {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-changed:
+		}
+	}
+}
+
+const chatRoomRouteAsyncTimeout = 30 * time.Second
+
+// startChatRoomRoutingAsync schedules routing after SendChatRoomMessage has
+// already persisted the message and is about to write its 201 response. It
+// never blocks or delays message delivery; failures are logged and, for live
+// model routing, converted into the normal leader fallback inside the
+// background turn.
+func (h *Handler) startChatRoomRoutingAsync(
+	room db.ChatRoom,
+	msg db.ChatRoomMessage,
+	userID pgtype.UUID,
+	routeContent string,
+	replyTo *db.ChatRoomMessage,
+) {
+	done := h.beginRoomRouteAsync(uuidToString(room.ID))
+	go func() {
+		defer done()
+		ctx, cancel := context.WithTimeout(context.Background(), chatRoomRouteAsyncTimeout)
+		defer cancel()
+		defer func() {
+			if rec := recover(); rec != nil {
+				slog.Error("chat room route: async routing panicked", "room_id", uuidToString(room.ID), "panic", rec)
+			}
+		}()
+		h.routeChatRoomMessageAsync(ctx, room, msg, userID, routeContent, replyTo)
+	}()
+}
+
+// routeChatRoomMessageAsync runs the deterministic-first route resolver and
+// dispatch after the send response. Rule-direct routes create their target
+// tasks immediately; model routes go through routeRoomMessageWithRuntime,
+// whose coalescing, pending indicator, timeout and fallback all stay inside
+// this detached background turn.
+func (h *Handler) routeChatRoomMessageAsync(
+	ctx context.Context,
+	room db.ChatRoom,
+	msg db.ChatRoomMessage,
+	userID pgtype.UUID,
+	routeContent string,
+	replyTo *db.ChatRoomMessage,
+) {
+	if fresh, err := h.Queries.GetChatRoom(ctx, room.ID); err == nil {
+		room = fresh
+	}
+	members, err := h.Queries.ListChatRoomMembers(ctx, room.ID)
+	if err != nil {
+		slog.Warn("chat room route: load members failed", "room_id", uuidToString(room.ID), "error", err)
+		return
+	}
+	route, err := h.resolveRoomMessageRoute(ctx, room, members, routeContent, replyTo)
+	if err != nil {
+		slog.Warn("chat room route: resolve failed", "room_id", uuidToString(room.ID), "error", err)
+		return
+	}
+	if route.Mode == "duty_route" {
+		if _, rerr := h.routeRoomMessageWithRuntime(ctx, room, msg, userID); rerr != nil {
+			slog.Warn("chat room route: runtime route failed", "room_id", uuidToString(room.ID), "error", rerr)
+			h.fallbackRoomRouteToLeader(ctx, room, msg, userID)
+		}
+		return
+	}
+	created := h.dispatchRoomMessageTargets(ctx, room, msg, userID, route.Targets, route.Mode, route.Greeting)
+	if len(created) > 0 {
+		h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
+			"room_id": uuidToString(room.ID),
+		})
+	}
 }
 
 func (h *Handler) roomRoutes() *roomRouteState {

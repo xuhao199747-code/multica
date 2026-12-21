@@ -171,9 +171,44 @@ export function useSendChatRoomMessage(roomId: string) {
             input.attachmentIds,
           ),
     onSuccess: (result) => {
-      // The backend marks duty-routed sends immediately; mirror it into the
-      // caches so the list row and in-room hint light up before the refetch.
-      if (!wsId || !result?.routing) return;
+      if (!wsId) return;
+      // SendChatRoomMessage returns immediately after persistence; patch the
+      // accepted message into the cache so the sender's bubble appears without
+      // waiting for a refetch. Routing outcomes arrive later via events.
+      const sent = result?.message;
+      if (sent) {
+        qc.setQueryData<{ messages: ChatRoomMessage[]; next_sequence: number; has_more: boolean }>(
+          chatRoomKeys.messages(wsId, roomId),
+          (current) => {
+            if (!current || current.messages.some((m) => m.id === sent.id)) return current;
+            const messages = [...current.messages, sent].sort((a, b) => a.sequence - b.sequence);
+            return {
+              ...current,
+              messages,
+              next_sequence: Math.max(current.next_sequence ?? 0, sent.sequence),
+            };
+          },
+        );
+        qc.setQueryData<ChatRoom[]>(chatRoomKeys.rooms(wsId), (current) =>
+          current?.map((room) =>
+            room.id === roomId
+              ? {
+                  ...room,
+                  last_message: {
+                    content: sent.content,
+                    sender_type: sent.sender_type,
+                    sender_id: sent.sender_id,
+                    created_at: sent.created_at,
+                  },
+                }
+              : room,
+          ),
+        );
+      }
+      // The backend can still return routing=true for a short-lived async
+      // route wait hint; mirror it into the caches so the list row and in-room
+      // hint light up before the refetch.
+      if (!result?.routing) return;
       qc.setQueryData<ChatRoom>(chatRoomKeys.room(wsId, roomId), (current) =>
         current ? { ...current, routing: true } : current,
       );

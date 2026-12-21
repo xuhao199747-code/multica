@@ -43,7 +43,11 @@ func sendRoomMessageWithReply(t *testing.T, roomID, content, replyTo string) (Ch
 	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
 		t.Fatalf("decode send room message: %v", err)
 	}
-	return out.Message, out.Tasks
+	if len(out.Tasks) != 0 {
+		t.Fatalf("SendChatRoomMessage must return immediately without routed tasks, got %+v", out.Tasks)
+	}
+	waitRoomRoutingForTest(t, roomID)
+	return out.Message, routedRootTasksForTrigger(t, roomID, out.Message.ID)
 }
 
 func roomTaskCountByKind(t *testing.T, roomID, kind string) int {

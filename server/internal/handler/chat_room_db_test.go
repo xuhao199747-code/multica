@@ -172,6 +172,46 @@ func getChatRoomDetail(t *testing.T, roomID string) ChatRoomResponse {
 	return room
 }
 
+// waitRoomRoutingForTest waits until the asynchronous routing turn started by
+// SendChatRoomMessage has finished creating its visible task(s) (or decided
+// a reminder creates none).
+func waitRoomRoutingForTest(t *testing.T, roomID string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := testHandler.waitRoomRouteIdle(ctx, roomID); err != nil {
+		t.Fatalf("wait for async room routing: %v", err)
+	}
+}
+
+func routedRootTasksForTrigger(t *testing.T, roomID, triggerMessageID string) []ChatRoomTaskResponse {
+	t.Helper()
+	rows, err := testPool.Query(context.Background(), `
+		SELECT id::text FROM chat_room_task
+		WHERE room_id = $1 AND trigger_message_id = $2 AND kind = 'root'
+		ORDER BY created_at ASC`, roomID, triggerMessageID)
+	if err != nil {
+		t.Fatalf("query routed root tasks: %v", err)
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			t.Fatalf("scan routed root task: %v", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate routed root tasks: %v", err)
+	}
+	out := make([]ChatRoomTaskResponse, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, chatRoomTaskToResponse(roomTaskByID(t, id)))
+	}
+	return out
+}
+
 func sendRoomMessage(t *testing.T, roomID, content string) (ChatRoomMessageResponse, []ChatRoomTaskResponse) {
 	t.Helper()
 	w := callChatRoomHandler(t, testHandler.SendChatRoomMessage, http.MethodPost, "/api/chat/rooms/"+roomID+"/messages",
@@ -186,7 +226,13 @@ func sendRoomMessage(t *testing.T, roomID, content string) (ChatRoomMessageRespo
 	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
 		t.Fatalf("decode send room message: %v", err)
 	}
-	return out.Message, out.Tasks
+	if len(out.Tasks) != 0 {
+		t.Fatalf("SendChatRoomMessage must return immediately without routed tasks, got %+v", out.Tasks)
+	}
+	// Send now returns before routing; test helpers mirror the previous
+	// synchronous observation point by waiting for the async turn to settle.
+	waitRoomRoutingForTest(t, roomID)
+	return out.Message, routedRootTasksForTrigger(t, roomID, out.Message.ID)
 }
 
 func claimNextRoomTask(t *testing.T, runtimeID string) *AgentTaskResponse {
@@ -2015,6 +2061,8 @@ func TestChatRoomDB_MessageAttachmentsAndClaim(t *testing.T) {
 		t.Fatalf("listed messages = %+v has_more=%v", listed, hasMore)
 	}
 
+	waitRoomRoutingForTest(t, fx.RoomID)
+
 	// The next agent task claim carries the attachment id/filename, and the
 	// daemon prompt renders the download handle.
 	claim := claimNextRoomTask(t, runtimeID)
@@ -2065,6 +2113,7 @@ func TestChatRoomDB_MessageAttachmentsAndClaim(t *testing.T) {
 	if w.Code != http.StatusCreated {
 		t.Fatalf("attachment-only send: expected 201, got %d: %s", w.Code, w.Body.String())
 	}
+	waitRoomRoutingForTest(t, fx.RoomID)
 
 	// Deleting the room removes its attachments and join rows (no orphans).
 	w = callChatRoomHandler(t, testHandler.DeleteChatRoom, http.MethodDelete,
@@ -2211,4 +2260,5 @@ func TestChatRoomDB_MessageCopyReplyQuoteFields(t *testing.T) {
 	if sent.Message.ReplyToMessageID != quoted.ID {
 		t.Fatalf("reply_to_message_id = %q, want %q", sent.Message.ReplyToMessageID, quoted.ID)
 	}
+	waitRoomRoutingForTest(t, fx.RoomID)
 }

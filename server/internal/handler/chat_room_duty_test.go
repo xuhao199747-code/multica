@@ -259,27 +259,30 @@ func TestChatRoomDuty_RoutingStateSignalThroughSendAndCompletion(t *testing.T) {
 		return protocol.ChatRoomRouteResponsePayload{RequestID: req.RequestID, RuntimeID: runtimeID, Output: fmt.Sprintf(`{"action":"reply","agents":[%q]}`, memberName)}, nil
 	})
 
-	type sendResult struct {
-		routing bool
-		tasks   []ChatRoomTaskResponse
-		code    int
-		body    string
+	start := time.Now()
+	w := callChatRoomHandler(t, testHandler.SendChatRoomMessage, http.MethodPost, "/api/chat/rooms/"+fx.RoomID+"/messages",
+		map[string]any{"content": "这个合作方案想请两位都出出主意"}, map[string]string{"roomId": fx.RoomID})
+	sendElapsed := time.Since(start)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("SendChatRoomMessage: expected 201, got %d: %s", w.Code, w.Body.String())
 	}
-	done := make(chan sendResult, 1)
-	go func() {
-		w := callChatRoomHandler(t, testHandler.SendChatRoomMessage, http.MethodPost, "/api/chat/rooms/"+fx.RoomID+"/messages",
-			map[string]any{"content": "这个合作方案想请两位都出出主意"}, map[string]string{"roomId": fx.RoomID})
-		var resp struct {
-			Routing bool                   `json:"routing"`
-			Tasks   []ChatRoomTaskResponse `json:"tasks"`
-		}
-		_ = json.Unmarshal(w.Body.Bytes(), &resp)
-		done <- sendResult{routing: resp.Routing, tasks: resp.Tasks, code: w.Code, body: w.Body.String()}
-	}()
+	var resp struct {
+		Routing bool                   `json:"routing"`
+		Tasks   []ChatRoomTaskResponse `json:"tasks"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode send response: %v", err)
+	}
+	if resp.Routing || len(resp.Tasks) != 0 {
+		t.Fatalf("send response = routing:%v tasks:%+v, want immediate empty accepted response", resp.Routing, resp.Tasks)
+	}
+	if sendElapsed > 500*time.Millisecond {
+		t.Fatalf("SendChatRoomMessage blocked on background routing for %s", sendElapsed)
+	}
 	select {
 	case <-started:
 	case <-time.After(3 * time.Second):
-		t.Fatal("route RPC did not start")
+		t.Fatal("background route RPC did not start")
 	}
 	// While the lightweight request is in flight the assigning state is visible
 	// and no hidden route task exists.
@@ -293,17 +296,19 @@ func TestChatRoomDuty_RoutingStateSignalThroughSendAndCompletion(t *testing.T) {
 		t.Fatalf("pending routing wrote %d hidden route tasks, want 0", got)
 	}
 	close(release)
-	res := <-done
-	if res.code != http.StatusCreated || res.routing || len(res.tasks) != 1 || res.tasks[0].OwnerAgentID != memberID {
-		t.Fatalf("send response = code:%d routing:%v tasks:%+v body:%s, want dispatched %s", res.code, res.routing, res.tasks, res.body, memberID)
-	}
+	waitRoomRoutingForTest(t, fx.RoomID)
 	if detail := getChatRoomDetail(t, fx.RoomID); detail.Routing || detail.ActiveTasks != 1 {
 		t.Fatalf("detail after dispatch = routing:%v active_tasks:%d, want routing:false active_tasks:1", detail.Routing, detail.ActiveTasks)
 	}
 	if listed := findListedRoom(t, listChatRoomsViaHandler(t), fx.RoomID); listed.Routing || listed.ActiveTasks != 1 {
 		t.Fatalf("list after dispatch = routing:%v active_tasks:%d, want routing:false active_tasks:1", listed.Routing, listed.ActiveTasks)
 	}
+	tasks := routedRootTasksForTrigger(t, fx.RoomID, roomMessagesLastMemberMessageID(t, fx.RoomID))
+	if len(tasks) != 1 || tasks[0].OwnerAgentID != memberID {
+		t.Fatalf("dispatched tasks = %+v, want only %s", tasks, memberID)
+	}
 }
+
 func TestChatRoomDuty_BusyRuntimeDoesNotQueueOrBlockRouteRPC(t *testing.T) {
 	requireDB(t)
 	ctx := context.Background()
@@ -363,6 +368,7 @@ func TestChatRoomDuty_ConcurrentSendsCoalesceIntoOneRouteRequest(t *testing.T) {
 	for msg := range errs {
 		t.Fatal(msg)
 	}
+	waitRoomRoutingForTest(t, fx.RoomID)
 	if fake.callCount() != 1 {
 		t.Fatalf("coalesced route RPC calls = %d, want 1 for %d rapid messages", fake.callCount(), n)
 	}

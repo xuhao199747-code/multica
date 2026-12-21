@@ -1132,41 +1132,18 @@ func (h *Handler) SendChatRoomMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	members, err := h.Queries.ListChatRoomMembers(r.Context(), room.ID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load room members")
-		return
-	}
+	// DAWE-99 follow-up: SendChatRoomMessage owns only persistence and returns
+	// 201 immediately, matching private chat SendChatMessage latency. Every
+	// routing path — deterministic rules and the lightweight runtime model
+	// request — runs asynchronously in the background after this response.
 	routeContent := content
 	if routeContent == "" {
 		routeContent = "请查看附件"
 	}
-	route, err := h.resolveRoomMessageRoute(r.Context(), room, members, routeContent, replyTo)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to route room message")
-		return
-	}
-	if route.Mode == "duty_route" {
-		// Route B (DAWE-99): ask the online duty runtime over its existing WS
-		// connection for one lightweight decision. No hidden task is created;
-		// success dispatches the chosen member(s), and every failure path
-		// (offline, timeout, invalid output, unknown member, empty result)
-		// falls back to the leader without broadcasting.
-		created, rerr := h.routeRoomMessageWithRuntime(r.Context(), room, message, parseUUID(userID))
-		if rerr != nil {
-			slog.Warn("chat room route: runtime route failed", "room_id", uuidToString(room.ID), "error", rerr)
-		}
-		writeJSON(w, http.StatusCreated, map[string]any{
-			"message": messageResp,
-			"tasks":   chatRoomTasksToResponse(created),
-			"routing": false,
-		})
-		return
-	}
-	created := h.dispatchRoomMessageTargets(r.Context(), room, message, parseUUID(userID), route.Targets, route.Mode, route.Greeting)
+	h.startChatRoomRoutingAsync(room, message, parseUUID(userID), routeContent, replyTo)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"message": messageResp,
-		"tasks":   chatRoomTasksToResponse(created),
+		"tasks":   chatRoomTasksToResponse(nil),
 		"routing": false,
 	})
 }

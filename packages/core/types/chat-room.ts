@@ -70,7 +70,7 @@ export interface ChatRoom {
   unread_count: number;
   pending_approvals: number;
   active_tasks: number;
-  /** Hidden duty-routing turn in flight; independent from active_tasks. */
+  /** Lightweight model-routing wait state in flight; independent from active_tasks. */
   routing?: boolean;
   members?: ChatRoomMember[];
   last_message?: ChatRoomLastMessage | null;

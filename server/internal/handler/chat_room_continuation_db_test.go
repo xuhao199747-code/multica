@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -394,4 +396,130 @@ func TestChatRoomDB_NoAtContinuationLatencyAndNoHiddenTasks(t *testing.T) {
 	if got := roomTaskCountByRow(t, `SELECT count(*) FROM agent_task_queue WHERE context->>'chat_room_id' = $1 AND agent_id = $2`, fx.RoomID, dutyAgentID); got != 0 {
 		t.Fatalf("duty agent queue rows = %d, want 0", got)
 	}
+}
+
+func roomMessagesLastMemberMessageID(t *testing.T, roomID string) string {
+	t.Helper()
+	var id string
+	if err := testPool.QueryRow(context.Background(), `
+		SELECT id::text FROM chat_room_message
+		WHERE room_id = $1 AND sender_type = 'member'
+		ORDER BY sequence DESC LIMIT 1`, roomID).Scan(&id); err != nil {
+		t.Fatalf("load latest member message: %v", err)
+	}
+	return id
+}
+
+func TestChatRoomDB_SendReturnsImmediatelyWhileRoutingRunsAsync(t *testing.T) {
+	requireDB(t)
+	fx, _, _ := setupDutyRouteRoom(t)
+	memberID := fx.Members[1]
+	memberName := fx.Names[memberID]
+	t.Setenv(chatRoomRouteCoalesceEnv, "0")
+	t.Setenv(chatRoomRouteBudgetEnv, "3000")
+
+	sendRaw := func(content string) (time.Duration, int, string) {
+		start := time.Now()
+		w := callChatRoomHandler(t, testHandler.SendChatRoomMessage, http.MethodPost, "/api/chat/rooms/"+fx.RoomID+"/messages",
+			map[string]any{"content": content}, map[string]string{"roomId": fx.RoomID})
+		elapsed := time.Since(start)
+		var resp struct {
+			Message ChatRoomMessageResponse `json:"message"`
+			Tasks   []ChatRoomTaskResponse  `json:"tasks"`
+			Routing bool                    `json:"routing"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &resp)
+		if len(resp.Tasks) != 0 || resp.Routing {
+			t.Fatalf("send response must be immediate with no routing outcome, got tasks=%+v routing=%v", resp.Tasks, resp.Routing)
+		}
+		return elapsed, w.Code, resp.Message.ID
+	}
+
+	// Rule-direct @ send: HTTP response returns before async dispatch completes.
+	ruleSendLatency, code, firstMsgID := sendRaw("@" + fx.Names[memberID] + " 请看一下")
+	if code != http.StatusCreated || firstMsgID == "" {
+		t.Fatalf("rule send code=%d msg=%s", code, firstMsgID)
+	}
+	if ruleSendLatency > 500*time.Millisecond {
+		t.Fatalf("rule send HTTP latency = %s, want millisecond-level response", ruleSendLatency)
+	}
+	waitRoomRoutingForTest(t, fx.RoomID)
+	if tasks := routedRootTasksForTrigger(t, fx.RoomID, firstMsgID); len(tasks) != 1 || tasks[0].OwnerAgentID != memberID {
+		t.Fatalf("async rule dispatch tasks = %+v, want %s", tasks, memberID)
+	}
+
+	// Model route: the send response must still be immediate even while the
+	// runtime RPC is blocked for a long time.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	withRoomRouteCaller(t, func(_ context.Context, runtimeID string, req protocol.ChatRoomRouteRequestPayload) (protocol.ChatRoomRouteResponsePayload, error) {
+		once.Do(func() { close(started) })
+		<-release
+		return protocol.ChatRoomRouteResponsePayload{RequestID: req.RequestID, RuntimeID: runtimeID,
+			Output: fmt.Sprintf(`{"action":"reply","agents":[%q]}`, memberName)}, nil
+	})
+	modelSendLatency, code, modelMsgID := sendRaw("这个新话题你怎么看")
+	if code != http.StatusCreated || modelMsgID == "" {
+		t.Fatalf("model route send code=%d msg=%s", code, modelMsgID)
+	}
+	if modelSendLatency > 500*time.Millisecond {
+		t.Fatalf("model route send HTTP latency = %s, want immediate response independent of runtime RPC", modelSendLatency)
+	}
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("async route RPC did not start after send returned")
+	}
+	if detail := getChatRoomDetail(t, fx.RoomID); !detail.Routing {
+		t.Fatal("room did not expose assigning state while async runtime route waits")
+	}
+	close(release)
+	waitRoomRoutingForTest(t, fx.RoomID)
+	if detail := getChatRoomDetail(t, fx.RoomID); detail.Routing || detail.ActiveTasks == 0 {
+		t.Fatalf("room after async route = routing:%v active_tasks:%d, want routing:false with task", detail.Routing, detail.ActiveTasks)
+	}
+	if tasks := routedRootTasksForTrigger(t, fx.RoomID, modelMsgID); len(tasks) != 1 || tasks[0].OwnerAgentID != memberID {
+		t.Fatalf("async model dispatch tasks = %+v, want %s", tasks, memberID)
+	}
+	t.Logf("send HTTP latencies(ms): rule=%.1f model_while_rpc_blocked=%.1f", float64(ruleSendLatency.Microseconds())/1000, float64(modelSendLatency.Microseconds())/1000)
+}
+
+func TestChatRoomDB_SendStaysMillisecondFastOnRouteTimeout(t *testing.T) {
+	requireDB(t)
+	fx, _, _ := setupDutyRouteRoom(t)
+	t.Setenv(chatRoomRouteCoalesceEnv, "0")
+	t.Setenv(chatRoomRouteBudgetEnv, "120")
+	withRoomRouteCaller(t, func(callCtx context.Context, _ string, _ protocol.ChatRoomRouteRequestPayload) (protocol.ChatRoomRouteResponsePayload, error) {
+		<-callCtx.Done()
+		return protocol.ChatRoomRouteResponsePayload{}, callCtx.Err()
+	})
+	start := time.Now()
+	w := callChatRoomHandler(t, testHandler.SendChatRoomMessage, http.MethodPost, "/api/chat/rooms/"+fx.RoomID+"/messages",
+		map[string]any{"content": "这个新话题需要模型判断"}, map[string]string{"roomId": fx.RoomID})
+	sendElapsed := time.Since(start)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("send during route timeout = %d: %s", w.Code, w.Body.String())
+	}
+	if sendElapsed > 300*time.Millisecond {
+		t.Fatalf("send latency during route timeout = %s, want millisecond-level independent of routing", sendElapsed)
+	}
+	// Only the reply side waits for the timeout and falls back to the leader.
+	waitRoomRoutingForTest(t, fx.RoomID)
+	if listed := findListedRoom(t, listChatRoomsViaHandler(t), fx.RoomID); listed.Routing || listed.ActiveTasks != 1 {
+		t.Fatalf("room after route timeout = routing:%v active_tasks:%d, want routing:false active_tasks:1", listed.Routing, listed.ActiveTasks)
+	}
+	var owner string
+	if err := testPool.QueryRow(context.Background(), `
+		SELECT owner_agent_id::text FROM chat_room_task
+		WHERE room_id = $1 AND kind = 'root' ORDER BY created_at DESC LIMIT 1`, fx.RoomID).Scan(&owner); err != nil {
+		t.Fatalf("load fallback task: %v", err)
+	}
+	if owner != fx.LeadID {
+		t.Fatalf("timeout fallback owner = %s, want leader %s", owner, fx.LeadID)
+	}
+	if got := roomTaskCountByKind(t, fx.RoomID, service.ChatRoomInternalKindRoute); got != 0 {
+		t.Fatalf("timeout route wrote %d hidden route tasks, want 0", got)
+	}
+	t.Logf("send HTTP latency during 120ms route timeout: %.1fms", float64(sendElapsed.Microseconds())/1000)
 }
