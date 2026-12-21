@@ -432,6 +432,14 @@ const chatRoomTaskColumns = `
 	requested_by_type, requested_by_id, assignment_count, reply_count, result_message_id,
 	pause_reason, result_notified, metadata, created_at, updated_at, completed_at`
 
+// chatRoomTaskColumnsRT is chatRoomTaskColumns qualified for joins where the
+// other table (agent_task_queue) also carries id/created_at/updated_at.
+const chatRoomTaskColumnsRT = `
+	rt.id, rt.room_id, rt.root_task_id, rt.parent_task_id, rt.owner_agent_id, rt.agent_task_id, rt.kind,
+	rt.state, rt.instruction, rt.expected_result, rt.trigger_message_id, rt.reply_to_message_id,
+	rt.requested_by_type, rt.requested_by_id, rt.assignment_count, rt.reply_count, rt.result_message_id,
+	rt.pause_reason, rt.result_notified, rt.metadata, rt.created_at, rt.updated_at, rt.completed_at`
+
 func scanChatRoomTask(row pgx.Row) (ChatRoomTask, error) {
 	var t ChatRoomTask
 	err := row.Scan(
@@ -557,6 +565,122 @@ func (q *Queries) ListVisibleChatRoomTasks(ctx context.Context, roomID pgtype.UU
 		return nil, err
 	}
 	return scanChatRoomTasks(rows)
+}
+
+// ListDeferrableInternalChatRoomTasks returns hidden maintenance tasks in a
+// room that have not actually started yet (the linked agent task is still
+// queued/dispatched/waiting_local_directory with started_at NULL). A running
+// internal task is never returned: user activity must never kill a maintenance
+// run that is already executing.
+func (q *Queries) ListDeferrableInternalChatRoomTasks(ctx context.Context, roomID pgtype.UUID) ([]ChatRoomTask, error) {
+	rows, err := q.db.Query(ctx, `
+		SELECT `+chatRoomTaskColumnsRT+`
+		FROM chat_room_task rt
+		JOIN agent_task_queue at ON at.id = rt.agent_task_id
+		WHERE rt.room_id = $1
+		  AND rt.kind IN ('memory_review', 'room_summary')
+		  AND rt.state IN ('queued', 'running')
+		  AND at.status IN ('queued', 'dispatched', 'waiting_local_directory')
+		  AND at.started_at IS NULL
+		ORDER BY rt.created_at ASC, rt.id ASC`, roomID)
+	if err != nil {
+		return nil, err
+	}
+	return scanChatRoomTasks(rows)
+}
+
+// DeferUnstartedInternalChatRoomTask atomically cancels an unstarted internal
+// maintenance task and its backing agent task, marking both as deferred so
+// neither failure backoff nor UI notices treat it as a failed run. The
+// started_at IS NULL predicate is the CAS: a daemon that already started the
+// task wins and the deferral becomes a no-op.
+func (q *Queries) DeferUnstartedInternalChatRoomTask(
+	ctx context.Context,
+	roomTaskID, agentTaskID pgtype.UUID,
+	errorMessage string,
+	roomMetadata, agentContextPatch []byte,
+) (ChatRoomTask, bool, error) {
+	if len(roomMetadata) == 0 {
+		roomMetadata = []byte("{}")
+	}
+	if len(agentContextPatch) == 0 {
+		agentContextPatch = []byte("{}")
+	}
+	row := q.db.QueryRow(ctx, `
+		WITH cancelled AS (
+			UPDATE agent_task_queue
+			SET status = 'cancelled',
+			    completed_at = now(),
+			    prepare_lease_expires_at = NULL,
+			    error = $3,
+			    failure_reason = NULL,
+			    wait_reason = NULL,
+			    cancelled_by_type = 'system',
+			    cancelled_by_id = NULL,
+			    cancelled_by_name = NULL,
+			    context = COALESCE(context, '{}'::jsonb) || $5::jsonb
+			WHERE id = $2
+			  AND status IN ('queued', 'dispatched', 'waiting_local_directory')
+			  AND started_at IS NULL
+			RETURNING id
+		)
+		UPDATE chat_room_task rt
+		SET state = 'cancelled',
+		    completed_at = now(),
+		    updated_at = now(),
+		    metadata = COALESCE(rt.metadata, '{}'::jsonb) || $4::jsonb
+		FROM cancelled c
+		WHERE rt.id = $1
+		  AND rt.agent_task_id = c.id
+		  AND rt.kind IN ('memory_review', 'room_summary')
+		  AND rt.state IN ('queued', 'running')
+		RETURNING `+chatRoomTaskColumnsRT,
+		roomTaskID, agentTaskID, errorMessage, roomMetadata, agentContextPatch)
+	t, err := scanChatRoomTask(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ChatRoomTask{}, false, nil
+	}
+	if err != nil {
+		return ChatRoomTask{}, false, err
+	}
+	return t, true, nil
+}
+
+// ListStaleUnstartedInternalChatRoomTasks returns hidden maintenance tasks
+// whose backing agent task has never started and whose queue age exceeds the
+// short internal queue timeout. The sweeper defers these silently so they
+// release serialization/capacity instead of occupying the queue until the
+// long running timeout.
+func (q *Queries) ListStaleUnstartedInternalChatRoomTasks(ctx context.Context, olderThan time.Time, limit int) ([]ChatRoomTask, error) {
+	rows, err := q.db.Query(ctx, `
+		SELECT `+chatRoomTaskColumnsRT+`
+		FROM chat_room_task rt
+		JOIN agent_task_queue at ON at.id = rt.agent_task_id
+		WHERE rt.kind IN ('memory_review', 'room_summary')
+		  AND rt.state IN ('queued', 'running')
+		  AND at.status IN ('queued', 'dispatched', 'waiting_local_directory')
+		  AND at.started_at IS NULL
+		  AND at.created_at < $1
+		ORDER BY at.created_at ASC, rt.id ASC
+		LIMIT $2`, olderThan, limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanChatRoomTasks(rows)
+}
+
+// MergeAgentTaskContext merges diagnostic keys into an agent task's context
+// JSONB without touching status or timestamps (e.g. recording that a legacy
+// runtime had local_directory stripped from its group-chat claim).
+func (q *Queries) MergeAgentTaskContext(ctx context.Context, id pgtype.UUID, patch []byte) error {
+	if len(patch) == 0 {
+		return nil
+	}
+	_, err := q.db.Exec(ctx, `
+		UPDATE agent_task_queue
+		SET context = COALESCE(context, '{}'::jsonb) || $2::jsonb
+		WHERE id = $1`, id, patch)
+	return err
 }
 
 // ListRecentChatRoomInternalTasks returns recent hidden maintenance tasks for

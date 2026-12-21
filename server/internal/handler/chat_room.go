@@ -126,6 +126,11 @@ type ChatRoomTaskResponse struct {
 	ReplyCount      int32  `json:"reply_count"`
 	PauseReason     string `json:"pause_reason,omitempty"`
 	WaitReason      string `json:"wait_reason,omitempty"`
+	// QueueStatus is the backing agent_task_queue status when the room task
+	// is waiting (queued / dispatched / waiting_local_directory) and not yet
+	// started, so the client can render the real wait state instead of a
+	// generic "queued" label. Empty once the task starts or finishes.
+	QueueStatus string `json:"queue_status,omitempty"`
 	// Lane is the execution lane backing this room task (DAWE-100):
 	// "room_reply" for new-runtime visible member replies, "default" for the
 	// legacy shared queue. The web client hides task-style UI for room_reply.
@@ -396,7 +401,7 @@ func (h *Handler) buildChatRoomResponse(ctx context.Context, room db.ChatRoom, d
 			resp.Tasks = make([]ChatRoomTaskResponse, 0, len(tasks))
 			for _, t := range tasks {
 				item := chatRoomTaskToResponse(t)
-				item.WaitReason = h.chatRoomTaskWaitReason(ctx, t)
+				item.WaitReason, item.QueueStatus = h.chatRoomTaskWaitInfo(ctx, t)
 				item.Lane = lanes[uuidToString(t.AgentTaskID)]
 				resp.Tasks = append(resp.Tasks, item)
 			}
@@ -1154,6 +1159,9 @@ func (h *Handler) SendChatRoomMessage(w http.ResponseWriter, r *http.Request) {
 	// Explicit in-chat remember/forget works on every runtime version (old
 	// 0.13.0 daemons have no room memory CLI). It persists support/manual
 	// memories server-side and never enters the leader task queue.
+	// Any unstarted hidden maintenance task yields immediately to this user
+	// message before routing/dispatch can race with it.
+	h.deferChatRoomInternalTasksForUserActivity(r.Context(), room)
 	if h.handleHumanChatRoomMemoryCommand(r.Context(), room, content) {
 		writeJSON(w, http.StatusCreated, map[string]any{
 			"message": messageResp,

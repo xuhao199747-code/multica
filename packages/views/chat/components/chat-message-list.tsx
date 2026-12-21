@@ -910,8 +910,16 @@ export function LiveTaskMessageRow({
     task_id: taskId,
     status: status ?? "running",
     created_at: createdAt,
+    wait_reason: waitReason,
   };
   const isQueued = status === "queued";
+  const isWaitingLocalDirectory = status === "waiting_local_directory";
+  const isWaitState = isQueued || isWaitingLocalDirectory;
+  const waitText =
+    waitReason?.trim() ||
+    (isWaitingLocalDirectory
+      ? t(($) => $.status_pill.stages.waiting_local_directory)
+      : t(($) => $.room.tasks.queued_hint));
 
   return (
     <div
@@ -937,10 +945,8 @@ export function LiveTaskMessageRow({
           {timeLabel ? <span>{timeLabel}</span> : null}
         </div>
         <div className="w-full space-y-1.5 rounded-2xl border border-surface-border bg-surface-raised px-3.5 py-2 text-body">
-          {isQueued ? (
-            <p className="text-caption text-muted-foreground">
-              {waitReason?.trim() || t(($) => $.room.tasks.queued_hint)}
-            </p>
+          {isWaitState ? (
+            <p className="text-caption text-muted-foreground">{waitText}</p>
           ) : (
             <>
               {timeline.length > 0 && (

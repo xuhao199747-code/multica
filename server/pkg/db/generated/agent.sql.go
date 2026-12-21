@@ -1662,6 +1662,20 @@ WHERE id = (
       AND atq.runtime_id = $3
       AND atq.status = 'queued'
       AND (atq.context->>'wakeup_id' IS NULL OR EXISTS (SELECT 1 FROM issue_wakeup w WHERE w.id=(atq.context->>'wakeup_id')::uuid AND w.disabled_at IS NULL AND w.revision=(atq.context->>'wakeup_revision')::bigint))
+      -- Hidden chat-room maintenance must never claim while the room has any
+      -- queued/active visible room task (user work always wins, even if the
+      -- send-path deferral lost a race).
+      AND NOT (
+          atq.context->>'chat_room_id' IS NOT NULL
+          AND COALESCE(atq.context->>'internal_kind', '') <> ''
+          AND EXISTS (
+              SELECT 1 FROM agent_task_queue visible
+              WHERE visible.id <> atq.id
+                AND visible.context->>'chat_room_id' = atq.context->>'chat_room_id'
+                AND COALESCE(visible.context->>'internal_kind', '') = ''
+                AND visible.status IN ('queued', 'dispatched', 'running', 'waiting_local_directory')
+          )
+      )
       AND EXISTS (
           SELECT 1
           FROM agent a
@@ -1696,6 +1710,15 @@ WHERE id = (
                 AND active.chat_session_id IS NULL
                 AND active.autopilot_run_id IS NULL
                 AND active.doc_id IS NULL
+                -- A running internal chat-room maintenance task is not a
+                -- peer writer: it must never block a visible room task of the
+                -- same agent/room from claiming.
+                AND NOT (
+                  atq.context->>'chat_room_id' IS NOT NULL
+                  AND COALESCE(atq.context->>'internal_kind', '') = ''
+                  AND active.context->>'chat_room_id' = atq.context->>'chat_room_id'
+                  AND COALESCE(active.context->>'internal_kind', '') <> ''
+                )
               )
             )
       )
@@ -1812,6 +1835,19 @@ WHERE id = (
       AND atq.lane = $4
       AND atq.status = 'queued'
       AND (atq.context->>'wakeup_id' IS NULL OR EXISTS (SELECT 1 FROM issue_wakeup w WHERE w.id=(atq.context->>'wakeup_id')::uuid AND w.disabled_at IS NULL AND w.revision=(atq.context->>'wakeup_revision')::bigint))
+      -- Hidden chat-room maintenance must never claim on any lane while the
+      -- same room has a queued/active visible room task.
+      AND NOT (
+          atq.context->>'chat_room_id' IS NOT NULL
+          AND COALESCE(atq.context->>'internal_kind', '') <> ''
+          AND EXISTS (
+              SELECT 1 FROM agent_task_queue visible
+              WHERE visible.id <> atq.id
+                AND visible.context->>'chat_room_id' = atq.context->>'chat_room_id'
+                AND COALESCE(visible.context->>'internal_kind', '') = ''
+                AND visible.status IN ('queued', 'dispatched', 'running', 'waiting_local_directory')
+          )
+      )
       AND EXISTS (
           SELECT 1
           FROM agent a
@@ -1842,6 +1878,14 @@ WHERE id = (
                 AND active.autopilot_run_id IS NULL
                 AND active.doc_id IS NULL
                 AND active.lane = atq.lane
+                -- Same-room hidden internal tasks are excluded from the
+                -- peer-writer fence for visible room tasks.
+                AND NOT (
+                  atq.context->>'chat_room_id' IS NOT NULL
+                  AND COALESCE(atq.context->>'internal_kind', '') = ''
+                  AND active.context->>'chat_room_id' = atq.context->>'chat_room_id'
+                  AND COALESCE(active.context->>'internal_kind', '') <> ''
+                )
               )
             )
       )

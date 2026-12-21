@@ -1037,7 +1037,7 @@ export function ChatRoomView({
               key={`live:${task.id}`}
               taskId={task.agent_task_id}
               createdAt={task.created_at}
-              status={task.state}
+              status={task.queue_status || task.state}
               agentId={task.owner_agent_id}
               agentName={memberName(task.owner_agent_id)}
               isLeader={task.owner_agent_id === room.lead_agent_id}
@@ -1544,11 +1544,15 @@ export function ChatRoomView({
           <div className="max-h-[55vh] space-y-2 overflow-y-auto pr-1">
             {legacyActiveTasks.map((task) => {
               const isPaused = task.state === "paused";
+              const isWaitingLocalDirectory =
+                task.queue_status === "waiting_local_directory";
               const stateLabel = isPaused
                 ? t(($) => $.room.tasks.paused)
-                : task.state === "queued"
-                  ? t(($) => $.room.tasks.queued)
-                  : t(($) => $.room.tasks.running);
+                : isWaitingLocalDirectory
+                  ? t(($) => $.status_pill.stages.waiting_local_directory)
+                  : task.state === "queued"
+                    ? t(($) => $.room.tasks.queued)
+                    : t(($) => $.room.tasks.running);
               const targets = (room.members ?? []).filter(
                 (m) => m.agent_id !== task.owner_agent_id,
               );

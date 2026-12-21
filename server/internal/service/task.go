@@ -5268,6 +5268,13 @@ func (s *TaskService) MarkTaskWaitingLocalDirectory(ctx context.Context, taskID 
 // opened a wait reason: the literal word, a space, then the absolute path.
 const legacyLocalDirectoryWaitPrefix = "local_directory "
 
+// SanitizeWaitReason is the exported read-side guard for persisted hold hints:
+// it drops a legacy absolute-path reason while keeping current display-name
+// reasons (see sanitizeWaitReason below).
+func SanitizeWaitReason(reason string) string {
+	return sanitizeWaitReason(reason)
+}
+
 // sanitizeWaitReason drops a wait reason that carries an absolute filesystem
 // path, then trims what remains.
 //

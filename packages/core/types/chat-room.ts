@@ -35,6 +35,8 @@ export interface ChatRoomTask {
   reply_count: number;
   pause_reason?: string;
   wait_reason?: string;
+  /** Backing agent task status while waiting (queued / dispatched / waiting_local_directory). */
+  queue_status?: string;
   /** Backing agent_task_queue lane: "room_reply" = de-taskified reply lane, else legacy shared queue. */
   lane?: string;
   result_message_id?: string;

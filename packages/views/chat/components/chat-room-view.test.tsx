@@ -1392,6 +1392,37 @@ describe("ChatRoomView", () => {
     expect(within(dialog).getByText("再回答一次")).toBeInTheDocument();
   });
 
+  it("renders the real backing wait state for waiting_local_directory without the generic queued hint", async () => {
+    const waitReason = "正在等待「设计稿目录 (held by task abc12345)」释放后再回复；占用它的任务结束后会自动开始。";
+    state.room = makeRoom({
+      active_tasks: 1,
+      tasks: [
+        {
+          id: "task-waiting-dir",
+          room_id: "room-1",
+          root_task_id: "task-waiting-dir",
+          owner_agent_id: "agent-lead",
+          kind: "root",
+          state: "running",
+          queue_status: "waiting_local_directory",
+          instruction: "看下本地目录",
+          requested_by_type: "member",
+          assignment_count: 0,
+          reply_count: 0,
+          wait_reason: waitReason,
+          created_at: NOW,
+          updated_at: NOW,
+        },
+      ],
+    });
+    renderRoom();
+    await screen.findByText("产品小队");
+
+    expect(screen.getByText(waitReason)).toBeInTheDocument();
+    expect(screen.queryByText("正在处理上一条，稍后回复…")).not.toBeInTheDocument();
+    expect(document.querySelector('[data-room-live-task=""]')).not.toBeNull();
+  });
+
   it("falls back to the generic queued hint when no wait reason is provided", async () => {
     state.room = makeRoom({
       active_tasks: 1,

@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"regexp"
@@ -90,9 +91,84 @@ func (h *Handler) ScheduleChatRoomInternalMaintenance(ctx context.Context, now t
 	return started
 }
 
-// scheduleChatRoomInternalMaintenance checks one room and schedules duty-agent
-// maintenance when due. It returns true when a hidden maintenance task was
-// created.
+// chatRoomInternalTaskDeferred reports whether a hidden maintenance row was
+// silently deferred (cancelled to yield to user activity or the short queue
+// timeout) rather than failed. Deferred rows never count toward failure
+// backoff and never block the next quiet-room scheduling pass.
+func chatRoomInternalTaskDeferred(metadata []byte) bool {
+	if len(metadata) == 0 {
+		return false
+	}
+	var meta struct {
+		Deferred bool `json:"deferred"`
+	}
+	return json.Unmarshal(metadata, &meta) == nil && meta.Deferred
+}
+
+// deferChatRoomInternalTask cancels one unstarted internal maintenance task
+// and its backing agent task atomically, recording the deferral in metadata
+// so it is not mistaken for a failure. Returns true only when this call won
+// the CAS against a task that had not started.
+func (h *Handler) deferChatRoomInternalTask(ctx context.Context, rt db.ChatRoomTask, reason string) bool {
+	if !rt.AgentTaskID.Valid {
+		return false
+	}
+	errorMessage := "后台整理任务已让路给用户消息，房间安静后会自动重试。"
+	if reason == "queue_timeout" {
+		errorMessage = "后台整理任务排队等待超时，已退出队列，房间安静后会自动重试。"
+	}
+	roomMeta, _ := json.Marshal(map[string]any{
+		"deferred":        true,
+		"deferred_reason": reason,
+		"deferred_at":     time.Now().UTC().Format(time.RFC3339Nano),
+	})
+	agentCtx, _ := json.Marshal(map[string]any{
+		"deferred":        true,
+		"deferred_reason": "chat_room_" + reason,
+	})
+	updated, ok, err := h.Queries.DeferUnstartedInternalChatRoomTask(
+		ctx, rt.ID, rt.AgentTaskID, errorMessage, roomMeta, agentCtx,
+	)
+	if err != nil {
+		slog.Warn("chat room maintenance: defer internal task failed",
+			"room_id", uuidToString(rt.RoomID), "room_task_id", uuidToString(rt.ID), "error", err)
+		return false
+	}
+	if !ok {
+		// The daemon started it (or it finished) before this update; never
+		// kill a running maintenance task.
+		return false
+	}
+	h.TaskService.ReconcileAgentStatus(ctx, rt.OwnerAgentID)
+	slog.Info("chat room maintenance: deferred unstarted internal task",
+		"room_id", uuidToString(rt.RoomID),
+		"room_task_id", uuidToString(updated.ID),
+		"kind", updated.Kind,
+		"reason", reason,
+	)
+	return true
+}
+
+// deferChatRoomInternalTasksForUserActivity yields every not-yet-started
+// hidden maintenance task of a room to incoming/existing user work. It never
+// touches running internal tasks, `memory_reviewed_through`, or the summary
+// cursor; the quiet-room scheduler rebuilds the same batch idempotently.
+func (h *Handler) deferChatRoomInternalTasksForUserActivity(ctx context.Context, room db.ChatRoom) int {
+	tasks, err := h.Queries.ListDeferrableInternalChatRoomTasks(ctx, room.ID)
+	if err != nil {
+		slog.Warn("chat room maintenance: list deferrable internal tasks failed",
+			"room_id", uuidToString(room.ID), "error", err)
+		return 0
+	}
+	deferred := 0
+	for _, rt := range tasks {
+		if h.deferChatRoomInternalTask(ctx, rt, "user_activity") {
+			deferred++
+		}
+	}
+	return deferred
+}
+
 func (h *Handler) scheduleChatRoomInternalMaintenance(ctx context.Context, roomID pgtype.UUID, now time.Time, quiet time.Duration) bool {
 	room, err := h.Queries.GetChatRoom(ctx, roomID)
 	if err != nil || room.Status != "active" {
@@ -130,6 +206,12 @@ func dutyMaintenanceBlocked(recent []db.ChatRoomTask, kind string, now time.Time
 	seenLatest := false
 	for _, t := range recent {
 		if t.Kind != kind {
+			continue
+		}
+		// Deferral (user activity / short queue timeout) is neither a failure
+		// nor a block: look through it to older rows so any prior failure
+		// backoff stays intact.
+		if t.State == "cancelled" && chatRoomInternalTaskDeferred(t.Metadata) {
 			continue
 		}
 		if !seenLatest {
@@ -603,43 +685,102 @@ func (h *Handler) handleHumanChatRoomMemoryCommand(ctx context.Context, room db.
 	return true
 }
 
-// chatRoomTaskWaitReason explains why a visible queued room task has not
-// started yet. The UI uses it to replace a bare "排队中" label with an
-// actionable reason (legacy serial runtime, offline runtime, busy agent, etc.).
-func (h *Handler) chatRoomTaskWaitReason(ctx context.Context, t db.ChatRoomTask) string {
-	if t.State != "queued" {
-		return ""
+// chatRoomTaskWaitInfo explains why a visible room task has not actually
+// started yet, returning the human-readable reason and the backing agent
+// task's real wait state. The underlying agent_task_queue.wait_reason (the
+// directory/holder hint written by MarkTaskWaitingLocalDirectory) takes
+// priority; it is sanitized again on read so a pre-fix row can never leak an
+// absolute local path. Once the backing task runs (or ends/fails/cancels) the
+// status is no longer a wait state, so both fields clear automatically.
+func (h *Handler) chatRoomTaskWaitInfo(ctx context.Context, t db.ChatRoomTask) (string, string) {
+	if t.State != "queued" && t.State != "running" {
+		return "", ""
 	}
-	agent, err := h.Queries.GetAgent(ctx, t.OwnerAgentID)
+	if !t.AgentTaskID.Valid {
+		if t.State == "queued" {
+			return "等待电脑开始回复", ""
+		}
+		return "", ""
+	}
+	agentTask, err := h.Queries.GetAgentTask(ctx, t.AgentTaskID)
 	if err != nil {
-		return ""
+		if t.State == "queued" {
+			return "等待电脑开始回复", ""
+		}
+		return "", ""
+	}
+	switch agentTask.Status {
+	case "queued", "dispatched", "waiting_local_directory":
+		if agentTask.StartedAt.Valid {
+			return "", ""
+		}
+	default:
+		// running / completed / failed / cancelled / deferred: not waiting.
+		return "", ""
+	}
+	queueStatus := agentTask.Status
+	rawReason := ""
+	if agentTask.WaitReason.Valid {
+		rawReason = service.SanitizeWaitReason(agentTask.WaitReason.String)
+	}
+
+	agent, agentErr := h.Queries.GetAgent(ctx, t.OwnerAgentID)
+	var runtime db.AgentRuntime
+	runtimeErr := errors.New("unresolved")
+	if agentErr == nil && agent.RuntimeID.Valid {
+		runtime, runtimeErr = h.Queries.GetAgentRuntime(ctx, agent.RuntimeID)
+	}
+	legacyRuntime := runtimeErr != nil ||
+		(!runtimeSupportsChatRoom(runtime.Metadata) && !service.RuntimeSupportsChatRoomReplyLane(runtime.Metadata))
+
+	if queueStatus == "waiting_local_directory" {
+		if rawReason != "" {
+			return fmt.Sprintf("正在等待「%s」释放后再回复；占用它的任务结束后会自动开始。", rawReason), queueStatus
+		}
+		if legacyRuntime {
+			return "当前电脑运行的是旧版 Multica，群聊正在等待本地目录空闲；占用目录的任务结束后会自动开始。", queueStatus
+		}
+		return "正在等待本地目录空闲，占用它的任务结束后会自动开始。", queueStatus
+	}
+
+	if agentErr != nil {
+		return "等待电脑开始回复", queueStatus
 	}
 	if !agent.RuntimeID.Valid {
-		return "该 Agent 尚未绑定运行环境，绑定后会自动开始。"
+		return "该 Agent 尚未绑定运行环境，绑定后会自动开始。", queueStatus
 	}
-	runtime, err := h.Queries.GetAgentRuntime(ctx, agent.RuntimeID)
-	if err != nil {
-		return ""
+	if runtimeErr != nil {
+		return "等待电脑开始回复", queueStatus
 	}
 	if runtime.Status != "online" {
-		return "该 Agent 所在的电脑离线，上线后会自动开始；请确认那台电脑上的 Multica 已启动。"
+		return "该 Agent 所在的电脑离线，上线后会自动开始；请确认那台电脑上的 Multica 已启动。", queueStatus
+	}
+	if rawReason != "" {
+		return fmt.Sprintf("正在等待 %s，稍后会自动开始。", rawReason), queueStatus
 	}
 	agentRunning, _ := h.Queries.CountRunningTasks(ctx, agent.ID)
 	runtimeActive, _ := h.Queries.CountActiveTasksByRuntime(ctx, runtime.ID)
-	if !runtimeSupportsChatRoom(runtime.Metadata) {
+	if legacyRuntime {
 		if agentRunning > 0 || runtimeActive > 0 {
-			return "当前电脑运行的是旧版 Multica，一次只能回复一条消息；等前一条回复结束后会自动开始。"
+			return "当前电脑运行的是旧版 Multica，一次只能回复一条消息（或正在等待本地目录释放）；等前一条结束后会自动开始。", queueStatus
 		}
-		return "等待电脑开始回复"
+		return "当前电脑运行的是旧版 Multica，正在等待它开始回复。", queueStatus
 	}
 	if agentRunning > 0 {
-		return "该 Agent 正在处理上一条消息，完成后会自动开始。"
+		return "该 Agent 正在处理上一条消息，完成后会自动开始。", queueStatus
 	}
 	if runtime.MaxConcurrentTasks.Valid && runtimeActive >= int64(runtime.MaxConcurrentTasks.Int32) {
-		return fmt.Sprintf("这台电脑同时最多处理 %d 条回复，当前名额已满，空出后会自动开始。", runtime.MaxConcurrentTasks.Int32)
+		return fmt.Sprintf("这台电脑同时最多处理 %d 条回复，当前名额已满，空出后会自动开始。", runtime.MaxConcurrentTasks.Int32), queueStatus
 	}
 	if runtimeActive > 0 {
-		return "这台电脑正在处理其他回复，空出后会接着开始。"
+		return "这台电脑正在处理其他回复，空出后会接着开始。", queueStatus
 	}
-	return "等待电脑开始回复"
+	return "等待电脑开始回复", queueStatus
+}
+
+// chatRoomTaskWaitReason is the reason-only view used by callers that do not
+// need the backing queue status.
+func (h *Handler) chatRoomTaskWaitReason(ctx context.Context, t db.ChatRoomTask) string {
+	reason, _ := h.chatRoomTaskWaitInfo(ctx, t)
+	return reason
 }

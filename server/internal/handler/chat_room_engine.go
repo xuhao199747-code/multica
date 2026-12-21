@@ -154,6 +154,12 @@ func (h *Handler) enqueueRoomTask(ctx context.Context, room db.ChatRoom, rt db.C
 	if rt.State == "cancelled" || rt.State == "paused" {
 		return rt, fmt.Errorf("room task is %s", rt.State)
 	}
+	if !service.IsInternalChatRoomKind(rt.Kind) {
+		// Every visible work path (routing, reminders, leader mentions, agent
+		// assignments/replies) yields unstarted hidden maintenance first so it
+		// can never occupy the queue/slot ahead of user-facing work.
+		h.deferChatRoomInternalTasksForUserActivity(ctx, room)
+	}
 	task, err := h.TaskService.EnqueueChatRoomTask(ctx, room, rt, room.CreatorID)
 	if err != nil {
 		updated, uerr := h.Queries.UpdateChatRoomTaskState(ctx, rt.ID, "failed", pgtype.UUID{}, pgtype.UUID{})
@@ -1007,12 +1013,58 @@ func (h *Handler) populateChatRoomClaim(ctx context.Context, task *db.AgentTaskQ
 	}
 	projectCtx.applyTo(resp)
 
+	// Legacy runtimes (e.g. 0.13.0) lack localDirectoryLockExempt, so an
+	// in_place local_directory on a group-chat claim would park the reply
+	// behind whatever long task holds the path mutex. Degrade visibly for
+	// these runtimes only: drop local_directory from this claim's resources
+	// (working dir falls back to the runtime env workdir), keep repos/issue
+	// tasks/new runtimes untouched, and record the degradation in task
+	// context for diagnosis. The legacy prompt path above is unaffected.
+	if !runtimeSupportsChatRoom(runtimeMetadata) && !service.RuntimeSupportsChatRoomReplyLane(runtimeMetadata) {
+		h.stripLegacyChatRoomLocalDirectoryClaim(ctx, task.ID, resp)
+	}
+
 	// Mark the room task running.
 	_, _ = h.Queries.UpdateChatRoomTaskState(ctx, roomTask.ID, "running", pgtype.UUID{}, task.ID)
 	h.publishChatRoom(protocol.EventChatRoomUpdated, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
 		"room_id": uuidToString(room.ID),
 	})
 	return nil
+}
+
+// stripLegacyChatRoomLocalDirectoryClaim removes local_directory resources
+// from one legacy-runtime group-chat claim so the old daemon cannot queue on
+// the in_place path mutex it has no exemption for. Records the degradation on
+// the agent task context. Returns true when a resource was stripped.
+func (h *Handler) stripLegacyChatRoomLocalDirectoryClaim(ctx context.Context, taskID pgtype.UUID, resp *AgentTaskResponse) bool {
+	if len(resp.ProjectResources) == 0 {
+		return false
+	}
+	removed := false
+	kept := make([]ProjectResourceData, 0, len(resp.ProjectResources))
+	for _, res := range resp.ProjectResources {
+		if res.ResourceType == "local_directory" {
+			removed = true
+			continue
+		}
+		kept = append(kept, res)
+	}
+	if !removed {
+		return false
+	}
+	resp.ProjectResources = kept
+	// No user-directory working context on the degraded path.
+	resp.PriorWorkDir = ""
+	patch, _ := json.Marshal(map[string]any{
+		"local_directory_stripped": "legacy_runtime_chat",
+	})
+	if err := h.Queries.MergeAgentTaskContext(ctx, taskID, patch); err != nil {
+		slog.Warn("chat room claim: record legacy local_directory degradation failed",
+			"task_id", uuidToString(taskID), "error", err)
+	}
+	slog.Info("chat room claim: stripped local_directory for legacy runtime group-chat task",
+		"task_id", uuidToString(taskID))
+	return true
 }
 
 // ---- AI memory review & rolling summary ----

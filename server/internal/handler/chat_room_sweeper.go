@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -19,12 +21,28 @@ const (
 	// normal daemon completion path still finishes tasks long before this.
 	DefaultChatRoomTaskTimeout = 15 * time.Minute
 	// DefaultChatRoomInternalTaskTimeout bounds hidden memory_review /
-	// room_summary tasks. Real model runs (especially concurrent ones) can take
-	// around two minutes, so 5 minutes leaves room for normal completion while
-	// still releasing a truly stuck runtime.
+	// room_summary tasks that have actually started. Real model runs
+	// (especially concurrent ones) can take around two minutes, so 5 minutes
+	// leaves room for normal completion while still releasing a truly stuck
+	// runtime.
 	DefaultChatRoomInternalTaskTimeout = 5 * time.Minute
-	chatRoomSweepBatchSize             = 100
+	// DefaultChatRoomInternalQueueTimeout bounds hidden maintenance tasks that
+	// are queued/dispatched/waiting_local_directory but have never started
+	// (started_at IS NULL). Past this short upper bound they are silently
+	// deferred so they stop holding a serialization slot before any user work.
+	DefaultChatRoomInternalQueueTimeout = 60 * time.Second
+	chatRoomInternalQueueTimeoutEnv     = "MULTICA_CHAT_ROOM_INTERNAL_QUEUE_TIMEOUT"
+	chatRoomSweepBatchSize              = 100
 )
+
+func chatRoomInternalQueueTimeout() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv(chatRoomInternalQueueTimeoutEnv)); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+	}
+	return DefaultChatRoomInternalQueueTimeout
+}
 
 // SweepStaleChatRoomTasks fails queued/running room tasks whose last state
 // change is older than timeout. It cancels the linked agent task, publishes a
@@ -51,6 +69,24 @@ func (h *Handler) SweepStaleChatRoomTasksWithTimeouts(ctx context.Context, timeo
 	if _, cerr := h.Queries.ClearStaleChatRoomRoutingStartedAt(ctx, now.Add(-chatRoomRoutingPendingStaleAfter)); cerr != nil {
 		slog.Warn("chat room sweeper: clear stale routing state failed", "error", cerr)
 	}
+	changed := 0
+	// Step 1: silently defer hidden maintenance tasks that have never started
+	// and waited past the short queue bound. They are not failures, emit no
+	// room message, and stay invisible so the quiet scheduler can rebuild them.
+	queueTimeout := chatRoomInternalQueueTimeout()
+	staleUnstarted, uerr := h.Queries.ListStaleUnstartedInternalChatRoomTasks(ctx, now.Add(-queueTimeout), limit)
+	if uerr != nil {
+		slog.Warn("chat room sweeper: list stale unstarted internal tasks failed", "error", uerr)
+	} else {
+		for _, rt := range staleUnstarted {
+			if ctx.Err() != nil {
+				break
+			}
+			if h.deferChatRoomInternalTask(ctx, rt, "queue_timeout") {
+				changed++
+			}
+		}
+	}
 	staleBefore := now.Add(-timeout)
 	internalBefore := now.Add(-internalTimeout)
 	// Legacy hidden route rows (pre-DAWE-99) use the same internal cutoff and
@@ -59,9 +95,8 @@ func (h *Handler) SweepStaleChatRoomTasksWithTimeouts(ctx context.Context, timeo
 	tasks, err := h.Queries.ListStaleChatRoomTasks(ctx, internalBefore, routeBefore, staleBefore, limit)
 	if err != nil {
 		slog.Warn("chat room sweeper: list stale tasks failed", "error", err)
-		return 0
+		return changed
 	}
-	changed := 0
 	for _, rt := range tasks {
 		if ctx.Err() != nil {
 			break
