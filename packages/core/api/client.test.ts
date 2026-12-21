@@ -3709,4 +3709,19 @@ describe("ApiClient probeCookieSession", () => {
     const client = new ApiClient("https://api.example.test");
     await expect(client.probeCookieSession()).resolves.toBe(false);
   });
+
+  it("aborts and falls back when the probe request hangs", async () => {
+    let signal: AbortSignal | undefined;
+    vi.stubGlobal("fetch", vi.fn((_url: string, init?: RequestInit) => {
+      signal = init?.signal ?? undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(new DOMException("aborted", "AbortError"));
+        });
+      });
+    }));
+    const client = new ApiClient("https://api.example.test");
+    await expect(client.probeCookieSession(10)).resolves.toBe(false);
+    expect(signal?.aborted).toBe(true);
+  });
 });

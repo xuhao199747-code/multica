@@ -1557,15 +1557,21 @@ export class ApiClient {
    * token auth. This deliberately bypasses the normal 401 handler because it
    * is a post-login capability probe, not a session expiry.
    */
-  async probeCookieSession(): Promise<boolean> {
+  async probeCookieSession(timeoutMs = 5_000): Promise<boolean> {
+    const controller =
+      typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = setTimeout(() => controller?.abort(), timeoutMs);
     try {
       const res = await fetch(`${this.baseUrl}/api/me`, {
         method: "GET",
         credentials: "include",
+        signal: controller?.signal,
       });
       return res.status === 200;
     } catch {
       return false;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -1622,8 +1628,8 @@ export class ApiClient {
     );
   }
 
-  async getMe(): Promise<User> {
-    const raw = await this.fetch<unknown>("/api/me");
+  async getMe(options?: { signal?: AbortSignal }): Promise<User> {
+    const raw = await this.fetch<unknown>("/api/me", { signal: options?.signal });
     return parseWithFallback(raw, UserSchema, EMPTY_USER, {
       endpoint: "GET /api/me",
     });
@@ -4076,8 +4082,8 @@ export class ApiClient {
   }
 
   // App Config
-  async getConfig(): Promise<AppConfigResponse> {
-    const raw = await this.fetch<unknown>("/api/config");
+  async getConfig(options?: { signal?: AbortSignal }): Promise<AppConfigResponse> {
+    const raw = await this.fetch<unknown>("/api/config", { signal: options?.signal });
     return parseWithFallback<AppConfigResponse>(raw, AppConfigSchema, EMPTY_APP_CONFIG, {
       endpoint: "GET /api/config",
     });

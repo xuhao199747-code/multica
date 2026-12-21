@@ -651,4 +651,43 @@ describe("AuthInitializer recovery", () => {
       "Unable to verify your session",
     );
   });
+
+  it("settles on the login state when the identity probe never returns", async () => {
+    vi.useFakeTimers();
+    const getMe = vi.fn(() => new Promise<User>(() => {}));
+    const api = makeApi({ getMe });
+    const storage = makeStorage();
+    renderInitializer({ api, storage, cookieAuth: true, platform: "web" });
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(useAuthStore.getState().status).toBe("authenticating");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+
+    expect(useAuthStore.getState().status).toBe("unauthenticated");
+    expect(screen.getByText("child")).toBeTruthy();
+  });
+
+  it("marks app config as errored when its startup request times out", async () => {
+    vi.useFakeTimers();
+    const getConfig = vi.fn(() => new Promise<never>(() => {}));
+    const api = makeApi({ getConfig });
+    renderInitializer({ api, cookieAuth: true, platform: "web" });
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(configStore.getState().configStatus).toBe("loading");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+
+    expect(configStore.getState().configStatus).toBe("error");
+    expect(configStore.getState().daemonConfigStatus).toBe("error");
+  });
 });

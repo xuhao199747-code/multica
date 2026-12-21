@@ -21,6 +21,11 @@ import { workspaceListOptions } from "../workspace/queries";
 import { createLogger } from "../logger";
 import { clearClientSessionData } from "./session-cleanup";
 import { defaultStorage } from "./storage";
+import {
+  RequestTimeoutError,
+  STARTUP_REQUEST_TIMEOUT_MS,
+  withRequestTimeout,
+} from "./request-timeout";
 import type { ClientIdentity } from "./types";
 import type { StorageAdapter } from "../types/storage";
 import type { User } from "../types";
@@ -88,8 +93,10 @@ export function AuthInitializer({
 
     configStore.getState().setConfigStatus("loading");
     configStore.getState().setDaemonConfigStatus("loading");
-    const request = getApi()
-      .getConfig()
+    const request = withRequestTimeout(
+      (signal) => getApi().getConfig({ signal }),
+      { timeoutMs: STARTUP_REQUEST_TIMEOUT_MS, label: "app config" },
+    )
       .then((cfg) => {
         configStore.getState().setAttachmentPublicUrl(cfg.attachment_public_url);
         if (cfg.cdn_domain) {
@@ -167,7 +174,10 @@ export function AuthInitializer({
         configStore.getState().setConfigStatus("ready");
         return true;
       })
-      .catch(() => {
+      .catch((err: unknown) => {
+        if (err instanceof RequestTimeoutError) {
+          logger.warn("app config request timed out", err.message);
+        }
         configStore.getState().setConfigStatus("error");
         configStore.getState().setDaemonConfigStatus("error");
         return false;
@@ -334,7 +344,10 @@ export function AuthInitializer({
       inFlight = true;
 
       try {
-        const user = await api.getMe();
+        const user = await withRequestTimeout(
+          (signal) => api.getMe({ signal }),
+          { timeoutMs: STARTUP_REQUEST_TIMEOUT_MS, label: "identity probe" },
+        );
         if (cancelled) return;
 
         // Identity verification and workspace loading are separate concerns
@@ -346,6 +359,14 @@ export function AuthInitializer({
         warmWorkspaces();
       } catch (err) {
         if (cancelled) return;
+        if (err instanceof RequestTimeoutError) {
+          // A probe that never returned (blocked iframe fetch, dead WebView
+          // networking) must settle on the login screen — never leave the
+          // startup path pending forever.
+          logger.warn("auth probe timed out; showing login", err.message);
+          rejectSession();
+          return;
+        }
         if (err instanceof ApiError && err.status === 401) {
           rejectSession();
           return;

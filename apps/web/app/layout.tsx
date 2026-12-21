@@ -5,6 +5,8 @@ import { ThemeProvider } from "@/components/theme-provider";
 import { Toaster } from "@multica/ui/components/ui/sonner";
 import { cn } from "@multica/ui/lib/utils";
 import { WebProviders } from "@/components/web-providers";
+import { BootPlaceholder } from "@/components/boot-loading";
+import { BOOT_DIAGNOSTICS_SCRIPT } from "@/lib/boot-diagnostics-script";
 import { getRequestLocale } from "@/lib/request-locale";
 import { HTML_LANG } from "@/lib/html-lang";
 import { SITE_TITLE, TITLE_TEMPLATE } from "@/platform/document-title";
@@ -166,6 +168,12 @@ export default async function RootLayout({
       className={cn("antialiased font-sans h-full", inter.variable, geistMono.variable, jetbrainsMono.variable, sourceSerif.variable)}
     >
       <body className="h-full overflow-hidden">
+        <Script
+          id="multica-boot-diagnostics"
+          strategy="beforeInteractive"
+          dangerouslySetInnerHTML={{ __html: BOOT_DIAGNOSTICS_SCRIPT }}
+        />
+        <BootPlaceholder />
         {/*
           react-grab: dev-only element inspector. Hold ⌘C (Mac) / Ctrl+C and click
           any element to copy its source path + line + component stack for pasting

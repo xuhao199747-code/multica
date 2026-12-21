@@ -27,6 +27,7 @@ import { Button } from "@multica/ui/components/ui/button";
 import { Loader2 } from "@multica/ui/icons";
 import { CliCallbackError } from "@/features/auth/cli-callback-error";
 import { setLoggedInCookie } from "@/features/auth/auth-cookie";
+import { BootLoadingScreen } from "@/components/boot-loading";
 import Link from "next/link";
 import {
   LoginPage,
@@ -304,7 +305,7 @@ function LoginPageContent() {
 
 export default function Page() {
   return (
-    <Suspense fallback={null}>
+    <Suspense fallback={<BootLoadingScreen />}>
       <LoginPageContent />
     </Suspense>
   );
