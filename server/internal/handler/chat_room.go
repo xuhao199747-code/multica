@@ -793,7 +793,8 @@ func (h *Handler) DeleteChatRoom(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := h.Queries.DeleteChatRoomRows(r.Context(), room.ID,
 		"chat_room_member", "chat_room_message", "chat_room_task", "chat_room_memory",
-		"chat_room_summary", "chat_room_approval", "chat_room_routine_run", "chat_room_routine"); err != nil {
+		"chat_room_summary", "chat_room_approval", "chat_room_routine_run", "chat_room_routine",
+		"chat_room_message_claim", "chat_room_task_fallback"); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to delete chat room")
 		return
 	}

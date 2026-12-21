@@ -51,6 +51,7 @@ func cleanupRoomRows(t *testing.T, roomID string) {
 		for _, table := range []string{
 			"chat_room_routine_run", "chat_room_routine",
 			"chat_room_approval", "chat_room_summary", "chat_room_memory",
+			"chat_room_message_claim", "chat_room_task_fallback",
 			"chat_room_message", "chat_room_task", "chat_room_member",
 		} {
 			testPool.Exec(ctx, `DELETE FROM `+table+` WHERE room_id = $1`, roomID)

@@ -249,6 +249,14 @@ func (h *Handler) SweepStaleChatRoomTasksWithTimeouts(ctx context.Context, timeo
 		if h.fallbackReminderTask(ctx, room, updated) {
 			continue
 		}
+		// DAWE-108: a timed-out primary hands the same trigger message to its
+		// standby instead of only asking the user to retry.
+		if len(h.triggerRoomTaskFallbacks(ctx, room, updated, "timeout")) > 0 {
+			continue
+		}
+		// DAWE-101/107: notice wording reflects the REAL timeout reason
+		// (queue/not-started/offline/idle) instead of always claiming the task
+		// was unresponsive.
 		h.postRoomSystemMessage(ctx, room, notice)
 		h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
 			"room_id": uuidToString(room.ID),
