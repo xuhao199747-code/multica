@@ -209,6 +209,7 @@
     "./feature-flags/keys": "./feature-flags/keys.ts",
     "./platform": "./platform/index.ts",
     "./platform/cookie-attributes": "./platform/cookie-attributes.ts",
+    "./platform/boot-beacon": "./platform/boot-beacon.ts",
     "./drafts": "./drafts/index.ts",
     "./drafts/*": "./drafts/*.ts",
     "./shortcuts": "./shortcuts/index.ts",

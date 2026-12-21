@@ -1,15 +1,24 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
+import { reportBootEvent } from "@multica/core/platform/boot-beacon";
 
 /**
  * Server-rendered loading screen. Inline styles keep it visible even when a
  * restricted embedded WebView never executes the client bundle or stalls
- * before locale chunks finish loading. Removed from the tree once the client
- * mounts (BootPlaceholder), so a later black screen proves React mounted and
- * something downstream hung instead of the JS never running.
+ * before locale chunks finish loading.
  */
-export function BootLoadingScreen({ id }: { id?: string }) {
+export function BootLoadingScreen({
+  id,
+  reason,
+}: {
+  id?: string;
+  reason?: string;
+}) {
+  useEffect(() => {
+    reportBootEvent("loading_screen_shown", { reason: reason ?? "inline" });
+  }, [reason]);
+
   return (
     <div
       id={id}
@@ -38,13 +47,52 @@ export function BootLoadingScreen({ id }: { id?: string }) {
   );
 }
 
+/**
+ * Stays visible until the locale bundle has actually rendered the app
+ * (AppReadyGate), not merely until React hydrates the root layout. That keeps
+ * a stalled locale chunk from turning into a silent black screen.
+ */
 export function BootPlaceholder() {
-  const [mounted, setMounted] = useState(false);
+  const [ready, setReady] = useState(false);
 
   useEffect(() => {
-    setMounted(true);
+    const markReady = () => setReady(true);
+    try {
+      if ((window as unknown as { __multicaAppReady?: boolean }).__multicaAppReady) {
+        markReady();
+      }
+    } catch {
+      // Ignore blocked window storage; event listener below still works.
+    }
+    window.addEventListener("multica:app-ready", markReady);
+    return () => window.removeEventListener("multica:app-ready", markReady);
   }, []);
 
-  if (mounted) return null;
-  return <BootLoadingScreen id="multica-boot-placeholder" />;
+  useEffect(() => {
+    if (ready) reportBootEvent("boot_placeholder_removed");
+  }, [ready]);
+
+  if (ready) return null;
+  return <BootLoadingScreen id="multica-boot-placeholder" reason="boot-placeholder" />;
+}
+
+/** Signals that the app tree inside LocaleBundle has mounted and painted. */
+export function AppReadyGate({
+  children,
+  locale,
+}: {
+  children: ReactNode;
+  locale?: string;
+}) {
+  useEffect(() => {
+    try {
+      (window as unknown as { __multicaAppReady?: boolean }).__multicaAppReady = true;
+    } catch {
+      // The event below is still dispatched.
+    }
+    reportBootEvent("app_ready", { locale: locale ?? null });
+    window.dispatchEvent(new Event("multica:app-ready"));
+  }, [locale]);
+
+  return <>{children}</>;
 }

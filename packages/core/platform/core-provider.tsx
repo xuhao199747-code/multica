@@ -15,6 +15,7 @@ import { WSProvider } from "../realtime";
 import { QueryProvider } from "../provider";
 import { createLogger } from "../logger";
 import { defaultStorage } from "./storage";
+import { reportBootEvent } from "./boot-beacon";
 import { AuthInitializer } from "./auth-initializer";
 import {
   createSessionRenewal,
@@ -182,8 +183,9 @@ export function CoreProvider({
   // Client-only freeze watchdog — shared by web and desktop. No-op on the
   // server and idempotent, so mounting it here covers both apps in one place.
   useEffect(() => {
+    reportBootEvent("core_provider_mounted", { cookieAuth: Boolean(cookieAuth) });
     installFreezeWatchdog();
-  }, []);
+  }, [cookieAuth]);
 
   // Sliding session renewal, driven by use rather than by a clock. The store
   // subscription covers the launch check: at mount the boot identity probe is

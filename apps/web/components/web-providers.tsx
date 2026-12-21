@@ -3,6 +3,7 @@
 import { useEffect, useMemo } from "react";
 import dynamic from "next/dynamic";
 import { CoreProvider } from "@multica/core/platform";
+import { reportBootEvent } from "@multica/core/platform/boot-beacon";
 import {
   configureCookieSameSite,
   type CookieSameSiteSetting,
@@ -92,8 +93,9 @@ export function WebProviders({
   // React's development build never clears its render measures; see
   // installUserTimingCap.
   useEffect(() => {
+    reportBootEvent("web_providers_mounted", { locale });
     if (process.env.NODE_ENV === "development") installUserTimingCap();
-  }, []);
+  }, [locale]);
   return (
     <MotionProvider>
       <LocaleBundle locale={locale}>

@@ -6,7 +6,7 @@ import { Toaster } from "@multica/ui/components/ui/sonner";
 import { cn } from "@multica/ui/lib/utils";
 import { WebProviders } from "@/components/web-providers";
 import { BootPlaceholder } from "@/components/boot-loading";
-import { BOOT_DIAGNOSTICS_SCRIPT } from "@/lib/boot-diagnostics-script";
+import { buildBootDiagnosticsScript } from "@/lib/boot-diagnostics-script";
 import { getRequestLocale } from "@/lib/request-locale";
 import { HTML_LANG } from "@/lib/html-lang";
 import { SITE_TITLE, TITLE_TEMPLATE } from "@/platform/document-title";
@@ -156,6 +156,8 @@ export default async function RootLayout({
   // react-grab below, so one variable enables it on web and desktop. Without
   // an explicit API URL the browser goes through the dev proxy, so the
   // toolbar reports the proxy's upstream.
+  const bootVersion = process.env.NEXT_PUBLIC_APP_VERSION || "dev";
+  const bootDiagnosticsScript = buildBootDiagnosticsScript(bootVersion);
   const devToolbarApiUrl =
     process.env.NODE_ENV === "development" && process.env.VITE_DEV_TOOLBAR
       ? apiBaseUrl || resolveDevRemoteApiUrl(process.env)
@@ -168,10 +170,12 @@ export default async function RootLayout({
       className={cn("antialiased font-sans h-full", inter.variable, geistMono.variable, jetbrainsMono.variable, sourceSerif.variable)}
     >
       <body className="h-full overflow-hidden">
-        <Script
+        {/* Raw script (not next/script): must execute during HTML parse even
+            when the client bundle or hydration never runs in an embedded WebView. */}
+        <script
           id="multica-boot-diagnostics"
-          strategy="beforeInteractive"
-          dangerouslySetInnerHTML={{ __html: BOOT_DIAGNOSTICS_SCRIPT }}
+          suppressHydrationWarning
+          dangerouslySetInnerHTML={{ __html: bootDiagnosticsScript }}
         />
         <BootPlaceholder />
         {/*

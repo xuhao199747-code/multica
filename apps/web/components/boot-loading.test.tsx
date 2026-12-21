@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
-import { render, waitFor } from "@testing-library/react";
+import { act, render, waitFor } from "@testing-library/react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { BootPlaceholder } from "./boot-loading";
+import { AppReadyGate, BootPlaceholder } from "./boot-loading";
 
 describe("BootPlaceholder", () => {
   it("renders the static loading markup on the server", () => {
@@ -11,11 +11,29 @@ describe("BootPlaceholder", () => {
     expect(html).toContain("正在加载 Multica");
   });
 
-  it("renders nothing after React mounts", async () => {
+  it("stays mounted until the locale bundle renders the app", async () => {
     const { container } = render(<BootPlaceholder />);
+    expect(container.querySelector("#multica-boot-placeholder")).not.toBeNull();
+    act(() => {
+      window.dispatchEvent(new Event("multica:app-ready"));
+    });
     await waitFor(() => {
       expect(container.querySelector("#multica-boot-placeholder")).toBeNull();
     });
     expect(container.innerHTML).toBe("");
+  });
+
+  it("AppReadyGate signals the placeholder", async () => {
+    render(
+      <>
+        <BootPlaceholder />
+        <AppReadyGate locale="en">
+          <span>ready</span>
+        </AppReadyGate>
+      </>,
+    );
+    await waitFor(() => {
+      expect(document.getElementById("multica-boot-placeholder")).toBeNull();
+    });
   });
 });

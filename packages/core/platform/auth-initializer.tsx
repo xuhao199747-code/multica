@@ -26,6 +26,7 @@ import {
   STARTUP_REQUEST_TIMEOUT_MS,
   withRequestTimeout,
 } from "./request-timeout";
+import { reportBootEvent } from "./boot-beacon";
 import type { ClientIdentity } from "./types";
 import type { StorageAdapter } from "../types/storage";
 import type { User } from "../types";
@@ -93,6 +94,7 @@ export function AuthInitializer({
 
     configStore.getState().setConfigStatus("loading");
     configStore.getState().setDaemonConfigStatus("loading");
+    reportBootEvent("config_probe_start");
     const request = withRequestTimeout(
       (signal) => getApi().getConfig({ signal }),
       { timeoutMs: STARTUP_REQUEST_TIMEOUT_MS, label: "app config" },
@@ -172,9 +174,14 @@ export function AuthInitializer({
         }
         configLoadedRef.current = true;
         configStore.getState().setConfigStatus("ready");
+        reportBootEvent("config_probe_ok", { server_version: cfg.server_version ?? "" });
         return true;
       })
       .catch((err: unknown) => {
+        reportBootEvent("config_probe_error", {
+          timeout: err instanceof RequestTimeoutError,
+          message: err instanceof Error ? err.message : String(err),
+        });
         if (err instanceof RequestTimeoutError) {
           logger.warn("app config request timed out", err.message);
         }
@@ -267,6 +274,7 @@ export function AuthInitializer({
 
   useEffect(() => {
     const api = getApi();
+    reportBootEvent("auth_boot_start", { cookieAuth: Boolean(cookieAuth) });
     let cancelled = false;
     let settled = false;
     let inFlight = false;
@@ -276,6 +284,7 @@ export function AuthInitializer({
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
 
     const onAuthSuccess = (user: User) => {
+      reportBootEvent("auth_authenticated", { user_id: user.id });
       onLogin?.();
       useAuthStore.setState({
         user,
@@ -294,6 +303,7 @@ export function AuthInitializer({
     };
 
     const rejectSession = (reason?: SessionEndReason) => {
+      reportBootEvent("auth_rejected", { reason: reason ?? null });
       settled = true;
       window.removeEventListener("online", retryNow);
       if (retryTimer !== undefined) clearTimeout(retryTimer);
@@ -342,6 +352,7 @@ export function AuthInitializer({
         retryTimer = undefined;
       }
       inFlight = true;
+      reportBootEvent("identity_probe_start", { cookieAuth: Boolean(cookieAuth) });
 
       try {
         const user = await withRequestTimeout(
@@ -349,6 +360,7 @@ export function AuthInitializer({
           { timeoutMs: STARTUP_REQUEST_TIMEOUT_MS, label: "identity probe" },
         );
         if (cancelled) return;
+        reportBootEvent("identity_probe_ok", { user_id: user.id });
 
         // Identity verification and workspace loading are separate concerns
         // on both platforms. Publish the verified user immediately; route and
@@ -363,21 +375,28 @@ export function AuthInitializer({
           // A probe that never returned (blocked iframe fetch, dead WebView
           // networking) must settle on the login screen — never leave the
           // startup path pending forever.
+          reportBootEvent("identity_probe_timeout", { message: err.message });
           logger.warn("auth probe timed out; showing login", err.message);
           rejectSession();
           return;
         }
         if (err instanceof ApiError && err.status === 401) {
+          reportBootEvent("identity_probe_401");
           rejectSession();
           return;
         }
         // A valid credential the instance's access allowlist refuses will be
         // refused on every retry; end the session instead of recovering.
         if (isAccessNotAllowedError(err)) {
+          reportBootEvent("identity_probe_access_not_allowed");
           rejectSession(ACCESS_NOT_ALLOWED_CODE);
           return;
         }
 
+        reportBootEvent("identity_probe_error", {
+          status: err instanceof ApiError ? err.status : null,
+          message: err instanceof Error ? err.message : String(err),
+        });
         if (!loggedTransientFailure) {
           logger.error("auth init temporarily unavailable", err);
           loggedTransientFailure = true;
@@ -417,6 +436,7 @@ export function AuthInitializer({
     // when third-party cookies are blocked. Storage errors degrade to null.
     const token = readStoredToken(storage);
     if (token) api.setToken(token);
+    reportBootEvent("auth_boot_token", { hasToken: Boolean(token) });
 
     if (!token && !cookieAuth) {
       // No credential to verify. Same published state as a rejected one,
