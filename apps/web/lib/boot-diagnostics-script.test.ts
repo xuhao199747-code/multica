@@ -12,9 +12,9 @@ describe("boot diagnostics script", () => {
     expect(script).toContain("caches.keys");
   });
 
-  it("installs the marker and reports boot events unconditionally", () => {
+  it("reports boot events unconditionally without a visible watermark", () => {
     expect(() => new Function(script)).not.toThrow();
-    expect(script).toContain("multica-boot-marker");
+    expect(script).not.toContain("multica-boot-marker");
     expect(script).toContain("__multicaBootReport");
     expect(script).toContain("/api/client-boot-beacon");
     expect(script).toContain("script_executed");

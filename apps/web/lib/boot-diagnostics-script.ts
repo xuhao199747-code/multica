@@ -1,11 +1,10 @@
 /**
  * Raw inline startup diagnostics rendered as a real <script> in the document
  * (not next/script queued payload, which requires the React/Next runtime to
- * execute). Runs unconditionally before app chunks load: leaves a visible
- * bottom-right version/stage marker, reports lifecycle + errors to
- * /api/client-boot-beacon, captures resource 404/block errors, React hydration
- * mismatch console errors, and defensively removes any legacy Service Worker
- * + Cache Storage in an embedded iframe.
+ * execute). Runs unconditionally before app chunks load: reports lifecycle +
+ * errors to /api/client-boot-beacon, captures resource 404/block errors,
+ * React hydration mismatch console errors, and defensively removes any legacy
+ * Service Worker + Cache Storage in an embedded iframe.
  */
 export function buildBootDiagnosticsScript(version: string): string {
   const versionLiteral = JSON.stringify(version || "unknown");
@@ -40,18 +39,6 @@ export function buildBootDiagnosticsScript(version: string): string {
     } catch (error) {
       return true;
     }
-  }
-
-  function updateMarker() {
-    try {
-      // Written as an attribute + CSS ::after pseudo-element so the early
-      // marker does not insert a DOM child into <body> before hydration and
-      // trigger a React text/tree mismatch.
-      document.documentElement.setAttribute(
-        "data-multica-boot-marker",
-        "Multica " + VERSION + " · " + lastStage
-      );
-    } catch (error) {}
   }
 
   function send(event, detail) {
@@ -90,7 +77,6 @@ export function buildBootDiagnosticsScript(version: string): string {
 
   window.__multicaBootReport = function (event, detail) {
     lastStage = String(event || "event");
-    updateMarker();
     send(lastStage, detail);
   };
 
@@ -228,7 +214,6 @@ export function buildBootDiagnosticsScript(version: string): string {
   }
 
   document.addEventListener("DOMContentLoaded", function () {
-    updateMarker();
     window.__multicaBootReport("dom_content_loaded", { readyState: document.readyState });
   });
 
