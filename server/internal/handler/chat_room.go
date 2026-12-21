@@ -126,6 +126,10 @@ type ChatRoomTaskResponse struct {
 	ReplyCount      int32  `json:"reply_count"`
 	PauseReason     string `json:"pause_reason,omitempty"`
 	WaitReason      string `json:"wait_reason,omitempty"`
+	// Lane is the execution lane backing this room task (DAWE-100):
+	// "room_reply" for new-runtime visible member replies, "default" for the
+	// legacy shared queue. The web client hides task-style UI for room_reply.
+	Lane            string `json:"lane,omitempty"`
 	ResultMessageID string `json:"result_message_id,omitempty"`
 	CreatedAt       string `json:"created_at"`
 	UpdatedAt       string `json:"updated_at"`
@@ -285,6 +289,31 @@ func normalizeChatRoomReadCursor(room db.ChatRoom) int64 {
 	return cursor
 }
 
+// chatRoomTaskLaneMap loads the agent_task_queue.lane for a set of room tasks
+// in one query so responses can tell the web client whether a live reply uses
+// the de-taskified room_reply lane or the legacy shared queue.
+func (h *Handler) chatRoomTaskLaneMap(ctx context.Context, tasks []db.ChatRoomTask) map[string]string {
+	ids := make([]pgtype.UUID, 0, len(tasks))
+	for _, t := range tasks {
+		if t.AgentTaskID.Valid {
+			ids = append(ids, t.AgentTaskID)
+		}
+	}
+	lanes := make(map[string]string, len(ids))
+	if len(ids) == 0 {
+		return lanes
+	}
+	rows, err := h.Queries.ListAgentTaskLanes(ctx, ids)
+	if err != nil {
+		slog.Warn("chat room: load task lanes failed", "room_id", uuidToString(tasks[0].RoomID), "error", err)
+		return lanes
+	}
+	for _, row := range rows {
+		lanes[uuidToString(row.ID)] = row.Lane
+	}
+	return lanes
+}
+
 func (h *Handler) buildChatRoomResponse(ctx context.Context, room db.ChatRoom, detail bool) (ChatRoomResponse, error) {
 	effectiveRead := normalizeChatRoomReadCursor(room)
 	resp := ChatRoomResponse{
@@ -363,10 +392,12 @@ func (h *Handler) buildChatRoomResponse(ctx context.Context, room db.ChatRoom, d
 			}
 		}
 		if tasks, terr := h.Queries.ListVisibleChatRoomTasks(ctx, room.ID, 50); terr == nil {
+			lanes := h.chatRoomTaskLaneMap(ctx, tasks)
 			resp.Tasks = make([]ChatRoomTaskResponse, 0, len(tasks))
 			for _, t := range tasks {
 				item := chatRoomTaskToResponse(t)
 				item.WaitReason = h.chatRoomTaskWaitReason(ctx, t)
+				item.Lane = lanes[uuidToString(t.AgentTaskID)]
 				resp.Tasks = append(resp.Tasks, item)
 			}
 		}

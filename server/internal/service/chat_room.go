@@ -36,7 +36,41 @@ const (
 	// replies, so an idle duty runtime prioritizes routing without preempting chat.
 	ChatRoomRouteTaskPriority    int32 = 1
 	ChatRoomInternalTaskPriority int32 = 0
+
+	// DAWE-100 reserved execution lane for visible group-chat member replies.
+	// Runtime-wide reserved concurrency is independent of the ordinary runtime
+	// cap and the per-agent ordinary cap, so reserved capacity never steals
+	// ordinary task fairness and ordinary work can never starve member replies.
+	// Per-agent replies stay serialized (one active reply per member) via the
+	// lane-scoped claim fence; hidden internal maintenance tasks stay on the
+	// ordinary lane and cannot consume these slots.
+	ChatRoomReplyLaneRuntimeSlots = 4
+	ChatRoomReplyLaneAgentSlots   = 1
+	// ChatRoomReplyLaneDaemonSlots mirrors the daemon's local reserved slot
+	// pool for the room_reply lane (internal/daemon). Keep both in sync.
+	ChatRoomReplyLaneDaemonSlots = 4
 )
+
+// RuntimeSupportsChatRoomReplyLane reports whether a runtime advertised the
+// capability to claim room_reply lane tasks with reserved local slots.
+// Runtimes without it (including 0.13.0) keep the legacy shared queue lane.
+func RuntimeSupportsChatRoomReplyLane(metadata []byte) bool {
+	if len(metadata) == 0 {
+		return false
+	}
+	var m struct {
+		Capabilities []string `json:"capabilities"`
+	}
+	if err := json.Unmarshal(metadata, &m); err != nil {
+		return false
+	}
+	for _, capability := range m.Capabilities {
+		if capability == protocol.DaemonCapabilityChatRoomReplyLaneV1 {
+			return true
+		}
+	}
+	return false
+}
 
 // IsInternalChatRoomKind reports whether a chat_room_task kind is a hidden
 // internal maintenance task executed by the room leader's daemon runtime.
@@ -106,6 +140,17 @@ func (s *TaskService) EnqueueChatRoomTask(
 		return db.AgentTaskQueue{}, ErrChatTaskAgentNoRuntime
 	}
 
+	// DAWE-100 capability gate: only a runtime that advertises the reserved
+	// room-reply lane gets visible member replies assigned to it. Old runtimes
+	// (including 0.13.0) stay on the legacy shared lane and UI, exactly as
+	// before this change.
+	lane := protocol.TaskLaneDefault
+	if !internal {
+		if rt, rerr := qtx.GetAgentRuntime(ctx, agent.RuntimeID); rerr == nil && RuntimeSupportsChatRoomReplyLane(rt.Metadata) {
+			lane = protocol.TaskLaneRoomReply
+		}
+	}
+
 	taskContextMap := map[string]string{"chat_room_id": util.UUIDToString(room.ID)}
 	if internal {
 		taskContextMap["internal_kind"] = roomTask.Kind
@@ -137,6 +182,12 @@ func (s *TaskService) EnqueueChatRoomTask(
 	})
 	if err != nil {
 		return db.AgentTaskQueue{}, fmt.Errorf("create chat room task: %w", err)
+	}
+	if lane != protocol.TaskLaneDefault {
+		task, err = qtx.SetAgentTaskLane(ctx, db.SetAgentTaskLaneParams{ID: task.ID, Lane: lane})
+		if err != nil {
+			return db.AgentTaskQueue{}, fmt.Errorf("assign chat room task lane: %w", err)
+		}
 	}
 	if _, err := qtx.SetChatRoomTaskAgentTask(ctx, roomTask.ID, task.ID); err != nil {
 		return db.AgentTaskQueue{}, fmt.Errorf("link chat room task: %w", err)

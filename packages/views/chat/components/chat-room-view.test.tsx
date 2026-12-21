@@ -2007,6 +2007,121 @@ describe("ChatRoomView", () => {
     await waitFor(() => expect(mocks.removeRoutine).toHaveBeenCalledWith("routine-2"));
   });
 
+  it("renders a room_reply lane member reply as lightweight streaming content without task UI", async () => {
+    const agentTaskId = "44444444-4444-4444-8444-444444444444";
+    listTaskMessages.mockResolvedValue([
+      {
+        task_id: agentTaskId,
+        issue_id: "",
+        seq: 1,
+        type: "text",
+        content: "正在整理方案要点",
+      } as TaskMessagePayload,
+    ]);
+    state.room = makeRoom({
+      active_tasks: 1,
+      tasks: [
+        {
+          id: "task-room-reply",
+          room_id: "room-1",
+          root_task_id: "task-room-reply",
+          owner_agent_id: "agent-2",
+          agent_task_id: agentTaskId,
+          kind: "root",
+          lane: "room_reply",
+          state: "running",
+          instruction: "说说方案",
+          requested_by_type: "member",
+          assignment_count: 0,
+          reply_count: 0,
+          created_at: NOW,
+          updated_at: NOW,
+        },
+      ],
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderRoom({}, client);
+
+    expect(await screen.findByText("正在整理方案要点")).toBeInTheDocument();
+    const liveReply = document.querySelector(`[data-room-live-reply="${agentTaskId}"]`);
+    expect(liveReply).not.toBeNull();
+    expect(document.querySelector(`[data-room-live-task="${agentTaskId}"]`)).toBeNull();
+    // No task-card status stages or queue hints; only the lightweight typing
+    // status plus the streamed reply content.
+    expect(screen.queryByText("思考中")).not.toBeInTheDocument();
+    expect(screen.queryByText("排队中")).not.toBeInTheDocument();
+    expect(screen.queryByText("等待中")).not.toBeInTheDocument();
+    expect(screen.queryByText("正在处理上一条，稍后回复…")).not.toBeInTheDocument();
+    expect(screen.getByText(/成员乙\s+正在输入\.\.\./)).toBeInTheDocument();
+
+    // Stop capability is still reachable from the composer while streaming.
+    const stopButton = screen.getByRole("button", { name: "停止群内任务" });
+    fireEvent.click(stopButton);
+    await waitFor(() => expect(mocks.stopAll).toHaveBeenCalledTimes(1));
+
+    // Completion persists exactly one formal room message and drops the live row.
+    state.messages = [
+      {
+        id: "reply-room-1",
+        room_id: "room-1",
+        sequence: 2,
+        sender_type: "agent",
+        sender_id: "agent-2",
+        content: "最终回复：已经完成",
+        task_id: agentTaskId,
+        message_kind: "message",
+        created_at: NOW,
+      },
+    ];
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["test-messages"] });
+    });
+    await waitFor(() =>
+      expect(document.querySelector(`[data-room-live-reply="${agentTaskId}"]`)).toBeNull(),
+    );
+    expect(screen.queryByText("正在整理方案要点")).not.toBeInTheDocument();
+    expect(screen.getAllByText("最终回复：已经完成")).toHaveLength(1);
+  });
+
+  it("keeps room_reply lane replies out of the task dialog and queue-hint UI", async () => {
+    listTaskMessages.mockResolvedValue([]);
+    state.room = makeRoom({
+      active_tasks: 1,
+      tasks: [
+        {
+          id: "task-room-reply-queued",
+          room_id: "room-1",
+          root_task_id: "task-room-reply-queued",
+          owner_agent_id: "agent-2",
+          agent_task_id: "55555555-5555-4555-8555-555555555555",
+          kind: "root",
+          lane: "room_reply",
+          state: "queued",
+          instruction: "再回答一次",
+          requested_by_type: "member",
+          assignment_count: 0,
+          reply_count: 0,
+          wait_reason: "正在处理上一条，稍后回复…",
+          created_at: NOW,
+          updated_at: NOW,
+        },
+      ],
+    });
+    renderRoom();
+    await screen.findByText("产品小队");
+
+    expect(screen.getByText(/成员乙\s+正在输入\.\.\./)).toBeInTheDocument();
+    expect(screen.queryByText("正在处理上一条，稍后回复…")).not.toBeInTheDocument();
+    expect(screen.queryByText("排队中")).not.toBeInTheDocument();
+    expect(screen.queryByText("等待中")).not.toBeInTheDocument();
+    expect(document.querySelector('[data-room-live-reply="55555555-5555-4555-8555-555555555555"]')).not.toBeNull();
+    expect(document.querySelector('[data-room-live-task="55555555-5555-4555-8555-555555555555"]')).toBeNull();
+
+    openRoomMenu();
+    expect(screen.queryByRole("menuitem", { name: "正在处理" })).not.toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "全部停止" })).toBeInTheDocument();
+  });
+
   it("renders the shared room reminder strip above the composer for active room wakeups", async () => {
     const fireAt = new Date(Date.now() + 10 * 60_000).toISOString();
     state.wakeups = [

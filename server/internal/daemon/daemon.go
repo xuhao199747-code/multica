@@ -716,6 +716,15 @@ type Daemon struct {
 	// runtime's configured provider CLI without creating a task.
 	chatRoomRouteFn func(ctx context.Context, req protocol.ChatRoomRouteRequestPayload) (string, error)
 
+	// roomReplyLaneSupported is set once a new server's claim response reports
+	// reply_lane_supported (DAWE-100). Until then the dedicated room-reply
+	// poller stays dormant and only the ordinary poller claims work, keeping
+	// full compatibility with older servers.
+	roomReplyLaneSupported atomic.Bool
+	// roomReplyWakeup nudges the room-reply poller when the capability bit is
+	// first learned or when pollLoop receives a task-available wakeup.
+	roomReplyWakeup chan struct{}
+
 	// batchClaimUnsupported is set once a batch claim gets a 404 from the
 	// server (no /api/daemon/tasks/claim route — an un-upgraded server), so
 	// subsequent polls skip WS+batch and use the legacy per-runtime claim
@@ -5941,21 +5950,33 @@ func (d *Daemon) restartTargetBinary() (string, error) {
 // server-side batch claim is index-backed + short.
 func (d *Daemon) pollLoop(ctx context.Context, taskWakeups <-chan taskWakeup) error {
 	sem := newTaskSlotSemaphore(d.cfg.MaxConcurrentTasks)
+	// DAWE-100: visible group-chat replies get their own reserved local slot
+	// pool and poller, so saturating the ordinary slots with long in_place or
+	// issue tasks never prevents the daemon from claiming a room reply.
+	roomSem := newTaskSlotSemaphore(chatRoomReplyLaneLocalSlots)
 	var taskWG sync.WaitGroup // tracks in-flight handleTask goroutines
 
 	runtimeSetCh, unsub := d.runtimeSet.Subscribe()
 	defer unsub()
 
 	wakeup := make(chan struct{}, 1)
+	roomWakeup := make(chan struct{}, 1)
+	d.roomReplyWakeup = roomWakeup
 	nudge := func() {
 		signalPollerWakeup(wakeup)
+		signalPollerWakeup(roomWakeup)
 	}
 
 	pollerCtx, pollerCancel := context.WithCancel(ctx)
 	pollerDone := make(chan struct{})
+	roomPollerDone := make(chan struct{})
 	go func() {
 		defer close(pollerDone)
 		d.runBatchPoller(pollerCtx, ctx, sem, wakeup, &taskWG)
+	}()
+	go func() {
+		defer close(roomPollerDone)
+		d.runRoomReplyPoller(pollerCtx, ctx, roomSem, roomWakeup, &taskWG)
 	}()
 
 	for {
@@ -5963,10 +5984,11 @@ func (d *Daemon) pollLoop(ctx context.Context, taskWakeups <-chan taskWakeup) er
 		case <-ctx.Done():
 			d.logger.Info("poll loop stopping, waiting for in-flight tasks", "max_wait", "30s")
 			pollerCancel()
-			// Wait for the poller to fully return before waiting on taskWG so a
-			// poller between ClaimTasksWSFirst and taskWG.Add(1) cannot race
-			// taskWG.Wait at a zero counter.
+			// Wait for both pollers to fully return before waiting on taskWG so
+			// a poller between claim and taskWG.Add(1) cannot race taskWG.Wait
+			// at a zero counter.
 			<-pollerDone
+			<-roomPollerDone
 			d.waitForTaskCleanup(&taskWG, 30*time.Second)
 			if d.warmPool != nil && !d.warmPool.Close() {
 				d.cleanupUnconfirmed.Store(true)
@@ -6074,6 +6096,11 @@ func (d *Daemon) runBatchPoller(pollerCtx, parentCtx context.Context, sem chan i
 			continue
 		}
 		tasks := claimResult.Tasks
+		if claimResult.ReplyLaneSupported && !d.roomReplyLaneSupported.Swap(true) {
+			// Newly learned server support: wake the room-reply poller now so an
+			// already-queued reply is not left to the safety interval.
+			signalPollerWakeup(d.roomReplyWakeup)
+		}
 
 		// Re-filter before consuming so a runtime deleted during the in-flight
 		// claim is dropped from the re-note rather than re-forced next cycle.
@@ -6087,45 +6114,7 @@ func (d *Daemon) runBatchPoller(pollerCtx, parentCtx context.Context, sem chan i
 			if i >= len(slots) || tasks[i] == nil {
 				break
 			}
-			t := *tasks[i]
-			slot := slots[i]
-			taskTarget := t.IssueID
-			if taskTarget == "" && t.ChatSessionID != "" {
-				taskTarget = "chat:" + t.ChatSessionID
-			}
-			if taskTarget == "" && t.DocID != "" {
-				taskTarget = "doc:" + t.DocID
-			}
-			d.logger.Info("task received", "task", t.ID, "target", taskTarget)
-			// Held before the next claim can run, so a recovery claim never
-			// asks the server to redeliver a task this process already has.
-			d.holdTask(t.ID)
-			taskWG.Add(1)
-			d.activeTasks.Add(1)
-			// Mark this task as pending its env-root registration BEFORE
-			// cancelling in-flight repo maintenance so GC cannot start a new
-			// `git gc` in the window between CancelMaintenance and handleTask's
-			// markActiveEnvRoot.
-			d.pendingEnvRootMarks.Add(1)
-			releasePendingEnvMark := sync.OnceFunc(func() {
-				d.pendingEnvRootMarks.Add(-1)
-			})
-			if cache, ok := d.repoCache.(interface{ CancelMaintenance() }); ok {
-				// A task can reuse an existing worktree and never enter the
-				// checkout path that normally preempts repository maintenance.
-				// Cancel all low-priority maintenance before the agent starts so
-				// direct Git operations cannot overlap it.
-				cache.CancelMaintenance()
-			}
-			go func(t Task, slot int) {
-				defer releasePendingEnvMark()
-				defer d.releaseHeldTask(t.ID)
-				defer taskWG.Done()
-				defer d.finishActiveTask()
-				executionSlot := newTaskSlotLease(sem, slot, wakeup)
-				defer executionSlot.release()
-				d.handleTaskWithPendingEnvMark(parentCtx, t, executionSlot, releasePendingEnvMark)
-			}(t, slot)
+			d.startClaimedTask(parentCtx, *tasks[i], slots[i], sem, wakeup, taskWG)
 			dispatched++
 		}
 		d.exitClaim()
@@ -6145,6 +6134,159 @@ func (d *Daemon) runBatchPoller(pollerCtx, parentCtx context.Context, sem chan i
 			return
 		}
 	}
+}
+
+// startClaimedTask dispatches one claimed task into an acquired execution slot.
+// Shared by the ordinary poller and the DAWE-100 room-reply poller so both
+// paths keep identical held-task, env-root maintenance and slot-lease behavior.
+func (d *Daemon) startClaimedTask(parentCtx context.Context, t Task, slot int, sem chan int, wakeup chan struct{}, taskWG *sync.WaitGroup) {
+	taskTarget := t.IssueID
+	if taskTarget == "" && t.ChatSessionID != "" {
+		taskTarget = "chat:" + t.ChatSessionID
+	}
+	if taskTarget == "" && t.DocID != "" {
+		taskTarget = "doc:" + t.DocID
+	}
+	if t.ChatRoom != nil {
+		taskTarget = "room"
+	}
+	d.logger.Info("task received", "task", t.ID, "target", taskTarget)
+	// Held before the next claim can run, so a recovery claim never asks the
+	// server to redeliver a task this process already has.
+	d.holdTask(t.ID)
+	taskWG.Add(1)
+	d.activeTasks.Add(1)
+	// Mark this task as pending its env-root registration BEFORE cancelling
+	// in-flight repo maintenance so GC cannot start a new `git gc` in the
+	// window between CancelMaintenance and handleTask's markActiveEnvRoot.
+	d.pendingEnvRootMarks.Add(1)
+	releasePendingEnvMark := sync.OnceFunc(func() {
+		d.pendingEnvRootMarks.Add(-1)
+	})
+	if cache, ok := d.repoCache.(interface{ CancelMaintenance() }); ok {
+		// A task can reuse an existing worktree and never enter the checkout
+		// path that normally preempts repository maintenance. Cancel all
+		// low-priority maintenance before the agent starts so direct Git
+		// operations cannot overlap it.
+		cache.CancelMaintenance()
+	}
+	go func(t Task, slot int) {
+		defer releasePendingEnvMark()
+		defer d.releaseHeldTask(t.ID)
+		defer taskWG.Done()
+		defer d.finishActiveTask()
+		executionSlot := newTaskSlotLease(sem, slot, wakeup)
+		defer executionSlot.release()
+		d.handleTaskWithPendingEnvMark(parentCtx, t, executionSlot, releasePendingEnvMark)
+	}(t, slot)
+}
+
+// chatRoomReplyLaneLocalSlots is the daemon-local reserved slot pool for
+// room_reply tasks. It mirrors service.ChatRoomReplyLaneDaemonSlots; the two
+// packages stay decoupled, the contract is one reserved pool per lane.
+const chatRoomReplyLaneLocalSlots = 4
+
+// roomReplyPollInterval is the missed-wakeup safety cadence for the room-reply
+// poller. Normal dispatch is wakeup-driven via pollLoop's nudge; this only
+// bounds recovery if a wakeup is lost.
+func (d *Daemon) roomReplyPollInterval() time.Duration {
+	const maxSafety = 5 * time.Second
+	if d.cfg.PollInterval > 0 && d.cfg.PollInterval < maxSafety {
+		return d.cfg.PollInterval
+	}
+	return maxSafety
+}
+
+// runRoomReplyPoller is the dedicated DAWE-100 claim loop for the reserved
+// room_reply lane. It only claims after a new server advertised
+// reply_lane_supported; old servers leave it dormant. Its local slot pool is
+// independent from the ordinary poller's pool, so long ordinary tasks can
+// never block group-chat replies.
+func (d *Daemon) runRoomReplyPoller(pollerCtx, parentCtx context.Context, sem chan int, wakeup chan struct{}, taskWG *sync.WaitGroup) {
+	releaseSlots := func(slots []int) {
+		for _, sl := range slots {
+			sem <- sl
+		}
+	}
+	for {
+		if pollerCtx.Err() != nil {
+			return
+		}
+		runtimeIDs := d.allRuntimeIDs()
+		if len(runtimeIDs) == 0 || !d.roomReplyLaneSupported.Load() {
+			if err := sleepWithContextOrWakeup(pollerCtx, d.roomReplyPollInterval(), wakeup); err != nil {
+				return
+			}
+			continue
+		}
+		slotWait := d.taskSlotWait
+		if slotWait <= 0 {
+			slotWait = taskSlotWaitTimeout
+		}
+		slot, acquired, woke, err := waitForTaskSlot(pollerCtx, sem, wakeup, slotWait)
+		if err != nil {
+			return
+		}
+		if !acquired {
+			if woke {
+				continue
+			}
+			if err := sleepWithContextOrWakeup(pollerCtx, d.roomReplyPollInterval(), wakeup); err != nil {
+				return
+			}
+			continue
+		}
+		slots := append([]int{slot}, drainAvailableSlots(sem, chatRoomReplyLaneLocalSlots-1)...)
+		claimResult, err := d.claimRoomReplyTasks(pollerCtx, d.cfg.DaemonID, runtimeIDs, len(slots))
+		if err != nil {
+			releaseSlots(slots)
+			if pollerCtx.Err() != nil {
+				return
+			}
+			d.logger.Debug("room reply lane claim failed", "error", err)
+			if err := sleepWithContextOrWakeup(pollerCtx, d.roomReplyPollInterval(), wakeup); err != nil {
+				return
+			}
+			continue
+		}
+		dispatched := 0
+		for i := range claimResult.Tasks {
+			if i >= len(slots) || claimResult.Tasks[i] == nil {
+				break
+			}
+			d.startClaimedTask(parentCtx, *claimResult.Tasks[i], slots[i], sem, wakeup, taskWG)
+			dispatched++
+		}
+		if dispatched < len(slots) {
+			releaseSlots(slots[dispatched:])
+		}
+		if dispatched > 0 && dispatched == len(slots) {
+			continue
+		}
+		if err := sleepWithContextOrWakeup(pollerCtx, d.roomReplyPollInterval(), wakeup); err != nil {
+			return
+		}
+	}
+}
+
+// claimRoomReplyTasks issues one lane-scoped batch claim. It prefers the
+// already-attached WS RPC and only falls back to HTTP when the frame was
+// definitively not sent; an uncertain WS outcome is left for the next safety
+// poll / server stale reclaim rather than risking a double claim.
+func (d *Daemon) claimRoomReplyTasks(ctx context.Context, daemonID string, runtimeIDs []string, maxTasks int) (claimTasksResult, error) {
+	body := claimTasksBodyOnLane(daemonID, runtimeIDs, maxTasks, protocol.TaskLaneRoomReply)
+	if d.wsRPC.supportsRPCV1() {
+		var resp claimTasksResult
+		_, err := d.wsRPC.CallIfRPCV1Supported(ctx, "tasks.claim", batchClaimRequestTimeout, body, &resp)
+		if err == nil {
+			resp.ClaimedOverWS = true
+			return resp, nil
+		}
+		if !errors.Is(err, errWSRPCUnavailable) {
+			return claimTasksResult{}, err
+		}
+	}
+	return d.client.claimTasksWithBody(ctx, body)
 }
 
 // noteWokenRuntime records a runtime woken by a targeted `task_available` so the

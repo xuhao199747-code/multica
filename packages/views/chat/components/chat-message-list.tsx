@@ -39,6 +39,7 @@ import {
 } from "@multica/ui/icons";
 import { NumberFlow } from "@multica/ui/components/ui/number-flow";
 import { UI_EASE_IN, UI_EASE_OUT, UI_MOTION_DURATION } from "@multica/ui/lib/motion";
+import { Spinner } from "@multica/ui/components/ui/spinner";
 import { CopyCheckIcon } from "@multica/ui/components/common/copy-check-icon";
 import { TruncatedTooltip } from "@multica/ui/components/common/truncated-tooltip";
 import { useScrollFade } from "@multica/ui/hooks/use-scroll-fade";
@@ -952,6 +953,79 @@ export function LiveTaskMessageRow({
               />
             </>
           )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Lightweight live row for a visible group-chat reply on the reserved
+ * room_reply lane (DAWE-100). Unlike the legacy LiveTaskMessageRow it renders
+ * no task-card chrome, no TaskStatusPill stages and no queue hint: only the
+ * streaming reply content plus a subtle "<member> 正在输入..." status. Once the
+ * reply persists as a room message the caller drops this row via the shared
+ * persisted-task-id filter, so the answer never appears twice.
+ */
+export function LiveRoomReplyRow({
+  taskId,
+  status,
+  agentId,
+  agentName,
+  isLeader,
+  timeLabel,
+}: {
+  taskId?: string;
+  status?: string;
+  agentId?: string;
+  agentName?: string;
+  isLeader?: boolean;
+  timeLabel?: string;
+}) {
+  const { t } = useT("chat");
+  const { data: taskMessages } = useTaskMessages(taskId ?? "", true);
+  const timeline: ChatTimelineItem[] = useMemo(
+    () => transformTimeline(buildTimeline(taskMessages ?? [])),
+    [taskMessages],
+  );
+
+  return (
+    <div
+      className="flex max-w-[88%] items-start gap-2"
+      data-room-live-reply={taskId ?? ""}
+      data-room-live-state={status ?? "running"}
+    >
+      <ActorAvatar
+        actorType="agent"
+        actorId={agentId ?? ""}
+        name={agentName}
+        size="sm"
+        profileLink={false}
+      />
+      <div className="flex min-w-0 flex-1 flex-col items-start gap-1">
+        <div className="flex items-center gap-1.5 text-micro text-muted-foreground">
+          <span className="font-medium text-foreground/80">{agentName}</span>
+          {isLeader ? (
+            <span className="rounded-sm bg-muted px-1.5 py-0.5 text-micro">
+              {t(($) => $.room.messages.leader)}
+            </span>
+          ) : null}
+          {timeLabel ? <span>{timeLabel}</span> : null}
+        </div>
+        {timeline.length > 0 && (
+          <div className="min-w-0 max-w-[80%] rounded-2xl border border-surface-border bg-surface-raised px-3.5 py-2 text-body">
+            <TimelineView items={timeline} phase="streaming" isStreaming />
+          </div>
+        )}
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex items-center gap-1.5 text-caption text-muted-foreground"
+        >
+          <Spinner aria-hidden className="size-3 shrink-0" />
+          <span>
+            {agentName} {t(($) => $.list.typing)}
+          </span>
         </div>
       </div>
     </div>

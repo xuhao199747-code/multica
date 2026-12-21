@@ -236,6 +236,7 @@ func daemonCommonCapabilities() []string {
 		protocol.DaemonCapabilityChatRoomDutyV1,
 		protocol.DaemonCapabilityChatRoomDutyIsolatedV1,
 		protocol.DaemonCapabilityChatRoomRouteV1,
+		protocol.DaemonCapabilityChatRoomReplyLaneV1,
 	}
 }
 
@@ -316,7 +317,11 @@ type claimTasksResult struct {
 	ClaimPollHintSupported      bool      `json:"claim_poll_hint_supported,omitempty"`
 	NextDeferredTaskAfterMillis int64     `json:"next_deferred_task_after_ms,omitempty"`
 	ForceRecheckedRuntimeIDs    *[]string `json:"force_rechecked_runtime_ids,omitempty"`
-	ClaimedOverWS               bool      `json:"-"`
+	// ReplyLaneSupported is the server capability bit for DAWE-100 lane-scoped
+	// claims. Old servers omit it, so the daemon keeps the ordinary poller as
+	// the only claim path (exactly the pre-DAWE-100 behavior).
+	ReplyLaneSupported bool `json:"reply_lane_supported,omitempty"`
+	ClaimedOverWS      bool `json:"-"`
 }
 
 // ClaimTasks is the machine-level (MUL-4257) batch counterpart of ClaimTask:
@@ -368,6 +373,17 @@ func claimTasksBody(daemonID string, runtimeIDs []string, maxTasks int, forceRec
 	}
 	if len(forceRecheckIDs) > 0 {
 		body["force_recheck_runtime_ids"] = forceRecheckIDs
+	}
+	return body
+}
+
+// claimTasksBodyOnLane adds the optional DAWE-100 lane selector. Empty lane
+// leaves the body byte-for-byte identical to claimTasksBody so the ordinary
+// poller keeps its exact wire contract with older servers.
+func claimTasksBodyOnLane(daemonID string, runtimeIDs []string, maxTasks int, lane string, forceRecheckIDs ...string) map[string]any {
+	body := claimTasksBody(daemonID, runtimeIDs, maxTasks, forceRecheckIDs...)
+	if lane != "" {
+		body["lane"] = lane
 	}
 	return body
 }

@@ -2280,9 +2280,22 @@ func (h *Handler) ClaimTasksByRuntime(w http.ResponseWriter, r *http.Request) {
 		// away. Absent (older daemon, or nothing lost) → no immediate
 		// recovery; the 90s stale reclaim still applies.
 		HeldTaskIDs *[]string `json:"held_task_ids"`
+		// Lane is an optional DAWE-100 execution-lane selector. Absent/empty
+		// means the ordinary default lane, which is exactly what old daemons
+		// only ever have. New daemons additionally claim room_reply on its own
+		// poll so a saturated ordinary queue cannot starve group replies.
+		Lane string `json:"lane"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	lane := req.Lane
+	if lane == "" {
+		lane = protocol.TaskLaneDefault
+	}
+	if lane != protocol.TaskLaneDefault && lane != protocol.TaskLaneRoomReply {
+		writeError(w, http.StatusBadRequest, "invalid lane")
 		return
 	}
 
@@ -2305,7 +2318,7 @@ func (h *Handler) ClaimTasksByRuntime(w http.ResponseWriter, r *http.Request) {
 	// An explicit force list also opts in for clients that predate the header.
 	wantAck := len(req.ForceRecheckRuntimeIDs) > 0 || requestHasClientCapability(r, protocol.DaemonCapabilityForceRecheckV1)
 	respondEmpty := func() {
-		response := map[string]any{"tasks": []AgentTaskResponse{}}
+		response := map[string]any{"tasks": []AgentTaskResponse{}, "reply_lane_supported": true}
 		if wantAck {
 			response["force_rechecked_runtime_ids"] = []string{}
 		}
@@ -2429,7 +2442,7 @@ func (h *Handler) ClaimTasksByRuntime(w http.ResponseWriter, r *http.Request) {
 		recovery = undeliveredClaimRecovery(req.DaemonID, *req.HeldTaskIDs, authorized, runtimeByID)
 	}
 
-	claimed, forceRechecked, err := h.TaskService.ClaimTasksForRuntimesWithRecovery(r.Context(), authorized, maxTasks, recovery, forceRecheck...)
+	claimed, forceRechecked, err := h.TaskService.ClaimTasksForRuntimesWithRecoveryOnLane(r.Context(), authorized, maxTasks, lane, recovery, forceRecheck...)
 	if err != nil {
 		slog.Warn("claim tasks failed", append(logger.RequestAttrs(r), "error", err)...)
 		writeError(w, http.StatusInternalServerError, "failed to claim tasks")
@@ -2527,7 +2540,7 @@ func (h *Handler) ClaimTasksByRuntime(w http.ResponseWriter, r *http.Request) {
 			"runtimes", len(authorized), "requested_max", maxTasks, "claimed", len(out),
 			"total_ms", time.Since(start).Milliseconds())
 	}
-	response := map[string]any{"tasks": out}
+	response := map[string]any{"tasks": out, "reply_lane_supported": true}
 	if wantAck {
 		// An explicit empty list keeps outstanding hints pending. Absence
 		// tells the client to fall back to legacy polling.

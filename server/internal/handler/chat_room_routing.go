@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"regexp"
@@ -16,6 +17,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/service"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/dbid"
+	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
 // DAWE-91 / DAWE-99 room routing. Deterministic rules resolve explicit
@@ -588,7 +590,18 @@ func (h *Handler) dispatchRoomMessageTargets(
 	case "route_leader", "route_continue", "route_auto":
 		source = "duty_route"
 	}
+	var failedTargets []string
 	for _, target := range targets {
+		// DAWE-100: an online runtime that advertises the reserved room_reply
+		// lane gets a real-time reply lane. If that runtime is offline, fail
+		// visibly instead of leaving a queued "typing" row that never starts.
+		// Legacy runtimes (no lane capability) keep the old queue + wait-reason
+		// UI path unchanged.
+		if runtime, rerr := h.roomMemberRuntime(ctx, target.Member.AgentID); rerr == nil &&
+			service.RuntimeSupportsChatRoomReplyLane(runtime.Metadata) && runtime.Status != "online" {
+			failedTargets = append(failedTargets, fmt.Sprintf("%s（离线）", target.Agent.Name))
+			continue
+		}
 		instruction := roomInstructionForRoute(triggerMsg.Content, mode)
 		if strings.TrimSpace(instruction) == "" {
 			instruction = "大王发来了附件，请查看并回应。"
@@ -608,11 +621,31 @@ func (h *Handler) dispatchRoomMessageTargets(
 				"room_id", uuidToString(room.ID),
 				"agent_id", uuidToString(target.Member.AgentID),
 				"mode", mode, "error", terr)
+			failedTargets = append(failedTargets, target.Agent.Name)
 			continue
 		}
 		created = append(created, roomTask)
 	}
+	if len(failedTargets) > 0 {
+		h.postRoomSystemMessage(ctx, room, fmt.Sprintf("这条消息暂时没能交给：%s。请稍后再试或 @ 其他成员。", strings.Join(failedTargets, "、")))
+		h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
+			"room_id": uuidToString(room.ID),
+		})
+	}
 	return created
+}
+
+// roomMemberRuntime loads the runtime currently bound to a room member's
+// agent. Used by dispatch to decide whether a new-lane reply can start now.
+func (h *Handler) roomMemberRuntime(ctx context.Context, agentID pgtype.UUID) (db.AgentRuntime, error) {
+	agent, err := h.Queries.GetAgent(ctx, agentID)
+	if err != nil {
+		return db.AgentRuntime{}, err
+	}
+	if !agent.RuntimeID.Valid {
+		return db.AgentRuntime{}, errors.New("agent has no runtime")
+	}
+	return h.Queries.GetAgentRuntime(ctx, agent.RuntimeID)
 }
 
 // ---- Hidden leader routing turn ----

@@ -431,7 +431,14 @@ func (h *Handler) ListChatRoomTasks(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to list room tasks")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"tasks": chatRoomTasksToResponse(tasks)})
+	lanes := h.chatRoomTaskLaneMap(r.Context(), tasks)
+	out := make([]ChatRoomTaskResponse, 0, len(tasks))
+	for _, t := range tasks {
+		item := chatRoomTaskToResponse(t)
+		item.Lane = lanes[uuidToString(t.AgentTaskID)]
+		out = append(out, item)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tasks": out})
 }
 
 func (h *Handler) StopChatRoomTask(w http.ResponseWriter, r *http.Request) {

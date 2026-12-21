@@ -224,6 +224,8 @@ type AgentTaskQueue struct {
 	TranscriptPurgedAt pgtype.Timestamptz `json:"transcript_purged_at"`
 	TranscriptPurgedBy pgtype.UUID        `json:"transcript_purged_by"`
 	FirstDispatchedAt  pgtype.Timestamptz `json:"first_dispatched_at"`
+	// Execution lane (DAWE-100): 'default' for ordinary/legacy tasks, 'room_reply' for visible group-chat member replies with reserved capacity.
+	Lane string `json:"lane"`
 }
 
 type AgentToLabel struct {

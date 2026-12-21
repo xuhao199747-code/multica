@@ -134,6 +134,18 @@ const (
 	// connection using its own configured model. Older runtimes (including
 	// 0.13.0) omit it; the server then uses rule routing + leader fallback.
 	DaemonCapabilityChatRoomRouteV1 = "chat-room-route-v1"
+	// DaemonCapabilityChatRoomReplyLaneV1 advertises that the daemon claims
+	// visible group-chat member replies on the reserved room_reply execution
+	// lane (with its own local slots) and reports lane-scoped claims. Older
+	// runtimes (including 0.13.0) omit it; the server keeps their room replies
+	// on the legacy shared lane/UI.
+	DaemonCapabilityChatRoomReplyLaneV1 = "chat-room-reply-lane-v1"
+
+	// Execution lanes on agent_task_queue (DAWE-100). Ordinary/legacy work uses
+	// TaskLaneDefault; visible group-chat member replies use TaskLaneRoomReply,
+	// which has reserved per-runtime capacity and its own daemon claim poller.
+	TaskLaneDefault   = "default"
+	TaskLaneRoomReply = "room_reply"
 
 	TaskSupplementFailureTurnNotStarted   = "turn_not_started"
 	TaskSupplementFailureProviderRejected = "provider_rejected"

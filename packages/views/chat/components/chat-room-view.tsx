@@ -90,7 +90,7 @@ import { ActorAvatar } from "../../common/actor-avatar";
 import { RichContent } from "../../rich-content";
 import { ChatRoomAvatar } from "./chat-room-avatar";
 import { ChatRoomRoutinesDialog } from "./chat-room-routines-dialog";
-import { LiveTaskMessageRow } from "./chat-message-list";
+import { LiveRoomReplyRow, LiveTaskMessageRow } from "./chat-message-list";
 import { BreadcrumbHeader } from "../../layout/breadcrumb-header";
 import { useLocale, useT } from "../../i18n";
 import { roomSelectClassName } from "./chat-room-create-dialog";
@@ -389,6 +389,14 @@ export function ChatRoomView({
     () => (room?.tasks ?? []).filter((t) => ["queued", "running", "paused"].includes(t.state)),
     [room?.tasks],
   );
+  // DAWE-100: visible member replies on the reserved room_reply lane never
+  // appear in task-style UI (the "正在处理" dialog/list). Legacy shared-queue
+  // tasks (old 0.13.0 runtimes, pre-upgrade rows, explicitly published work)
+  // keep the existing task dialog unchanged.
+  const legacyActiveTasks = useMemo(
+    () => activeTasks.filter((t) => t.lane !== "room_reply"),
+    [activeTasks],
+  );
   const persistedMessageIds = useMemo(
     () => new Set(messages.map((m) => m.id)),
     [messages],
@@ -414,6 +422,14 @@ export function ChatRoomView({
         )
         .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at)),
     [activeTasks, persistedTaskIds, persistedMessageIds],
+  );
+  const liveLegacyTasks = useMemo(
+    () => liveTasks.filter((t) => t.lane !== "room_reply"),
+    [liveTasks],
+  );
+  const liveRoomReplies = useMemo(
+    () => liveTasks.filter((t) => t.lane === "room_reply"),
+    [liveTasks],
   );
   const availableToAdd = agents.filter(
     (a) => !a.archived_at && !a.is_duty_agent && !memberById.has(a.id),
@@ -915,10 +931,12 @@ export function ChatRoomView({
               {activeTasks.length > 0 && (
                 <>
                   <DropdownMenuSeparator />
-                  <DropdownMenuItem onClick={() => setDialog("tasks")}>
-                    <Clock className="h-4 w-4" />
-                    {t(($) => $.room.tasks.heading)}
-                  </DropdownMenuItem>
+                  {legacyActiveTasks.length > 0 && (
+                    <DropdownMenuItem onClick={() => setDialog("tasks")}>
+                      <Clock className="h-4 w-4" />
+                      {t(($) => $.room.tasks.heading)}
+                    </DropdownMenuItem>
+                  )}
                   <DropdownMenuItem
                     disabled={taskControls.stopAll.isPending}
                     onClick={() => void handleStopAll()}
@@ -1014,7 +1032,7 @@ export function ChatRoomView({
               </div>
             </div>
           )}
-          {liveTasks.map((task) => (
+          {liveLegacyTasks.map((task) => (
             <LiveTaskMessageRow
               key={`live:${task.id}`}
               taskId={task.agent_task_id}
@@ -1024,6 +1042,17 @@ export function ChatRoomView({
               agentName={memberName(task.owner_agent_id)}
               isLeader={task.owner_agent_id === room.lead_agent_id}
               waitReason={task.wait_reason}
+              timeLabel={timeLabel(task.created_at, locale)}
+            />
+          ))}
+          {liveRoomReplies.map((task) => (
+            <LiveRoomReplyRow
+              key={`live-reply:${task.id}`}
+              taskId={task.agent_task_id}
+              status={task.state}
+              agentId={task.owner_agent_id}
+              agentName={memberName(task.owner_agent_id)}
+              isLeader={task.owner_agent_id === room.lead_agent_id}
               timeLabel={timeLabel(task.created_at, locale)}
             />
           ))}
@@ -1513,7 +1542,7 @@ export function ChatRoomView({
             </DialogDescription>
           </DialogHeader>
           <div className="max-h-[55vh] space-y-2 overflow-y-auto pr-1">
-            {activeTasks.map((task) => {
+            {legacyActiveTasks.map((task) => {
               const isPaused = task.state === "paused";
               const stateLabel = isPaused
                 ? t(($) => $.room.tasks.paused)

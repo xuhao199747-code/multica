@@ -104,6 +104,9 @@ const (
 type claimScope struct {
 	claimPath  string
 	candidates int
+	// lane selects the execution lane for capacity checks and the SQL claim
+	// (DAWE-100). Empty behaves as protocol.TaskLaneDefault.
+	lane string
 }
 
 // claimDecisionDetail carries the capacity numbers behind a no_capacity or

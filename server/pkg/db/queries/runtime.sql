@@ -770,6 +770,13 @@ SELECT pg_advisory_xact_lock(hashtextextended(sqlc.arg('runtime_id')::uuid::text
 SELECT count(*) FROM agent_task_queue
 WHERE runtime_id = $1 AND status IN ('dispatched', 'running', 'waiting_local_directory');
 
+-- name: CountActiveTasksByRuntimeAndLane :one
+-- Lane-scoped runtime capacity count (DAWE-100): ordinary tasks use the
+-- configured runtime cap, while room-reply claims count only their own
+-- reserved lane slots.
+SELECT count(*) FROM agent_task_queue
+WHERE runtime_id = $1 AND lane = $2 AND status IN ('dispatched', 'running', 'waiting_local_directory');
+
 -- name: MergeAgentRuntimeCLIToolsByDaemon :execrows
 -- Updates metadata.cli_tools on every runtime hosted by the same daemon in a
 -- workspace so companion CLI readiness (e.g. lark-cli) stays uniform across

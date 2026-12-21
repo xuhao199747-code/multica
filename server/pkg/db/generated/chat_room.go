@@ -1393,3 +1393,34 @@ func (q *Queries) DeleteChatRoomAttachmentsByCreator(ctx context.Context, creato
 	}
 	return urls, rows.Err()
 }
+
+// AgentTaskLane is one (agent task id, execution lane) pair used to decorate
+// room task responses with the queue lane that backs them (DAWE-100).
+type AgentTaskLane struct {
+	ID   pgtype.UUID
+	Lane string
+}
+
+// ListAgentTaskLanes loads the execution lanes for the given agent task ids in
+// one query. Unknown ids are simply absent.
+func (q *Queries) ListAgentTaskLanes(ctx context.Context, taskIDs []pgtype.UUID) ([]AgentTaskLane, error) {
+	if len(taskIDs) == 0 {
+		return nil, nil
+	}
+	rows, err := q.db.Query(ctx, `
+		SELECT id, lane FROM agent_task_queue
+		WHERE id = ANY($1::uuid[])`, taskIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AgentTaskLane
+	for rows.Next() {
+		var item AgentTaskLane
+		if err := rows.Scan(&item.ID, &item.Lane); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}

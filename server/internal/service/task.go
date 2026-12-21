@@ -4074,15 +4074,28 @@ func (s *TaskService) claimTask(ctx context.Context, agentID, runtimeID pgtype.U
 			return nil
 		}
 
+		lane := scope.lane
+		if lane == "" {
+			lane = protocol.TaskLaneDefault
+		}
+
 		t0 = time.Now()
-		running, err := qtx.CountRunningTasks(ctx, agentID)
+		running, err := qtx.CountRunningTasksByLane(ctx, db.CountRunningTasksByLaneParams{AgentID: agentID, Lane: lane})
 		countRunningMs = time.Since(t0).Milliseconds()
 		if err != nil {
 			outcome = "error_count_running"
 			return fmt.Errorf("count running tasks: %w", err)
 		}
-		if running >= int64(agent.MaxConcurrentTasks) {
-			decisionDetail = claimDecisionDetail{running: running, maxConcurrent: int64(agent.MaxConcurrentTasks)}
+		// DAWE-100: visible group-chat replies use a reserved per-agent slot
+		// pool independent of the agent's ordinary max_concurrent_tasks, so a
+		// long ordinary/issue run can never fill the member's reply capacity.
+		// Per-agent room replies stay serialized at one active reply.
+		agentCap := int64(agent.MaxConcurrentTasks)
+		if lane == protocol.TaskLaneRoomReply {
+			agentCap = ChatRoomReplyLaneAgentSlots
+		}
+		if running >= agentCap {
+			decisionDetail = claimDecisionDetail{running: running, maxConcurrent: agentCap}
 			outcome = "no_capacity"
 			return nil
 		}
@@ -4104,30 +4117,47 @@ func (s *TaskService) claimTask(ctx context.Context, agentID, runtimeID pgtype.U
 			outcome = claimOutcomeErrorCountRunning
 			return fmt.Errorf("lock runtime claim capacity: %w", err)
 		}
-		runtimeCap, err := qtx.GetAgentRuntimeMaxConcurrentTasks(ctx, claimRuntimeID)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			outcome = claimOutcomeErrorCountRunning
-			return fmt.Errorf("get runtime concurrency cap: %w", err)
-		}
-		if err == nil && runtimeCap.Valid {
-			runtimeRunning, err := qtx.CountActiveTasksByRuntime(ctx, claimRuntimeID)
+		if lane == protocol.TaskLaneRoomReply {
+			// DAWE-100: room replies reserve their own runtime-wide slots
+			// above runtime.max_concurrent_tasks; ordinary tasks count only
+			// the ordinary lane and keep their configured cap unchanged.
+			runtimeRunning, err := qtx.CountActiveTasksByRuntimeAndLane(ctx, db.CountActiveTasksByRuntimeAndLaneParams{RuntimeID: claimRuntimeID, Lane: lane})
 			if err != nil {
 				outcome = claimOutcomeErrorCountRunning
-				return fmt.Errorf("count runtime running tasks: %w", err)
+				return fmt.Errorf("count runtime lane running tasks: %w", err)
 			}
-			if runtimeRunning >= int64(runtimeCap.Int32) {
-				decisionDetail = claimDecisionDetail{running: runtimeRunning, maxConcurrent: int64(runtimeCap.Int32)}
+			if runtimeRunning >= ChatRoomReplyLaneRuntimeSlots {
+				decisionDetail = claimDecisionDetail{running: runtimeRunning, maxConcurrent: ChatRoomReplyLaneRuntimeSlots}
 				outcome = claimOutcomeRuntimeNoCapacity
 				return nil
+			}
+		} else {
+			runtimeCap, err := qtx.GetAgentRuntimeMaxConcurrentTasks(ctx, claimRuntimeID)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				outcome = claimOutcomeErrorCountRunning
+				return fmt.Errorf("get runtime concurrency cap: %w", err)
+			}
+			if err == nil && runtimeCap.Valid {
+				runtimeRunning, err := qtx.CountActiveTasksByRuntimeAndLane(ctx, db.CountActiveTasksByRuntimeAndLaneParams{RuntimeID: claimRuntimeID, Lane: lane})
+				if err != nil {
+					outcome = claimOutcomeErrorCountRunning
+					return fmt.Errorf("count runtime running tasks: %w", err)
+				}
+				if runtimeRunning >= int64(runtimeCap.Int32) {
+					decisionDetail = claimDecisionDetail{running: runtimeRunning, maxConcurrent: int64(runtimeCap.Int32)}
+					outcome = claimOutcomeRuntimeNoCapacity
+					return nil
+				}
 			}
 		}
 		countRunningMs = time.Since(t0).Milliseconds()
 
 		t0 = time.Now()
 		reclaimCheckAfter = t0.Add(claimResponseRecoveryWindow + ReclaimCheckHintSafetyMargin)
-		task, err := qtx.ClaimAgentTask(ctx, db.ClaimAgentTaskParams{
+		task, err := qtx.ClaimAgentTaskForLane(ctx, db.ClaimAgentTaskForLaneParams{
 			AgentID:          agentID,
 			RuntimeID:        claimRuntimeID,
+			Lane:             lane,
 			PrepareLeaseSecs: prepareLeaseDuration.Seconds(),
 		})
 		claimAgentMs = time.Since(t0).Milliseconds()
@@ -4205,6 +4235,19 @@ func (s *TaskService) claimTask(ctx context.Context, agentID, runtimeID pgtype.U
 // every enqueue (notifyTaskAvailable), so a queued task becomes
 // claimable on the next call rather than waiting for the TTL.
 func (s *TaskService) ClaimTaskForRuntime(ctx context.Context, runtimeID pgtype.UUID) (*db.AgentTaskQueue, error) {
+	return s.ClaimTaskForRuntimeOnLane(ctx, runtimeID, protocol.TaskLaneDefault)
+}
+
+// ClaimTaskForRuntimeOnLane is the lane-scoped singular claim primitive
+// (DAWE-100). The ordinary default lane keeps the existing promote/reclaim/
+// empty-cache path. Non-default lanes (room_reply) bypass those ordinary-lane
+// mechanisms and scan only their own queued candidates, so they are neither
+// blocked by nor mutate the ordinary empty-claim cache.
+func (s *TaskService) ClaimTaskForRuntimeOnLane(ctx context.Context, runtimeID pgtype.UUID, lane string) (*db.AgentTaskQueue, error) {
+	if lane == "" {
+		lane = protocol.TaskLaneDefault
+	}
+	isDefaultLane := lane == protocol.TaskLaneDefault
 	start := time.Now()
 	var (
 		outcome          = "no_task"
@@ -4230,53 +4273,55 @@ func (s *TaskService) ClaimTaskForRuntime(ctx context.Context, runtimeID pgtype.
 	}()
 
 	runtimeKey := util.UUIDToString(runtimeID)
-	if err := s.PromoteDueDeferredTasksForRuntime(ctx, runtimeID); err != nil {
-		outcome = "error_promote_deferred"
-		s.recordClaimDecision(pgtype.UUID{}, runtimeID, outcome, claimScope{claimPath: claimPathRuntime}, claimDecisionDetail{})
-		return nil, err
-	}
+	if isDefaultLane {
+		if err := s.PromoteDueDeferredTasksForRuntime(ctx, runtimeID); err != nil {
+			outcome = "error_promote_deferred"
+			s.recordClaimDecision(pgtype.UUID{}, runtimeID, outcome, claimScope{claimPath: claimPathRuntime}, claimDecisionDetail{})
+			return nil, err
+		}
 
-	// Keep stale-response recovery before EmptyClaim because the queued-only
-	// cache cannot represent dispatched work. ReclaimCheck independently skips
-	// the UPDATE until a task hint or bounded DB backstop is due.
-	checkStarted := time.Now()
-	if due := s.ReclaimCheck.DueRuntimeIDs(ctx, []string{runtimeKey}, checkStarted); len(due) > 0 {
-		reclaimCheckAfter := time.Now().Add(claimResponseRecoveryWindow + ReclaimCheckHintSafetyMargin)
-		stale, err := s.Queries.ReclaimStaleDispatchedTaskForRuntime(ctx, db.ReclaimStaleDispatchedTaskForRuntimeParams{
-			RuntimeID:          runtimeID,
-			ClaimRecoverySecs:  claimResponseRecoveryWindow.Seconds(),
-			PrepareLeaseSecs:   prepareLeaseDuration.Seconds(),
-			DeliveryWindowSecs: DispatchDeliveryWindow.Seconds(),
-		})
-		if err == nil {
+		// Keep stale-response recovery before EmptyClaim because the queued-only
+		// cache cannot represent dispatched work. ReclaimCheck independently skips
+		// the UPDATE until a task hint or bounded DB backstop is due.
+		checkStarted := time.Now()
+		if due := s.ReclaimCheck.DueRuntimeIDs(ctx, []string{runtimeKey}, checkStarted); len(due) > 0 {
+			reclaimCheckAfter := time.Now().Add(claimResponseRecoveryWindow + ReclaimCheckHintSafetyMargin)
+			stale, err := s.Queries.ReclaimStaleDispatchedTaskForRuntime(ctx, db.ReclaimStaleDispatchedTaskForRuntimeParams{
+				RuntimeID:          runtimeID,
+				ClaimRecoverySecs:  claimResponseRecoveryWindow.Seconds(),
+				PrepareLeaseSecs:   prepareLeaseDuration.Seconds(),
+				DeliveryWindowSecs: DispatchDeliveryWindow.Seconds(),
+			})
+			if err == nil {
+				s.ReclaimCheck.MarkChecked(
+					ctx,
+					[]string{runtimeKey},
+					checkStarted,
+					time.Now().Add(ReclaimCheckRetryInterval),
+				)
+				s.trackTaskForReclaim(stale, reclaimCheckAfter)
+				outcome = "reclaimed_dispatched"
+				s.recordClaimDecision(stale.AgentID, runtimeID, outcome, claimScope{claimPath: claimPathRuntime}, claimDecisionDetail{})
+				claimedFlag = true
+				slog.Info("stale dispatched task reclaimed",
+					"task_id", util.UUIDToString(stale.ID),
+					"runtime_id", runtimeKey,
+					"agent_id", util.UUIDToString(stale.AgentID),
+				)
+				return &stale, nil
+			}
+			if !errors.Is(err, pgx.ErrNoRows) {
+				outcome = "error_reclaim_dispatched"
+				s.recordClaimDecision(pgtype.UUID{}, runtimeID, outcome, claimScope{claimPath: claimPathRuntime}, claimDecisionDetail{})
+				return nil, fmt.Errorf("reclaim stale dispatched task: %w", err)
+			}
 			s.ReclaimCheck.MarkChecked(
 				ctx,
 				[]string{runtimeKey},
 				checkStarted,
 				time.Now().Add(ReclaimCheckRetryInterval),
 			)
-			s.trackTaskForReclaim(stale, reclaimCheckAfter)
-			outcome = "reclaimed_dispatched"
-			s.recordClaimDecision(stale.AgentID, runtimeID, outcome, claimScope{claimPath: claimPathRuntime}, claimDecisionDetail{})
-			claimedFlag = true
-			slog.Info("stale dispatched task reclaimed",
-				"task_id", util.UUIDToString(stale.ID),
-				"runtime_id", runtimeKey,
-				"agent_id", util.UUIDToString(stale.AgentID),
-			)
-			return &stale, nil
 		}
-		if !errors.Is(err, pgx.ErrNoRows) {
-			outcome = "error_reclaim_dispatched"
-			s.recordClaimDecision(pgtype.UUID{}, runtimeID, outcome, claimScope{claimPath: claimPathRuntime}, claimDecisionDetail{})
-			return nil, fmt.Errorf("reclaim stale dispatched task: %w", err)
-		}
-		s.ReclaimCheck.MarkChecked(
-			ctx,
-			[]string{runtimeKey},
-			checkStarted,
-			time.Now().Add(ReclaimCheckRetryInterval),
-		)
 	}
 
 	// One round trip reads the cached verdict and samples the invalidation
@@ -4284,29 +4329,37 @@ func (s *TaskService) ClaimTaskForRuntime(ctx context.Context, runtimeID pgtype.
 	// read and the post-SELECT MarkEmpty, the next probe will see the empty
 	// key tagged with a stale version and reject it — closing the race that
 	// would otherwise stall the just-queued task until the empty key's TTL
-	// expired.
-	emptyProbe := s.EmptyClaim.Probe(ctx, []string{runtimeKey})[0]
-	if emptyProbe.Empty {
-		outcome = "empty_cache_hit"
-		s.recordClaimDecision(pgtype.UUID{}, runtimeID, outcome, claimScope{claimPath: claimPathRuntime}, claimDecisionDetail{})
-		return nil, nil
+	// expired. Non-default lanes skip this ordinary-lane cache entirely.
+	var preSelectVersion int64
+	if isDefaultLane {
+		emptyProbe := s.EmptyClaim.Probe(ctx, []string{runtimeKey})[0]
+		if emptyProbe.Empty {
+			outcome = "empty_cache_hit"
+			s.recordClaimDecision(pgtype.UUID{}, runtimeID, outcome, claimScope{claimPath: claimPathRuntime}, claimDecisionDetail{})
+			return nil, nil
+		}
+		preSelectVersion = emptyProbe.Version
 	}
-	preSelectVersion := emptyProbe.Version
 
 	t0 := time.Now()
-	tasks, err := s.Queries.ListQueuedClaimCandidatesByRuntime(ctx, runtimeID)
+	tasks, err := s.Queries.ListQueuedClaimCandidatesByRuntimeForLane(ctx, db.ListQueuedClaimCandidatesByRuntimeForLaneParams{
+		RuntimeID: runtimeID,
+		Lane:      lane,
+	})
 	listMs = time.Since(t0).Milliseconds()
 	listCount = len(tasks)
 	if err != nil {
 		outcome = "error_list"
-		s.recordClaimDecision(pgtype.UUID{}, runtimeID, outcome, claimScope{claimPath: claimPathRuntime}, claimDecisionDetail{})
+		s.recordClaimDecision(pgtype.UUID{}, runtimeID, outcome, claimScope{claimPath: claimPathRuntime, lane: lane}, claimDecisionDetail{})
 		return nil, fmt.Errorf("list queued claim candidates: %w", err)
 	}
 
 	if len(tasks) == 0 {
-		s.EmptyClaim.MarkEmpty(ctx, runtimeKey, preSelectVersion)
+		if isDefaultLane {
+			s.EmptyClaim.MarkEmpty(ctx, runtimeKey, preSelectVersion)
+		}
 		outcome = "empty_db"
-		s.recordClaimDecision(pgtype.UUID{}, runtimeID, outcome, claimScope{claimPath: claimPathRuntime}, claimDecisionDetail{})
+		s.recordClaimDecision(pgtype.UUID{}, runtimeID, outcome, claimScope{claimPath: claimPathRuntime, lane: lane}, claimDecisionDetail{})
 		return nil, nil
 	}
 
@@ -4331,6 +4384,7 @@ func (s *TaskService) ClaimTaskForRuntime(ctx context.Context, runtimeID pgtype.
 		task, err := s.claimTask(ctx, candidate.AgentID, runtimeID, claimScope{
 			claimPath:  claimPathRuntime,
 			candidates: candidatesByAgent[agentKey],
+			lane:       lane,
 		})
 		if err != nil {
 			loopMs = time.Since(loopStart).Milliseconds()
@@ -4618,9 +4672,23 @@ type UndeliveredClaimRecovery struct {
 // ahead of the time-based stale reclaim, instead of after the 90s recovery
 // window. A nil recovery is exactly ClaimTasksForRuntimes.
 func (s *TaskService) ClaimTasksForRuntimesWithRecovery(ctx context.Context, runtimeIDs []pgtype.UUID, maxTasks int, recovery *UndeliveredClaimRecovery, forceRecheckRuntimeIDs ...pgtype.UUID) ([]db.AgentTaskQueue, []string, error) {
+	return s.ClaimTasksForRuntimesWithRecoveryOnLane(ctx, runtimeIDs, maxTasks, protocol.TaskLaneDefault, recovery, forceRecheckRuntimeIDs...)
+}
+
+// ClaimTasksForRuntimesWithRecoveryOnLane is the lane-scoped batch claim
+// (DAWE-100). The default lane preserves promote/reclaim/empty-cache behavior
+// exactly. Non-default lanes (room_reply) skip those ordinary-lane mechanisms
+// and scan only their own queued candidates: they neither consult nor mark the
+// ordinary empty-claim cache, so a room reply can never be hidden behind a
+// stale "ordinary queue empty" verdict.
+func (s *TaskService) ClaimTasksForRuntimesWithRecoveryOnLane(ctx context.Context, runtimeIDs []pgtype.UUID, maxTasks int, lane string, recovery *UndeliveredClaimRecovery, forceRecheckRuntimeIDs ...pgtype.UUID) ([]db.AgentTaskQueue, []string, error) {
 	if len(runtimeIDs) == 0 || maxTasks <= 0 {
 		return nil, nil, nil
 	}
+	if lane == "" {
+		lane = protocol.TaskLaneDefault
+	}
+	isDefaultLane := lane == protocol.TaskLaneDefault
 
 	// Runtimes whose cached empty verdict is bypassed for this call. Keyed by
 	// canonical uuid string so it matches the per-runtime bookkeeping below.
@@ -4655,26 +4723,34 @@ func (s *TaskService) ClaimTasksForRuntimesWithRecovery(ctx context.Context, run
 	// MarkEmpty from a prior idle poll would short-circuit the runtime and the
 	// promoted task would sit unclaimed until the empty key's TTL. Also emits
 	// the deferred→queued UI event and the enqueue analytics sample.
-	s.cancelSupersededDeferredRetries(ctx, uniqueIDs)
-	promoted, err := s.Queries.PromoteDueDeferredTasksForRuntimes(ctx, uniqueIDs)
-	if isDuplicatePendingTaskErr(err) {
-		// Same tolerance as the single-runtime path, and it matters more here:
-		// one contended row would otherwise fail the claim for EVERY runtime in
-		// the batch. Promote nothing this tick and let the claim continue.
-		slog.Info("promote deferred tasks (batch): slot taken by a concurrent enqueue, skipping this tick")
-		promoted = nil
-	} else if err != nil {
-		s.recordClaimDecision(pgtype.UUID{}, pgtype.UUID{}, "error_promote_deferred", claimScope{claimPath: claimPathBatch}, claimDecisionDetail{})
-		return nil, nil, fmt.Errorf("promote deferred tasks: %w", err)
+	var promoteErr error
+	if isDefaultLane {
+		s.cancelSupersededDeferredRetries(ctx, uniqueIDs)
+		promoted, err := s.Queries.PromoteDueDeferredTasksForRuntimes(ctx, uniqueIDs)
+		if isDuplicatePendingTaskErr(err) {
+			// Same tolerance as the single-runtime path, and it matters more here:
+			// one contended row would otherwise fail the claim for EVERY runtime in
+			// the batch. Promote nothing this tick and let the claim continue.
+			slog.Info("promote deferred tasks (batch): slot taken by a concurrent enqueue, skipping this tick")
+			promoted = nil
+		} else if err != nil {
+			promoteErr = err
+		}
+		if promoteErr == nil {
+			for _, task := range promoted {
+				slog.Info("deferred task promoted (batch)",
+					"task_id", util.UUIDToString(task.ID),
+					"runtime_id", util.UUIDToString(task.RuntimeID),
+					"agent_id", util.UUIDToString(task.AgentID),
+				)
+				s.broadcastTaskEvent(ctx, protocol.EventTaskQueued, task)
+				s.NotifyTaskEnqueued(ctx, task)
+			}
+		}
 	}
-	for _, task := range promoted {
-		slog.Info("deferred task promoted (batch)",
-			"task_id", util.UUIDToString(task.ID),
-			"runtime_id", util.UUIDToString(task.RuntimeID),
-			"agent_id", util.UUIDToString(task.AgentID),
-		)
-		s.broadcastTaskEvent(ctx, protocol.EventTaskQueued, task)
-		s.NotifyTaskEnqueued(ctx, task)
+	if promoteErr != nil {
+		s.recordClaimDecision(pgtype.UUID{}, pgtype.UUID{}, "error_promote_deferred", claimScope{claimPath: claimPathBatch}, claimDecisionDetail{})
+		return nil, nil, fmt.Errorf("promote deferred tasks: %w", promoteErr)
 	}
 
 	// A recovering daemon told us what it holds; step 2 must not hand any of
@@ -4688,7 +4764,7 @@ func (s *TaskService) ClaimTasksForRuntimesWithRecovery(ctx context.Context, run
 	// ReclaimCheck: the daemon only asks after a claim whose response it may
 	// have lost, so this UPDATE runs once per such event, not per poll. Its
 	// tasks go through the same tracking as a stale reclaim below.
-	if recovery != nil && len(recovery.RuntimeIDs) > 0 {
+	if isDefaultLane && recovery != nil && len(recovery.RuntimeIDs) > 0 {
 		recoverCheckAfter := time.Now().Add(claimResponseRecoveryWindow + ReclaimCheckHintSafetyMargin)
 		recovered, err := s.Queries.RecoverUndeliveredDispatchedTasks(ctx, db.RecoverUndeliveredDispatchedTasksParams{
 			RuntimeIds:         recovery.RuntimeIDs,
@@ -4727,60 +4803,63 @@ func (s *TaskService) ClaimTasksForRuntimesWithRecovery(ctx context.Context, run
 	for _, rid := range uniqueIDs {
 		runtimeKeys = append(runtimeKeys, util.UUIDToString(rid))
 	}
-	checkStarted := time.Now()
-	dueKeys := s.ReclaimCheck.DueRuntimeIDs(ctx, runtimeKeys, checkStarted)
 	var reclaimed []db.AgentTaskQueue
 	var reclaimCheckAfter time.Time
-	if len(dueKeys) > 0 {
-		reclaimCheckAfter = time.Now().Add(claimResponseRecoveryWindow + ReclaimCheckHintSafetyMargin)
-		reclaimed, err = s.Queries.ReclaimStaleDispatchedTasksForRuntimes(ctx, db.ReclaimStaleDispatchedTasksForRuntimesParams{
-			RuntimeIds:         uniqueIDs,
-			ExcludeTaskIds:     heldTaskIDs,
-			ClaimRecoverySecs:  claimResponseRecoveryWindow.Seconds(),
-			PrepareLeaseSecs:   prepareLeaseDuration.Seconds(),
-			DeliveryWindowSecs: DispatchDeliveryWindow.Seconds(),
-			MaxTasks:           int32(maxTasks - len(claimed)),
-		})
-		if err != nil {
-			s.recordClaimDecision(pgtype.UUID{}, pgtype.UUID{}, "error_reclaim_dispatched", claimScope{claimPath: claimPathBatch}, claimDecisionDetail{})
-			if len(claimed) > 0 {
-				// Step 2a already committed redeliveries; dropping them here
-				// would lose the response a second time.
-				slog.Error("batch claim: stale reclaim failed after recovering undelivered tasks; returning them to avoid loss",
-					"error", err, "claimed", len(claimed))
-				return claimed, nil, nil
+	if isDefaultLane {
+		var err error
+		checkStarted := time.Now()
+		dueKeys := s.ReclaimCheck.DueRuntimeIDs(ctx, runtimeKeys, checkStarted)
+		if len(dueKeys) > 0 {
+			reclaimCheckAfter = time.Now().Add(claimResponseRecoveryWindow + ReclaimCheckHintSafetyMargin)
+			reclaimed, err = s.Queries.ReclaimStaleDispatchedTasksForRuntimes(ctx, db.ReclaimStaleDispatchedTasksForRuntimesParams{
+				RuntimeIds:         uniqueIDs,
+				ExcludeTaskIds:     heldTaskIDs,
+				ClaimRecoverySecs:  claimResponseRecoveryWindow.Seconds(),
+				PrepareLeaseSecs:   prepareLeaseDuration.Seconds(),
+				DeliveryWindowSecs: DispatchDeliveryWindow.Seconds(),
+				MaxTasks:           int32(maxTasks - len(claimed)),
+			})
+			if err != nil {
+				s.recordClaimDecision(pgtype.UUID{}, pgtype.UUID{}, "error_reclaim_dispatched", claimScope{claimPath: claimPathBatch}, claimDecisionDetail{})
+				if len(claimed) > 0 {
+					// Step 2a already committed redeliveries; dropping them here
+					// would lose the response a second time.
+					slog.Error("batch claim: stale reclaim failed after recovering undelivered tasks; returning them to avoid loss",
+						"error", err, "claimed", len(claimed))
+					return claimed, nil, nil
+				}
+				return nil, nil, fmt.Errorf("reclaim stale dispatched tasks: %w", err)
 			}
-			return nil, nil, fmt.Errorf("reclaim stale dispatched tasks: %w", err)
+			// The UPDATE's fixed setup/locking cost dominates array width. Query and
+			// advance the complete machine-level set together so per-runtime backstops
+			// cannot drift into one UPDATE on almost every daemon poll.
+			s.ReclaimCheck.MarkChecked(
+				ctx,
+				runtimeKeys,
+				checkStarted,
+				time.Now().Add(ReclaimCheckRetryInterval),
+			)
 		}
-		// The UPDATE's fixed setup/locking cost dominates array width. Query and
-		// advance the complete machine-level set together so per-runtime backstops
-		// cannot drift into one UPDATE on almost every daemon poll.
-		s.ReclaimCheck.MarkChecked(
-			ctx,
-			runtimeKeys,
-			checkStarted,
-			time.Now().Add(ReclaimCheckRetryInterval),
-		)
-	}
-	for i := range reclaimed {
-		s.trackTaskForReclaim(reclaimed[i], reclaimCheckAfter)
-		claimed = append(claimed, reclaimed[i])
-		s.recordClaimDecision(reclaimed[i].AgentID, reclaimed[i].RuntimeID, "reclaimed_dispatched", claimScope{claimPath: claimPathBatch}, claimDecisionDetail{})
-		slog.Info("stale dispatched task reclaimed (batch)",
-			"task_id", util.UUIDToString(reclaimed[i].ID),
-			"runtime_id", util.UUIDToString(reclaimed[i].RuntimeID),
-			"agent_id", util.UUIDToString(reclaimed[i].AgentID),
-		)
-	}
-	if len(claimed) >= maxTasks {
-		// Reclaim (step 2) already filled the batch, so step 3 never runs and a
-		// forceRecheck runtime not among the reclaimed tasks keeps its stale
-		// "empty" verdict this cycle. That is self-healing: the daemon re-drives
-		// the same free slots on the next poll (and the wakeup that set the force
-		// signal recurs), so the bypass lands then; the TTL is the outer bound.
-		// Nothing was scanned, so nothing is acknowledged: the daemon keeps every
-		// forced runtime forced and the bypass lands on the next poll.
-		return claimed[:maxTasks], nil, nil
+		for i := range reclaimed {
+			s.trackTaskForReclaim(reclaimed[i], reclaimCheckAfter)
+			claimed = append(claimed, reclaimed[i])
+			s.recordClaimDecision(reclaimed[i].AgentID, reclaimed[i].RuntimeID, "reclaimed_dispatched", claimScope{claimPath: claimPathBatch}, claimDecisionDetail{})
+			slog.Info("stale dispatched task reclaimed (batch)",
+				"task_id", util.UUIDToString(reclaimed[i].ID),
+				"runtime_id", util.UUIDToString(reclaimed[i].RuntimeID),
+				"agent_id", util.UUIDToString(reclaimed[i].AgentID),
+			)
+		}
+		if len(claimed) >= maxTasks {
+			// Reclaim (step 2) already filled the batch, so step 3 never runs and a
+			// forceRecheck runtime not among the reclaimed tasks keeps its stale
+			// "empty" verdict this cycle. That is self-healing: the daemon re-drives
+			// the same free slots on the next poll (and the wakeup that set the force
+			// signal recurs), so the bypass lands then; the TTL is the outer bound.
+			// Nothing was scanned, so nothing is acknowledged: the daemon keeps every
+			// forced runtime forced and the bypass lands on the next poll.
+			return claimed[:maxTasks], nil, nil
+		}
 	}
 
 	// 3. Empty-cache short-circuit + version sampling for the remaining runtimes.
@@ -4794,26 +4873,34 @@ func (s *TaskService) ClaimTasksForRuntimesWithRecovery(ctx context.Context, run
 	// forceRechecked acknowledges the forced runtimes that step 5 confirms idle,
 	// so every other forced runtime stays forced (see the doc comment).
 	forceRechecked := make([]string, 0, len(forceRecheck))
-	// One pipelined round trip probes every runtime in the batch (runtimeKeys
-	// is index-aligned with uniqueIDs), instead of one or more per runtime.
-	emptyProbes := s.EmptyClaim.Probe(ctx, runtimeKeys)
-	for i, rid := range uniqueIDs {
-		key := runtimeKeys[i]
-		_, forced := forceRecheck[key]
-		if !forced && emptyProbes[i].Empty {
-			continue
+	if isDefaultLane {
+		// One pipelined round trip probes every runtime in the batch (runtimeKeys
+		// is index-aligned with uniqueIDs), instead of one or more per runtime.
+		emptyProbes := s.EmptyClaim.Probe(ctx, runtimeKeys)
+		for i, rid := range uniqueIDs {
+			key := runtimeKeys[i]
+			_, forced := forceRecheck[key]
+			if !forced && emptyProbes[i].Empty {
+				continue
+			}
+			versions[key] = emptyProbes[i].Version
+			nonEmpty = append(nonEmpty, rid)
 		}
-		versions[key] = emptyProbes[i].Version
-		nonEmpty = append(nonEmpty, rid)
-	}
-	if len(nonEmpty) == 0 {
-		s.recordClaimDecision(pgtype.UUID{}, pgtype.UUID{}, "empty_cache_hit", claimScope{claimPath: claimPathBatch}, claimDecisionDetail{})
-		slog.Debug("batch claim: all runtimes empty-cached", "runtimes", len(uniqueIDs))
-		return claimed, forceRechecked, nil
+		if len(nonEmpty) == 0 {
+			s.recordClaimDecision(pgtype.UUID{}, pgtype.UUID{}, "empty_cache_hit", claimScope{claimPath: claimPathBatch}, claimDecisionDetail{})
+			slog.Debug("batch claim: all runtimes empty-cached", "runtimes", len(uniqueIDs))
+			return claimed, forceRechecked, nil
+		}
+	} else {
+		// Non-default lanes never read or write the ordinary empty cache.
+		nonEmpty = append(nonEmpty, uniqueIDs...)
 	}
 
 	// 4. One candidate SELECT across the non-empty set.
-	candidates, err := s.Queries.ListQueuedClaimCandidatesByRuntimes(ctx, nonEmpty)
+	candidates, err := s.Queries.ListQueuedClaimCandidatesByRuntimesForLane(ctx, db.ListQueuedClaimCandidatesByRuntimesForLaneParams{
+		RuntimeIds: nonEmpty,
+		Lane:       lane,
+	})
 	if err != nil {
 		s.recordClaimDecision(pgtype.UUID{}, pgtype.UUID{}, "error_list", claimScope{claimPath: claimPathBatch}, claimDecisionDetail{})
 		// Steps 2/6 commit reclaimed/claimed tasks in their own transactions,
@@ -4858,8 +4945,12 @@ func (s *TaskService) ClaimTasksForRuntimesWithRecovery(ctx context.Context, run
 			}
 		}
 	}
-	// Every idle runtime's verdict goes out on one pipelined round trip.
-	s.EmptyClaim.MarkEmptyMany(ctx, idleVersions)
+	// Every idle runtime's verdict goes out on one pipelined round trip. Only
+	// the ordinary lane owns the shared empty cache; room_reply must not mark
+	// runtimes empty for ordinary claims.
+	if isDefaultLane && len(idleVersions) > 0 {
+		s.EmptyClaim.MarkEmptyMany(ctx, idleVersions)
+	}
 	if len(candidates) == 0 {
 		// Poll-level decision: the candidate query saw nothing claimable for
 		// any runtime in the batch (it already filters wakeup validity and
@@ -4895,6 +4986,7 @@ func (s *TaskService) ClaimTasksForRuntimesWithRecovery(ctx context.Context, run
 		task, err := s.claimTask(ctx, candidates[i].AgentID, candidates[i].RuntimeID, claimScope{
 			claimPath:  claimPathBatch,
 			candidates: candidatesByAgent[agentKey],
+			lane:       lane,
 		})
 		if err != nil {
 			// Each scoped claim commits in its own transaction, so earlier

@@ -920,6 +920,71 @@ WHERE id = (
 )
 RETURNING *;
 
+-- name: ClaimAgentTaskForLane :one
+-- DAWE-100 lane-scoped variant of ClaimAgentTask. Only queued rows on the
+-- requested execution lane are claimable, and the null-FK serialization branch
+-- is scoped to the same lane so a room-reply task never waits behind an
+-- ordinary quick-create/maintenance task (or vice versa) for the same agent.
+-- Per-agent and runtime capacity caps are checked by the caller per lane.
+UPDATE agent_task_queue
+SET status = 'dispatched',
+    dispatched_at = now(),
+    first_dispatched_at = now(),
+    prepare_lease_expires_at = now() + make_interval(secs => @prepare_lease_secs::double precision)
+WHERE id = (
+    SELECT atq.id FROM agent_task_queue atq
+    WHERE atq.agent_id = @agent_id
+      AND atq.runtime_id = @runtime_id
+      AND atq.lane = @lane
+      AND atq.status = 'queued'
+      AND (atq.context->>'wakeup_id' IS NULL OR EXISTS (SELECT 1 FROM issue_wakeup w WHERE w.id=(atq.context->>'wakeup_id')::uuid AND w.disabled_at IS NULL AND w.revision=(atq.context->>'wakeup_revision')::bigint))
+      AND EXISTS (
+          SELECT 1
+          FROM agent a
+          JOIN agent_runtime r ON r.id = atq.runtime_id
+          WHERE a.id = atq.agent_id
+            AND a.runtime_id = atq.runtime_id
+            AND (
+                r.visibility = 'public'
+                OR r.visibility = 'private'
+            )
+            AND r.status = 'online'
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM agent_task_queue active
+          WHERE active.agent_id = atq.agent_id
+            AND active.status IN ('dispatched', 'running', 'waiting_local_directory')
+            AND (
+              (atq.issue_id IS NOT NULL AND active.issue_id = atq.issue_id)
+              OR (atq.chat_session_id IS NOT NULL AND active.chat_session_id = atq.chat_session_id)
+              OR (atq.doc_id IS NOT NULL AND active.doc_id = atq.doc_id)
+              OR (
+                atq.issue_id IS NULL
+                AND atq.chat_session_id IS NULL
+                AND atq.autopilot_run_id IS NULL
+                AND atq.doc_id IS NULL
+                AND active.issue_id IS NULL
+                AND active.chat_session_id IS NULL
+                AND active.autopilot_run_id IS NULL
+                AND active.doc_id IS NULL
+                AND active.lane = atq.lane
+              )
+            )
+      )
+    ORDER BY atq.priority DESC, atq.created_at ASC, atq.id ASC
+    LIMIT 1
+    FOR UPDATE SKIP LOCKED
+)
+RETURNING *;
+
+-- name: SetAgentTaskLane :one
+-- Stamps the execution lane immediately after the task row is inserted in the
+-- same enqueue transaction. Default remains the migration column default.
+UPDATE agent_task_queue
+SET lane = @lane
+WHERE id = @id
+RETURNING *;
+
 -- name: SetTaskDeliveredCommentIDs :one
 -- Replace (rather than append to) the delivery receipt for this claim. A stale
 -- dispatched task may be reclaimed by a daemon with different capabilities,
@@ -1886,6 +1951,13 @@ LIMIT @max_per_tick::int;
 SELECT count(*) FROM agent_task_queue
 WHERE agent_id = $1 AND status IN ('dispatched', 'running', 'waiting_local_directory');
 
+-- name: CountRunningTasksByLane :one
+-- Capacity-bearing tasks for one agent on one execution lane. DAWE-100 uses it
+-- so the ordinary lane and the reserved room-reply lane never consume each
+-- other's capacity.
+SELECT count(*) FROM agent_task_queue
+WHERE agent_id = $1 AND lane = $2 AND status IN ('dispatched', 'running', 'waiting_local_directory');
+
 -- name: GetAgentForClaimUpdate :one
 SELECT * FROM agent
 WHERE id = $1
@@ -2443,6 +2515,26 @@ WHERE atq.runtime_id = $1
   )
 ORDER BY atq.priority DESC, atq.created_at ASC;
 
+-- name: ListQueuedClaimCandidatesByRuntimeForLane :many
+-- Lane-scoped variant of ListQueuedClaimCandidatesByRuntime (DAWE-100).
+SELECT atq.* FROM agent_task_queue atq
+WHERE atq.runtime_id = $1
+  AND atq.lane = $2
+  AND atq.status = 'queued'
+      AND (atq.context->>'wakeup_id' IS NULL OR EXISTS (SELECT 1 FROM issue_wakeup w WHERE w.id=(atq.context->>'wakeup_id')::uuid AND w.disabled_at IS NULL AND w.revision=(atq.context->>'wakeup_revision')::bigint))
+  AND EXISTS (
+      SELECT 1
+      FROM agent a
+      JOIN agent_runtime r ON r.id = atq.runtime_id
+      WHERE a.id = atq.agent_id
+        AND a.runtime_id = atq.runtime_id
+        AND (
+            r.visibility = 'public'
+            OR r.visibility = 'private'
+        )
+  )
+ORDER BY atq.priority DESC, atq.created_at ASC;
+
 -- name: CancelSupersededDeferredRetriesForRuntimes :many
 -- Cancels deferred auto-retry rows that a newer active task has already
 -- superseded, so one rerun click still means exactly one more run.
@@ -2550,6 +2642,26 @@ WHERE atq.runtime_id = ANY(@runtime_ids::uuid[])
       AND (atq.context->>'wakeup_id' IS NULL OR EXISTS (SELECT 1 FROM issue_wakeup w WHERE w.id=(atq.context->>'wakeup_id')::uuid AND w.disabled_at IS NULL AND w.revision=(atq.context->>'wakeup_revision')::bigint))
   AND EXISTS (
       -- Keep this authorization fence in sync with ClaimAgentTask.
+      SELECT 1
+      FROM agent a
+      JOIN agent_runtime r ON r.id = atq.runtime_id
+      WHERE a.id = atq.agent_id
+        AND a.runtime_id = atq.runtime_id
+        AND (
+            r.visibility = 'public'
+            OR r.visibility = 'private'
+        )
+  )
+ORDER BY atq.priority DESC, atq.created_at ASC;
+
+-- name: ListQueuedClaimCandidatesByRuntimesForLane :many
+-- Lane-scoped batch variant of ListQueuedClaimCandidatesByRuntimes (DAWE-100).
+SELECT atq.* FROM agent_task_queue atq
+WHERE atq.runtime_id = ANY(@runtime_ids::uuid[])
+  AND atq.lane = @lane
+  AND atq.status = 'queued'
+      AND (atq.context->>'wakeup_id' IS NULL OR EXISTS (SELECT 1 FROM issue_wakeup w WHERE w.id=(atq.context->>'wakeup_id')::uuid AND w.disabled_at IS NULL AND w.revision=(atq.context->>'wakeup_revision')::bigint))
+  AND EXISTS (
       SELECT 1
       FROM agent a
       JOIN agent_runtime r ON r.id = atq.runtime_id

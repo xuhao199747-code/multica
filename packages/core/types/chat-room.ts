@@ -35,6 +35,8 @@ export interface ChatRoomTask {
   reply_count: number;
   pause_reason?: string;
   wait_reason?: string;
+  /** Backing agent_task_queue lane: "room_reply" = de-taskified reply lane, else legacy shared queue. */
+  lane?: string;
   result_message_id?: string;
   created_at: string;
   updated_at: string;
