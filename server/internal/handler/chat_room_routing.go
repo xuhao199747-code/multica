@@ -264,7 +264,7 @@ var roomParallelMentionCues = []string{
 	"你们都", "你们俩", "你俩", "两位都", "两个都", "都出来", "都来", "都上",
 	"一起看", "一起做", "一起改", "一起处理", "一起聊", "一起讨论", "一起搞",
 	"一起完成", "一起上", "一起", "同时", "并行", "分别", "各自", "分头", "分工",
-	"全员", "全体", "所有人", "大家", "all",
+	"全员", "全体", "所有人", "大家",
 }
 
 // roomConditionalFallbackCues describe a primary + conditional standby
@@ -755,6 +755,16 @@ func (h *Handler) dispatchRoomMessageTargets(
 	return h.dispatchRoomMessageTargetsWithFallbacks(ctx, room, triggerMsg, requestedBy, targets, mode, greeting, nil, "")
 }
 
+// roomDispatchHandover describes the primary target that never received a
+// task when a standby takes over during dispatch (for example because the
+// primary runtime is offline).
+type roomDispatchHandover struct {
+	FromAgentID   string
+	FromAgentName string
+	FromTaskID    string
+	Reason        string
+}
+
 // dispatchRoomMessageTargetsWithFallbacks adds DAWE-108 message claims and
 // standby fallbacks on top of ordinary dispatch. The first target owns the
 // exclusive claim for the trigger message; any extra mention is only recorded
@@ -770,6 +780,29 @@ func (h *Handler) dispatchRoomMessageTargetsWithFallbacks(
 	fallbacks []roomMemberInfo,
 	fallbackReason string,
 ) []db.ChatRoomTask {
+	created, failedTargets := h.dispatchRoomMessageTargetsWithFallbacksInternal(
+		ctx, room, triggerMsg, requestedBy, targets, mode, greeting, fallbacks, fallbackReason, nil)
+	if len(failedTargets) > 0 {
+		h.postRoomSystemMessage(ctx, room, fmt.Sprintf("这条消息暂时没能交给：%s。请稍后再试或 @ 其他成员。", strings.Join(failedTargets, "、")))
+		h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
+			"room_id": uuidToString(room.ID),
+		})
+	}
+	return created
+}
+
+func (h *Handler) dispatchRoomMessageTargetsWithFallbacksInternal(
+	ctx context.Context,
+	room db.ChatRoom,
+	triggerMsg db.ChatRoomMessage,
+	requestedBy pgtype.UUID,
+	targets []roomMemberInfo,
+	mode string,
+	greeting bool,
+	fallbacks []roomMemberInfo,
+	fallbackReason string,
+	handover *roomDispatchHandover,
+) ([]db.ChatRoomTask, []string) {
 	created := make([]db.ChatRoomTask, 0, len(targets))
 	targetIDs := make([]string, 0, len(targets))
 	targetNames := make([]string, 0, len(targets))
@@ -826,7 +859,8 @@ func (h *Handler) dispatchRoomMessageTargetsWithFallbacks(
 				// Record the late/second target as a standby instead of
 				// creating a second task.
 				if !parallel {
-					if existing, gerr := h.Queries.GetChatRoomMessageClaimByKey(ctx, claimKey); gerr == nil {
+					if existing, gerr := h.Queries.GetChatRoomMessageClaimByKey(ctx, claimKey); gerr == nil &&
+						uuidToString(existing.OwnerAgentID) != uuidToString(target.Member.AgentID) {
 						_, _, _ = h.Queries.CreateChatRoomTaskFallback(ctx, db.CreateChatRoomTaskFallbackParams{
 							ID:                dbid.NewV7(),
 							RoomID:            room.ID,
@@ -862,6 +896,13 @@ func (h *Handler) dispatchRoomMessageTargetsWithFallbacks(
 			meta["fallback_agent_ids"] = fallbackIDs
 			meta["fallback_agent_names"] = fallbackNames
 			meta["fallback_reason"] = fallbackReason
+		}
+		if handover != nil {
+			meta["fallback_from_task_id"] = handover.FromTaskID
+			meta["fallback_from_agent_id"] = handover.FromAgentID
+			meta["fallback_from_agent_name"] = handover.FromAgentName
+			meta["fallback_trigger_reason"] = handover.Reason
+			meta["fallback_standby_reason"] = handover.Reason
 		}
 		roomTask, terr := h.createAndEnqueueRoomRootTask(
 			ctx, room, target.Member.AgentID, target.Member.Role,
@@ -909,18 +950,35 @@ func (h *Handler) dispatchRoomMessageTargetsWithFallbacks(
 		}
 	}
 	// If the primary could not be dispatched at all (offline/no runtime) and a
-	// standby exists, hand the user's message to the standby immediately.
-	if len(created) == 0 && len(fallbacks) > 0 && triggerMsg.ID.Valid && len(targets) == 1 {
-		return h.dispatchRoomMessageTargetsWithFallbacks(ctx, room, triggerMsg, requestedBy,
-			fallbacks[:1], "mention_fallback", greeting, fallbacks[1:], "primary_dispatch_failed")
+	// standby exists, hand the user's message to the standby immediately while
+	// keeping audit metadata and a visible handover notice. If the standby
+	// fails too, return the primary failure together with the standby failure
+	// so the caller's notice preserves both targets.
+	if len(created) == 0 && len(fallbacks) > 0 && triggerMsg.ID.Valid && len(targets) == 1 && handover == nil {
+		primary := targets[0]
+		handed, handoverFailed := h.dispatchRoomMessageTargetsWithFallbacksInternal(
+			ctx, room, triggerMsg, requestedBy,
+			fallbacks[:1], "mention_fallback", greeting, fallbacks[1:], "primary_dispatch_failed",
+			&roomDispatchHandover{
+				FromAgentID:   uuidToString(primary.Member.AgentID),
+				FromAgentName: primary.Agent.Name,
+				FromTaskID:    "",
+				Reason:        "primary_dispatch_failed",
+			})
+		if len(handed) > 0 {
+			notice := fmt.Sprintf("%s 暂时未能完成，已由备选 %s 接手。", primary.Agent.Name, fallbacks[0].Agent.Name)
+			if len(failedTargets) > 0 && strings.Contains(failedTargets[0], "离线") {
+				notice = fmt.Sprintf("主对象 %s 当前离线，已由备选 %s 接手。", primary.Agent.Name, fallbacks[0].Agent.Name)
+			}
+			h.postRoomSystemMessage(ctx, room, notice)
+			h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
+				"room_id": uuidToString(room.ID),
+			})
+			return handed, nil
+		}
+		return nil, append(failedTargets, handoverFailed...)
 	}
-	if len(failedTargets) > 0 {
-		h.postRoomSystemMessage(ctx, room, fmt.Sprintf("这条消息暂时没能交给：%s。请稍后再试或 @ 其他成员。", strings.Join(failedTargets, "、")))
-		h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
-			"room_id": uuidToString(room.ID),
-		})
-	}
-	return created
+	return created, failedTargets
 }
 
 // roomMemberRuntime loads the runtime currently bound to a room member's

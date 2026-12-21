@@ -1734,11 +1734,14 @@ func (q *Queries) RevertTriggeredChatRoomTaskFallback(ctx context.Context, id pg
 	return err
 }
 
-func (q *Queries) CancelStandbyChatRoomTaskFallbacks(ctx context.Context, roomID, primaryTaskID pgtype.UUID) error {
+func (q *Queries) CancelStandbyChatRoomTaskFallbacks(ctx context.Context, roomID, primaryTaskID, triggerMessageID, primaryAgentID pgtype.UUID) error {
 	_, err := q.db.Exec(ctx, `
 		UPDATE chat_room_task_fallback
 		SET state = 'cancelled', updated_at = now()
-		WHERE room_id = $1 AND primary_room_task_id = $2 AND state = 'standby'`, roomID, primaryTaskID)
+		WHERE room_id = $1 AND state = 'standby'
+		  AND (primary_room_task_id = $2
+		       OR (primary_room_task_id IS NULL AND trigger_message_id = $3 AND primary_agent_id = $4))`,
+		roomID, primaryTaskID, triggerMessageID, primaryAgentID)
 	return err
 }
 

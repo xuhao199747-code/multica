@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -142,50 +143,75 @@ func (h *Handler) handleRoomTaskCompletionFallback(ctx context.Context, room db.
 			}
 		}
 	}
-	if cerr := h.Queries.CancelStandbyChatRoomTaskFallbacks(ctx, room.ID, rt.ID); cerr != nil {
+	if cerr := h.Queries.CancelStandbyChatRoomTaskFallbacks(ctx, room.ID, rt.ID, rt.TriggerMessageID, rt.OwnerAgentID); cerr != nil {
 		slog.Warn("chat room fallback: cancel standby after completion failed",
 			"room_id", uuidToString(room.ID), "primary_task_id", uuidToString(rt.ID), "error", cerr)
 	}
 }
 
-var roomHelpRequestCues = []string{
-	"求助", "需要帮忙", "帮我看", "帮我改", "来帮", "接手", "接一下", "支援", "顶一下",
-	"搞不定", "处理不了", "解决不了", "扛不住", "卡住了", "还是卡着", "忙不过来",
+var roomHelpRequestPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?:请|麻烦|拜托|求你)[^。！？!?\n]{0,12}(?:接手|帮忙|帮一下|帮我|帮看|帮帮忙看|支援|兜底|顶一下|处理一下|看一下|看下)`),
+	regexp.MustCompile(`(?:你|您)(?:来|先|快|快来|赶紧)?(?:接手|帮忙|帮一下|帮我|支援|兜底|顶一下|接一下|看一下)`),
+	regexp.MustCompile(`(?:让|叫|找)[^。！？!?\n]{0,8}(?:接手|帮忙|支援|兜底|顶一下)`),
+	regexp.MustCompile(`(?:需要|求)[^。！？!?\n]{0,12}(?:帮忙|支援|协助|接手|求助)`),
+	regexp.MustCompile(`(?:^|[，,。；;！!？?\s])(?:来|快来|过来)(?:帮|接手|支援|兜底)`),
+	regexp.MustCompile(`(?:帮帮我|帮帮忙|帮一下|救一下|顶一下|接手一下|接一下手|支援一下|兜底一下|搭把手)`),
+	regexp.MustCompile(`(?:谁来|谁能来|谁能|有没有人能|有人能|谁愿意)[^。！？!?\n]{0,8}(?:帮|接手|支援|兜底)`),
+	regexp.MustCompile(`(?:^|[，,。；;！!？?\s])(?:帮我|帮忙)(?:看|处理|改|修|查|一下)?`),
+}
+
+// roomReplyHasExplicitHelpRequest only accepts imperative/request phrasing.
+// Plain problem words (接手/卡住了/解决不了) appear in normal completion
+// reports and must not promote a standby on their own.
+func roomReplyHasExplicitHelpRequest(content string) bool {
+	text := strings.ToLower(content)
+	for _, re := range roomHelpRequestPatterns {
+		for _, loc := range re.FindAllStringIndex(text, -1) {
+			if roomReplyHelpMatchAllowed(text, loc[0]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// roomReplyHelpMatchAllowed rejects negated and past-tense/declarative uses
+// such as "不需要帮忙" or "我已经让某人接手了".
+func roomReplyHelpMatchAllowed(text string, start int) bool {
+	prefix := strings.TrimRight(text[:start], " \t\r\n，,。；;：:")
+	for _, marker := range []string{
+		"不", "没", "没有", "未", "无需", "不用", "不必", "不要", "并不", "并没有",
+	} {
+		if strings.HasSuffix(prefix, marker) {
+			return false
+		}
+	}
+	for _, marker := range []string{"已经", "已", "刚才", "刚刚", "之前"} {
+		if strings.HasSuffix(prefix, marker) {
+			return false
+		}
+	}
+	return true
 }
 
 func (h *Handler) roomReplyRequestsHelp(ctx context.Context, room db.ChatRoom, content string, standbys []db.ChatRoomTaskFallback) bool {
 	if strings.TrimSpace(content) == "" {
 		return false
 	}
-	members, err := h.Queries.ListChatRoomMembers(ctx, room.ID)
-	if err != nil {
-		return false
+	// A canonical mention link to a standby member is an explicit call for
+	// that member. Plain-text names and bare keywords are not enough: normal
+	// completion replies often mention a teammate's name or contain words like
+	// "接手" / "卡住了" / "解决不了".
+	linked := map[string]bool{}
+	for _, m := range chatRoomMentionLinkRe.FindAllStringSubmatch(content, -1) {
+		if len(m) >= 2 {
+			linked[strings.ToLower(m[1])] = true
+		}
 	}
-	infos := h.availableRoomMemberInfos(ctx, members)
-	mentioned := map[string]bool{}
-	for _, info := range matchRoomMentionsOrdered(content, infos) {
-		mentioned[strings.ToLower(uuidToString(info.Member.AgentID))] = true
-	}
-	lower := strings.ToLower(content)
 	for _, sb := range standbys {
-		key := strings.ToLower(uuidToString(sb.FallbackAgentID))
-		if mentioned[key] {
-			return true
-		}
-		if agent, aerr := h.Queries.GetAgent(ctx, sb.FallbackAgentID); aerr == nil {
-			for _, name := range roomMemberNameCandidates(agent) {
-				needle := strings.ToLower(strings.TrimSpace(name))
-				if needle != "" && strings.Contains(lower, needle) {
-					return true
-				}
-			}
-		}
-	}
-	normalized := normalizeRoomCueText(content)
-	for _, cue := range roomHelpRequestCues {
-		if strings.Contains(normalized, cue) {
+		if linked[strings.ToLower(uuidToString(sb.FallbackAgentID))] {
 			return true
 		}
 	}
-	return false
+	return roomReplyHasExplicitHelpRequest(content)
 }
