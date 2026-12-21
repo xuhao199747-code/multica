@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/multica-ai/multica/server/internal/testutil"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
@@ -300,8 +301,10 @@ func TestChatRoomDB_ReplyLaneOfflineTargetFailsVisibly(t *testing.T) {
 	setTestRuntimeStatus(t, runtimeID, "offline")
 
 	msg, tasks := sendRoomMessage(t, fx.RoomID, "@"+fx.Names[memberID]+" 你在吗")
-	if len(tasks) != 0 {
-		t.Fatalf("offline target created room tasks = %+v, want none", tasks)
+	for _, task := range tasks {
+		if task.State == "queued" || task.State == "running" {
+			t.Fatalf("offline target left an active room task = %+v, want failed/none", task)
+		}
 	}
 	rows := roomMessages(t, fx.RoomID)
 	var systemNotice string
@@ -362,6 +365,138 @@ func TestChatRoomDB_ReplyLaneStopCancels(t *testing.T) {
 	}
 	if notices == 0 {
 		t.Fatal("stop did not post its visible system notice")
+	}
+}
+
+// TestChatRoomDB_ReplyLaneLeaderMentionOfflineTargetFailsVisibly covers the
+// central enqueueRoomTask offline guard for the leader @member entry point:
+// the assignment task is not left queued, the assignment count rolls back, and
+// one visible system notice names the offline member.
+func TestChatRoomDB_ReplyLaneLeaderMentionOfflineTargetFailsVisibly(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	runtimeID := handlerTestRuntimeID(t)
+	setTestRuntimeMetadata(t, runtimeID, dawe100RoomReplyLaneMetadata)
+	fx := newChatRoomTestFixture(t, "", 2)
+	a1 := fx.Members[1]
+
+	_, tasks := sendRoomMessage(t, fx.RoomID, "处理一下")
+	if len(tasks) != 1 || tasks[0].OwnerAgentID != fx.LeadID {
+		t.Fatalf("setup leader fallback tasks = %+v, want leader %s", tasks, fx.LeadID)
+	}
+	leadClaim, _ := claimViaBatchHandlerOnLane(t, runtimeID, protocol.TaskLaneRoomReply)
+	if leadClaim == nil {
+		t.Fatal("leader reply task was not claimable on room_reply lane")
+	}
+	startRoomAgentTask(t, leadClaim.ID)
+	// The leader run is already started; now the shared runtime goes offline
+	// before its completion parses the @member and enqueues the assignment.
+	setTestRuntimeStatus(t, runtimeID, "offline")
+	completeRoomAgentTask(t, leadClaim.ID, "好的，@"+fx.Names[a1]+" 你来看下这个问题。", "")
+
+	var activeAssignments int
+	if err := testPool.QueryRow(ctx, `
+		SELECT count(*) FROM chat_room_task
+		WHERE room_id = $1 AND kind = 'assignment' AND state IN ('queued','running')`,
+		fx.RoomID).Scan(&activeAssignments); err != nil {
+		t.Fatalf("count active assignments: %v", err)
+	}
+	if activeAssignments != 0 {
+		t.Fatalf("offline leader @member left %d active assignment tasks, want 0", activeAssignments)
+	}
+	root := roomTaskByID(t, leadClaim.ChatRoom.RoomTaskID)
+	if root.AssignmentCount != 0 {
+		t.Fatalf("assignment_count after offline leader @mention = %d, want 0", root.AssignmentCount)
+	}
+	var notices int
+	if err := testPool.QueryRow(ctx, `
+		SELECT count(*) FROM chat_room_message
+		WHERE room_id = $1 AND sender_type = 'system' AND content LIKE '%没能交给%'`,
+		fx.RoomID).Scan(&notices); err != nil {
+		t.Fatalf("count leader @mention failure notices: %v", err)
+	}
+	if notices == 0 {
+		t.Fatal("offline leader @mention did not post a visible failure notice")
+	}
+	var notice string
+	if err := testPool.QueryRow(ctx, `
+		SELECT content FROM chat_room_message
+		WHERE room_id = $1 AND sender_type = 'system' AND content LIKE '%没能交给%'
+		ORDER BY sequence DESC LIMIT 1`, fx.RoomID).Scan(&notice); err != nil {
+		t.Fatalf("load leader @mention failure notice: %v", err)
+	}
+	if !strings.Contains(notice, fx.Names[a1]) || !strings.Contains(notice, "离线") {
+		t.Fatalf("leader @mention failure notice %q missing member/offline label", notice)
+	}
+}
+
+// TestChatRoomDB_ReplyLaneQueuedTaskGoesOfflineFailsViaSweeper covers the
+// enqueue-then-offline case: a queued room_reply task whose runtime goes
+// offline is failed with a visible notice after the short grace, cancelling
+// its backing queued agent task instead of showing typing until 15m.
+func TestChatRoomDB_ReplyLaneQueuedTaskGoesOfflineFailsViaSweeper(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	runtimeID := handlerTestRuntimeID(t)
+	setTestRuntimeMetadata(t, runtimeID, dawe100RoomReplyLaneMetadata)
+	fx := newChatRoomTestFixture(t, "", 2)
+	memberID := fx.Members[1]
+
+	_, tasks := sendRoomMessage(t, fx.RoomID, "@"+fx.Names[memberID]+" 稍后回复")
+	if len(tasks) != 1 {
+		t.Fatalf("room tasks = %+v, want 1", tasks)
+	}
+	roomTask := roomTaskByID(t, tasks[0].ID)
+	agentTaskID := uuidToString(roomTask.AgentTaskID)
+
+	// Runtime goes offline after enqueue; backdate runtime liveness and the
+	// room task past the offline queued grace so the sweeper picks it up now.
+	var prevStatus string
+	var prevLastSeen, prevUpdated *time.Time
+	if err := testPool.QueryRow(ctx, `
+		SELECT status, last_seen_at, updated_at FROM agent_runtime WHERE id = $1`, runtimeID).
+		Scan(&prevStatus, &prevLastSeen, &prevUpdated); err != nil {
+		t.Fatalf("read runtime before offline sweep: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(ctx, `
+			UPDATE agent_runtime SET status = $2, last_seen_at = $3, updated_at = $4 WHERE id = $1`,
+			runtimeID, prevStatus, prevLastSeen, prevUpdated)
+	})
+	past := time.Now().Add(-(ChatRoomReplyOfflineQueuedGrace + time.Minute))
+	if _, err := testPool.Exec(ctx, `
+		UPDATE agent_runtime SET status = 'offline', last_seen_at = $2, updated_at = $2 WHERE id = $1`,
+		runtimeID, past); err != nil {
+		t.Fatalf("mark runtime offline: %v", err)
+	}
+	if _, err := testPool.Exec(ctx, `UPDATE chat_room_task SET updated_at = $2 WHERE id = $1`, roomTask.ID, past); err != nil {
+		t.Fatalf("backdate room task: %v", err)
+	}
+
+	changed := testHandler.SweepStaleChatRoomTasksWithTimeouts(ctx,
+		DefaultChatRoomTaskTimeout, DefaultChatRoomInternalTaskTimeout, 100)
+	if changed < 1 {
+		t.Fatalf("offline queued room reply sweep changed = %d, want >= 1", changed)
+	}
+	if got := roomTaskByID(t, tasks[0].ID).State; got != "failed" {
+		t.Fatalf("offline queued room task state = %q, want failed", got)
+	}
+	var agentStatus string
+	if err := testPool.QueryRow(ctx, `SELECT status FROM agent_task_queue WHERE id = $1`, agentTaskID).Scan(&agentStatus); err != nil {
+		t.Fatalf("read offline queued agent task: %v", err)
+	}
+	if agentStatus != "cancelled" {
+		t.Fatalf("offline queued agent task status = %q, want cancelled", agentStatus)
+	}
+	var notice string
+	if err := testPool.QueryRow(ctx, `
+		SELECT content FROM chat_room_message
+		WHERE room_id = $1 AND sender_type = 'system' AND content LIKE '%不在线%'
+		ORDER BY sequence DESC LIMIT 1`, fx.RoomID).Scan(&notice); err != nil {
+		t.Fatalf("load offline queued failure notice: %v", err)
+	}
+	if !strings.Contains(notice, fx.Names[memberID]) || !strings.Contains(notice, "还没送出") {
+		t.Fatalf("offline queued failure notice %q missing member/not-sent copy", notice)
 	}
 }
 

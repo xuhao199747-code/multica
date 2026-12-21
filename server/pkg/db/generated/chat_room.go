@@ -1815,3 +1815,34 @@ func (q *Queries) ReassignStandbyChatRoomTaskFallbacks(ctx context.Context, room
 		roomID, oldPrimaryTaskID, newPrimaryTaskID, newPrimaryAgentID, promotedAgentID, reason)
 	return err
 }
+
+// ListOfflineQueuedRoomReplyTasks returns queued room_reply-lane room tasks
+// whose target runtime has been offline past offlineBefore and whose backing
+// agent task is still queued (never claimed). DAWE-100 uses it so a reply
+// enqueued while the runtime was online then goes offline fails visibly within
+// a short grace instead of showing an endless typing row until the 15m stale
+// sweeper.
+func (q *Queries) ListOfflineQueuedRoomReplyTasks(ctx context.Context, offlineBefore time.Time, limit int) ([]ChatRoomTask, error) {
+	rows, err := q.db.Query(ctx, `
+		SELECT `+chatRoomTaskColumns+` FROM chat_room_task
+		WHERE state = 'queued'
+		  AND updated_at < $1
+		  AND EXISTS (
+		    SELECT 1 FROM agent_task_queue q
+		    WHERE q.id = chat_room_task.agent_task_id
+		      AND q.status = 'queued'
+		      AND q.lane = 'room_reply'
+		  )
+		  AND EXISTS (
+		    SELECT 1 FROM agent a
+		    JOIN agent_runtime r ON r.id = a.runtime_id
+		    WHERE a.id = chat_room_task.owner_agent_id
+		      AND r.status <> 'online'
+		      AND COALESCE(r.last_seen_at, r.updated_at) < $1
+		  )
+		ORDER BY updated_at ASC LIMIT $2`, offlineBefore, limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanChatRoomTasks(rows)
+}

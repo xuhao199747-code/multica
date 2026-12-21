@@ -41,7 +41,12 @@ const (
 	DefaultChatRoomInternalQueueTimeout = 60 * time.Second
 	chatRoomInternalQueueTimeoutEnv     = "MULTICA_CHAT_ROOM_INTERNAL_QUEUE_TIMEOUT"
 	chatRoomTaskIdleWarningLeadEnv      = "MULTICA_CHAT_ROOM_TASK_IDLE_WARNING"
-	chatRoomSweepBatchSize              = 100
+	// ChatRoomReplyOfflineQueuedGrace bounds how long a queued room_reply task
+	// may wait after its target runtime goes offline before the sweeper fails
+	// it with a visible notice. The sweeper runs every ~30s, so the effective
+	// recovery window is grace + one sweep tick.
+	ChatRoomReplyOfflineQueuedGrace = 30 * time.Second
+	chatRoomSweepBatchSize          = 100
 )
 
 func chatRoomInternalQueueTimeout() time.Duration {
@@ -113,6 +118,75 @@ func (h *Handler) SweepStaleChatRoomTasks(ctx context.Context, timeout time.Dura
 	return h.SweepStaleChatRoomTasksWithTimeouts(ctx, timeout, DefaultChatRoomInternalTaskTimeout, limit)
 }
 
+// sweepOfflineQueuedRoomReplyTasks fails queued room_reply tasks (backing agent
+// task still queued) whose target runtime has been offline past the short
+// grace, cancels the backing agent task, and posts a visible system notice so
+// the UI stops showing "正在输入…" for a reply that cannot start.
+func (h *Handler) sweepOfflineQueuedRoomReplyTasks(ctx context.Context, now time.Time, limit int) int {
+	offlineBefore := now.Add(-ChatRoomReplyOfflineQueuedGrace)
+	tasks, err := h.Queries.ListOfflineQueuedRoomReplyTasks(ctx, offlineBefore, limit)
+	if err != nil {
+		slog.Warn("chat room sweeper: list offline queued room replies failed", "error", err)
+		return 0
+	}
+	changed := 0
+	for _, rt := range tasks {
+		if ctx.Err() != nil {
+			break
+		}
+		room, err := h.Queries.GetChatRoom(ctx, rt.RoomID)
+		if err != nil {
+			slog.Warn("chat room sweeper: load room failed",
+				"room_id", uuidToString(rt.RoomID), "room_task_id", uuidToString(rt.ID), "error", err)
+			continue
+		}
+		cancelMessage := "目标成员当前离线，这条消息还没有送出。"
+		if rt.AgentTaskID.Valid {
+			if _, cerr := h.TaskService.CancelTaskWithReason(ctx, rt.AgentTaskID, cancelMessage, "runtime_offline"); cerr != nil && !errors.Is(cerr, pgx.ErrNoRows) {
+				slog.Warn("chat room sweeper: cancel offline queued agent task failed",
+					"room_id", uuidToString(rt.RoomID),
+					"room_task_id", uuidToString(rt.ID),
+					"agent_task_id", uuidToString(rt.AgentTaskID),
+					"error", cerr)
+			}
+		}
+		updated, ok, uerr := h.Queries.FailStaleChatRoomTask(ctx, rt.ID, offlineBefore)
+		if uerr != nil {
+			slog.Warn("chat room sweeper: fail offline queued room task failed",
+				"room_id", uuidToString(rt.RoomID), "room_task_id", uuidToString(rt.ID), "error", uerr)
+			continue
+		}
+		if !ok {
+			continue
+		}
+		changed++
+		slog.Info("chat room sweeper: failed offline queued room reply",
+			"room_id", uuidToString(rt.RoomID),
+			"room_task_id", uuidToString(updated.ID),
+			"kind", updated.Kind,
+			"age", time.Since(updated.UpdatedAt.Time).Round(time.Second),
+		)
+		if h.fallbackReminderTask(ctx, room, updated) {
+			continue
+		}
+		// DAWE-108: an offline primary with a conditional standby hands the
+		// same message to that standby before showing a dead-end notice.
+		if len(h.triggerRoomTaskFallbacks(ctx, room, updated, "runtime_offline")) > 0 {
+			continue
+		}
+		agentName := "该成员"
+		if agent, aerr := h.Queries.GetAgent(ctx, updated.OwnerAgentID); aerr == nil && agent.Name != "" {
+			agentName = agent.Name
+		}
+		h.postRoomSystemMessage(ctx, room, fmt.Sprintf(
+			"%s 当前不在线，这条消息还没送出；请等对方上线后再发消息。", agentName))
+		h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
+			"room_id": uuidToString(room.ID),
+		})
+	}
+	return changed
+}
+
 // SweepStaleChatRoomTasksWithTimeouts is SweepStaleChatRoomTasks with separate
 // visible/internal task cutoffs, allowing tests and deployments to tune the
 // short hidden-maintenance timeout independently.
@@ -153,6 +227,9 @@ func (h *Handler) SweepStaleChatRoomTasksWithTimeouts(ctx context.Context, timeo
 	// Legacy hidden route rows (pre-DAWE-99) use the same internal cutoff and
 	// are retired silently; new routing never creates them.
 	routeBefore := internalBefore
+	// DAWE-100: fail queued room_reply tasks whose target runtime has gone
+	// offline, with a short grace, before the 15m visible-task timeout.
+	changed += h.sweepOfflineQueuedRoomReplyTasks(ctx, now, limit)
 	// Visible tasks are listed once they enter the warning window, then either
 	// warned or failed depending on their real last-activity age. A task that
 	// keeps producing progress never crosses the final cutoff.

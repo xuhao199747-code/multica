@@ -17,7 +17,6 @@ import (
 	"github.com/multica-ai/multica/server/internal/service"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/dbid"
-	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
 // DAWE-91 / DAWE-99 room routing. Deterministic rules resolve explicit
@@ -798,16 +797,6 @@ func (h *Handler) dispatchRoomMessageTargetsWithFallbacks(
 	var failedTargets []string
 	var primaryTaskID pgtype.UUID
 	for _, target := range targets {
-		// DAWE-100: an online runtime that advertises the reserved room_reply
-		// lane gets a real-time reply lane. If that runtime is offline, fail
-		// visibly instead of leaving a queued "typing" row that never starts.
-		// Legacy runtimes (no lane capability) keep the old queue + wait-reason
-		// UI path unchanged.
-		if runtime, rerr := h.roomMemberRuntime(ctx, target.Member.AgentID); rerr == nil &&
-			service.RuntimeSupportsChatRoomReplyLane(runtime.Metadata) && runtime.Status != "online" {
-			failedTargets = append(failedTargets, fmt.Sprintf("%s（离线）", target.Agent.Name))
-			continue
-		}
 		var claim db.ChatRoomMessageClaim
 		hasClaim := false
 		claimKey := roomMessageClaimKey(room.ID, triggerMsg.ID, target.Member.AgentID, parallel)
@@ -876,7 +865,7 @@ func (h *Handler) dispatchRoomMessageTargetsWithFallbacks(
 				"room_id", uuidToString(room.ID),
 				"agent_id", uuidToString(target.Member.AgentID),
 				"mode", mode, "error", terr)
-			failedTargets = append(failedTargets, target.Agent.Name)
+			failedTargets = append(failedTargets, roomEnqueueFailureLabel(target.Agent.Name, terr))
 			continue
 		}
 		if hasClaim {
@@ -914,12 +903,7 @@ func (h *Handler) dispatchRoomMessageTargetsWithFallbacks(
 		return h.dispatchRoomMessageTargetsWithFallbacks(ctx, room, triggerMsg, requestedBy,
 			fallbacks[:1], "mention_fallback", greeting, fallbacks[1:], "primary_dispatch_failed")
 	}
-	if len(failedTargets) > 0 {
-		h.postRoomSystemMessage(ctx, room, fmt.Sprintf("这条消息暂时没能交给：%s。请稍后再试或 @ 其他成员。", strings.Join(failedTargets, "、")))
-		h.publishChatRoom(protocol.EventChatRoomListChanged, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
-			"room_id": uuidToString(room.ID),
-		})
-	}
+	h.postRoomEnqueueFailures(ctx, room, failedTargets)
 	return created
 }
 
@@ -1197,6 +1181,7 @@ func (h *Handler) chatRoomDispatchLeaderMentions(ctx context.Context, room db.Ch
 	if !triggerMsgID.Valid {
 		triggerMsgID = resultMsg.ID
 	}
+	var failedTargets []string
 	for _, target := range mentioned {
 		if strings.EqualFold(uuidToString(target.Member.AgentID), uuidToString(room.LeadAgentID)) {
 			continue
@@ -1279,6 +1264,7 @@ func (h *Handler) chatRoomDispatchLeaderMentions(ctx context.Context, room db.Ch
 			slog.Warn("chat room leader mention: enqueue task failed", "room_id", uuidToString(room.ID), "error", err)
 			_, _ = h.Queries.UpdateChatRoomTaskState(ctx, rt.ID, "failed", pgtype.UUID{}, pgtype.UUID{})
 			rollbackAssignment("enqueue_task")
+			failedTargets = append(failedTargets, roomEnqueueFailureLabel(target.Agent.Name, err))
 			continue
 		}
 		existingTasks = append([]db.ChatRoomTask{rt}, existingTasks...)
@@ -1287,6 +1273,7 @@ func (h *Handler) chatRoomDispatchLeaderMentions(ctx context.Context, room db.Ch
 			"leader_task_id", uuidToString(leaderTask.ID),
 			"target_agent_id", uuidToString(target.Member.AgentID))
 	}
+	h.postRoomEnqueueFailures(ctx, room, failedTargets)
 }
 
 // utilDecodeEscapedAgentOutput mirrors util.DecodeEscapedAgentOutput without
