@@ -508,6 +508,30 @@ func TestSessionContinuityNoticeLivesOutsideBrief(t *testing.T) {
 		t.Errorf("transcript variant must state the real loss:\n%s", SessionContinuityNoticeChatTranscript)
 	}
 
+	// Group-chat room variant: room context survives in the turn itself and
+	// earlier room history is read with `multica room history` — never the 1:1
+	// `multica chat history` command or issue comments.
+	for _, want := range []string{
+		"## Session Continuity Notice",
+		"rolling summary",
+		"recent room messages",
+		"multica room history",
+		"your own working memory",
+	} {
+		if !strings.Contains(SessionContinuityNoticeChatRoom, want) {
+			t.Errorf("chat room variant missing %q:\n%s", want, SessionContinuityNoticeChatRoom)
+		}
+	}
+	if strings.Contains(SessionContinuityNoticeChatRoom, "multica chat history") {
+		t.Errorf("chat room variant must not point at 1:1 chat history:\n%s", SessionContinuityNoticeChatRoom)
+	}
+	if strings.Contains(SessionContinuityNoticeChatRoom, "comment") {
+		t.Errorf("chat room variant must not reference issue comments:\n%s", SessionContinuityNoticeChatRoom)
+	}
+	if strings.Contains(SessionContinuityNoticeChatRoom, "tell the user") {
+		t.Errorf("chat room variant must not script an apology:\n%s", SessionContinuityNoticeChatRoom)
+	}
+
 	lost := TaskContextForEnv{
 		IssueID:                       "11111111-2222-3333-4444-555555555555",
 		TriggerCommentID:              "trigger-1",

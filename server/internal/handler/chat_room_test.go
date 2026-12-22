@@ -105,6 +105,45 @@ func TestChatRoomMessageResponseCarriesMetadata(t *testing.T) {
 	}
 }
 
+func TestLegacyChatRoomPromptBansLocalHistoryScanOnContinuityNotice(t *testing.T) {
+	room := db.ChatRoom{Title: "交付小队", Instructions: "回答简洁", CreatorID: parseUUID(testUserID), LeadAgentID: parseUUID(testUserID)}
+	ctxRoom := &ChatRoomRunContext{
+		RoomID:    "room-1",
+		AgentName: "山本",
+		Title:     "交付小队",
+		Role:      "leader",
+		IsLeader:  true,
+		Members: []ChatRoomMemberView{
+			{AgentID: "lead-1", Name: "山本", Role: "leader"},
+			{AgentID: "a1", Name: "成员甲", Role: "member"},
+		},
+		Summary: "较早的群聊摘要",
+		Messages: []ChatRoomMessageView{
+			{Sequence: 1, SenderType: "member", Content: "你们好"},
+		},
+	}
+	rt := db.ChatRoomTask{Instruction: "你们好"}
+	out := buildLegacyChatRoomPrompt(room, ctxRoom, rt)
+	for _, want := range []string{
+		"滚动摘要",
+		"最近群消息",
+		"附件",
+		"当前代码",
+		"multica chat history",
+		"Session Continuity Notice",
+		"不要扫描本地 session",
+		"~/.codex",
+		"~/.multica",
+		"sqlite",
+		"不要停下恢复历史",
+		"直接按当前消息和当前代码推进",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("legacy room prompt missing continuity rule %q\n--- output ---\n%s", want, out)
+		}
+	}
+}
+
 func TestLegacyChatRoomPromptBindsEachMembersOwnIdentity(t *testing.T) {
 	room := db.ChatRoom{Title: "老六", Instructions: "回答简洁", CreatorID: parseUUID(testUserID), LeadAgentID: parseUUID(testUserID)}
 	members := []ChatRoomMemberView{

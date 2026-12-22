@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -16,6 +17,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/integrations/channel"
 	"github.com/multica-ai/multica/server/internal/integrations/slack"
 	"github.com/multica-ai/multica/server/internal/logger"
+	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/protocol"
@@ -65,6 +67,17 @@ type ChatChannelHistoryResponse struct {
 func (h *Handler) GetChatChannelHistory(w http.ResponseWriter, r *http.Request) {
 	scope, ok := h.chatHistorySession(w, r)
 	if !ok {
+		return
+	}
+	if scope.roomID.Valid {
+		page, err := h.chatRoomHistory(r, scope)
+		if err != nil {
+			slog.Error("chat room history read failed", append(logger.RequestAttrs(r),
+				"error", err, "room_id", uuidToString(scope.roomID))...)
+			writeError(w, http.StatusInternalServerError, "failed to read room history")
+			return
+		}
+		h.respondChatHistory(w, r, scope.sessionID, page, nil)
 		return
 	}
 	var page channel.HistoryPage
@@ -203,6 +216,89 @@ func transcriptAuthor(role channel.HistoryRole) string {
 	return "User"
 }
 
+// chatRoomHistory reads a group-chat room's own message log as the same
+// channel.HistoryPage shape `multica chat history` returns for a chat session.
+// Legacy runtimes receive `chat_session_id = room_id` on the claim while the
+// stored task has no chat_session_id, so their continuity notice points at
+// `multica chat history`; serving the room's messages here makes that command
+// return a real history instead of "this task is not a chat task". Messages are
+// oldest-first and paged by room sequence (`?limit` + `?before=<sequence>`).
+func (h *Handler) chatRoomHistory(r *http.Request, scope chatHistoryScope) (channel.HistoryPage, error) {
+	limit := clampTranscriptLimit(parseHistoryLimit(r.URL.Query().Get("limit")))
+	beforeSequence := parseRoomHistoryCursor(r.URL.Query().Get("before"))
+	var messages []db.ChatRoomMessage
+	var err error
+	if beforeSequence > 0 {
+		messages, err = h.Queries.ListChatRoomMessagesBefore(r.Context(), scope.roomID, beforeSequence, limit)
+	} else {
+		messages, err = h.Queries.ListChatRoomMessagesRecent(r.Context(), scope.roomID, limit)
+	}
+	if err != nil {
+		return channel.HistoryPage{}, err
+	}
+	room, err := h.Queries.GetChatRoom(r.Context(), scope.roomID)
+	if err != nil {
+		return channel.HistoryPage{}, err
+	}
+	out := make([]channel.HistoryMessage, 0, len(messages))
+	for _, m := range messages {
+		out = append(out, roomHistoryMessage(r.Context(), h, m))
+	}
+	page := channel.HistoryPage{
+		ChannelID:   uuidToString(room.ID),
+		ChannelName: room.Title,
+		ChannelType: "room",
+		Messages:    out,
+	}
+	if len(messages) == limit && len(out) > 0 {
+		page.NextCursor = strconv.FormatInt(messages[0].Sequence, 10)
+	}
+	return page, nil
+}
+
+// parseRoomHistoryCursor decodes the opaque ?before cursor for room history. A
+// missing or malformed cursor returns 0, which starts at the most recent page.
+func parseRoomHistoryCursor(before string) int64 {
+	seq, err := strconv.ParseInt(strings.TrimSpace(before), 10, 64)
+	if err != nil || seq <= 0 {
+		return 0
+	}
+	return seq
+}
+
+// roomHistoryMessage maps a chat_room_message row onto the unified channel
+// history vocabulary so the old daemon sees the same shape as a chat transcript.
+func roomHistoryMessage(ctx context.Context, h *Handler, m db.ChatRoomMessage) channel.HistoryMessage {
+	role := channel.HistoryRoleUser
+	author := "User"
+	switch m.SenderType {
+	case "agent":
+		role = channel.HistoryRoleAssistant
+		author = "Bot"
+		if m.SenderID.Valid {
+			if agent, err := h.Queries.GetAgent(ctx, m.SenderID); err == nil && strings.TrimSpace(agent.Name) != "" {
+				author = agent.Name
+			}
+		}
+	case "system":
+		author = "System"
+	case "member":
+		if m.SenderID.Valid {
+			if user, err := h.Queries.GetUser(ctx, m.SenderID); err == nil && strings.TrimSpace(user.Name) != "" {
+				author = user.Name
+			}
+		}
+	}
+	return channel.HistoryMessage{
+		ID:       uuidToString(m.ID),
+		Author:   author,
+		AuthorID: uuidToString(m.SenderID),
+		Role:     role,
+		Text:     m.Content,
+		TS:       m.CreatedAt.Time.UTC().Format(time.RFC3339Nano),
+	}
+}
+
 // GetChatThread serves `multica chat thread [id]` — one thread's messages. With
 // ?id it reads that specific thread; without, the thread the session is in. The
 // channel stays server-pinned to the session, so the id is only a within-channel
@@ -210,6 +306,10 @@ func transcriptAuthor(role channel.HistoryRole) string {
 func (h *Handler) GetChatThread(w http.ResponseWriter, r *http.Request) {
 	scope, ok := h.chatHistorySession(w, r)
 	if !ok {
+		return
+	}
+	if scope.roomID.Valid {
+		writeError(w, http.StatusBadRequest, "group chat rooms do not have chat threads; use `multica chat history` or `multica room history`")
 		return
 	}
 	if h.SlackHistory == nil {
@@ -233,6 +333,7 @@ func (h *Handler) GetChatThread(w http.ResponseWriter, r *http.Request) {
 // from a middleware two layers away.
 type chatHistoryScope struct {
 	sessionID       pgtype.UUID
+	roomID          pgtype.UUID // set instead of sessionID for legacy group-chat room tasks
 	contextRevision pgtype.Int8
 	historyStart    string
 	historyEnd      string
@@ -271,8 +372,7 @@ func (h *Handler) chatHistorySession(w http.ResponseWriter, r *http.Request) (ch
 		return chatHistoryScope{}, false
 	}
 	if !task.ChatSessionID.Valid {
-		writeError(w, http.StatusBadRequest, "this task is not a chat task")
-		return chatHistoryScope{}, false
+		return h.chatRoomHistoryScope(w, r, task)
 	}
 	// Defense in depth: load the session and confirm it lives in the token's
 	// stamped workspace. The token→task binding already guarantees the agent can
@@ -300,6 +400,88 @@ func (h *Handler) chatHistorySession(w http.ResponseWriter, r *http.Request) (ch
 		scope.boundaryPending = generation.HistoryBoundaryPending
 	}
 	return scope, true
+}
+
+// chatRoomHistoryScope authorizes a group-chat room task that has no
+// chat_session_id (the legacy runtime compatibility path). The task's own
+// room_task link, or the server-stamped chat_room_id in its context, selects
+// the room; the request cannot name a room, and membership is verified so a
+// stale context value can never read another room.
+func (h *Handler) chatRoomHistoryScope(w http.ResponseWriter, r *http.Request, task db.AgentTaskQueue) (chatHistoryScope, bool) {
+	ctx := r.Context()
+	roomID, ok := h.chatHistoryRoomIDForTask(w, r, task)
+	if !ok {
+		return chatHistoryScope{}, false
+	}
+	room, err := h.Queries.GetChatRoom(ctx, roomID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "chat room not found")
+		return chatHistoryScope{}, false
+	}
+	if ws := ctxWorkspaceID(ctx); ws != "" && uuidToString(room.WorkspaceID) != ws {
+		writeError(w, http.StatusForbidden, "chat room does not belong to this workspace")
+		return chatHistoryScope{}, false
+	}
+	if _, err := h.Queries.GetChatRoomMember(ctx, room.ID, task.AgentID); err != nil {
+		writeError(w, http.StatusForbidden, "not a member of this chat room")
+		return chatHistoryScope{}, false
+	}
+	return chatHistoryScope{roomID: room.ID}, true
+}
+
+// chatHistoryRoomIDForTask resolves which room belongs to this agent task. The
+// room_task row is authoritative; a task with no such row may still carry the
+// server-stamped chat_room_id context field. Internal maintenance tasks are
+// rejected like any other non-chat task.
+func (h *Handler) chatHistoryRoomIDForTask(w http.ResponseWriter, r *http.Request, task db.AgentTaskQueue) (pgtype.UUID, bool) {
+	roomTask, err := h.Queries.GetChatRoomTaskByAgentTaskID(r.Context(), task.ID)
+	switch {
+	case err == nil:
+		if service.IsInternalChatRoomKind(roomTask.Kind) {
+			writeError(w, http.StatusBadRequest, "this task is not a chat task")
+			return pgtype.UUID{}, false
+		}
+		return roomTask.RoomID, true
+	case errors.Is(err, pgx.ErrNoRows):
+		roomID, internal := chatRoomIDFromTaskContext(task.Context)
+		if internal {
+			writeError(w, http.StatusBadRequest, "this task is not a chat task")
+			return pgtype.UUID{}, false
+		}
+		if roomID.Valid {
+			return roomID, true
+		}
+		writeError(w, http.StatusBadRequest, "this task is not a chat task")
+		return pgtype.UUID{}, false
+	default:
+		slog.Error("chat history: load room task failed", append(logger.RequestAttrs(r), "error", err)...)
+		writeError(w, http.StatusInternalServerError, "failed to resolve task room")
+		return pgtype.UUID{}, false
+	}
+}
+
+// chatRoomIDFromTaskContext parses chat_room_id (and the internal marker) out
+// of agent_task_queue.context. The bool reports whether the task is an internal
+// room maintenance task, which chat history must not expose.
+func chatRoomIDFromTaskContext(raw []byte) (pgtype.UUID, bool) {
+	if len(raw) == 0 {
+		return pgtype.UUID{}, false
+	}
+	var ctx struct {
+		ChatRoomID   string `json:"chat_room_id"`
+		InternalKind string `json:"internal_kind"`
+	}
+	if err := json.Unmarshal(raw, &ctx); err != nil {
+		return pgtype.UUID{}, false
+	}
+	if strings.TrimSpace(ctx.InternalKind) != "" {
+		return pgtype.UUID{}, true
+	}
+	id, err := util.ParseUUID(strings.TrimSpace(ctx.ChatRoomID))
+	if err != nil {
+		return pgtype.UUID{}, false
+	}
+	return id, false
 }
 
 // respondChatHistory writes the shared response: a note (200) when the session

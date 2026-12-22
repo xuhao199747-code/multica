@@ -17,6 +17,9 @@ import (
 // chat — an issue's comments, a Slack channel's history, and a web chat's /
 // Feishu's / WeCom's / DingTalk's chat_message transcript all are (MUL-5722).
 func sessionContinuityNoticeFor(task Task) string {
+	if task.ChatRoom != nil {
+		return execenv.SessionContinuityNoticeChatRoom
+	}
 	if task.ChatSessionID == "" {
 		return execenv.SessionContinuityNoticeIssue
 	}

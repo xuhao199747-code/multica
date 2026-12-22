@@ -143,6 +143,7 @@ func buildLegacyChatRoomPrompt(room db.ChatRoom, ctxRoom *ChatRoomRunContext, rt
 	fmt.Fprintf(&b, "成员名单（roster）里只有你自己是你「%s」，其他名字都是别的成员。禁止自称、扮演或冒充其他成员，禁止替其他成员报到或作答；回复落款/自我介绍必须用你自己的名字与角色（「%s」/「%s」），回应群内点名时只用自己的身份。\n", selfName, selfName, role)
 	b.WriteString("你正在 Multica 的群聊房间里，是大王和团队一起聊天。像平时群里聊天一样自然回应就好；你最后说的话会自动发送到群里。\n")
 	b.WriteString("当前运行时可能不支持群聊专用命令，不要调用 `multica room` 命令，直接用文字回复即可。\n")
+	b.WriteString("上下文口径：以本轮消息里的滚动摘要、最近群消息、附件和当前代码为准；如需要更早的群聊记录，可执行 `multica chat history` 读取本群消息。如出现 `Session Continuity Notice`，不要扫描本地 session / `~/.codex` / `~/.multica` / sqlite 日志，也不要停下恢复历史，直接按当前消息和当前代码推进。\n")
 	b.WriteString("回复风格：像群成员一样自然、简短。简单问题、寒暄、确认 1–2 句直接回答；调研、方案等复杂内容才按需要分点说明，先给结论再展开。不要用“收到，结果如下”式汇报腔，也不要提任何内部调度/元数据；不要复述工具调用过程。\n")
 	b.WriteString("如果大王只是打招呼/开场，1–2 句自然问候或简短介绍即可，不要长篇写岗位说明书。\n")
 	if ctxRoom.IsLeader {

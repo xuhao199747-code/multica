@@ -1013,6 +1013,15 @@ func TestSessionContinuityNoticeMatchesSurface(t *testing.T) {
 			tellUser:     false,
 			wantMentions: "multica chat history",
 		},
+		{
+			// Group-chat room tasks carry their rolling summary and recent
+			// room messages in the turn itself; earlier records are read with
+			// `multica room history`, never the 1:1 `multica chat history`.
+			name:         "group chat room rebuilds from room context",
+			task:         Task{ChatRoom: &ChatRoomRunContextData{}},
+			tellUser:     false,
+			wantMentions: "multica room history",
+		},
 	}
 
 	for _, tc := range cases {
@@ -1047,6 +1056,43 @@ func TestSessionContinuityNoticeMatchesSurface(t *testing.T) {
 	}, promptOpts{})
 	if !strings.Contains(lost, "Session Continuity Notice") {
 		t.Errorf("continuity notice missing when the resume was unavailable:\n%s", lost)
+	}
+}
+
+// TestSessionContinuityNoticeChatRoomUsesRoomContext locks the group-chat room
+// notice: a room task already has the rolling summary and recent room messages
+// in front of it, and earlier room history comes from `multica room history`.
+// It must not point at the 1:1 transcript command or issue comments.
+func TestSessionContinuityNoticeChatRoomUsesRoomContext(t *testing.T) {
+	t.Parallel()
+	notice := sessionContinuityNoticeFor(Task{ChatRoom: &ChatRoomRunContextData{}})
+	if !strings.Contains(notice, "## Session Continuity Notice") {
+		t.Errorf("room notice missing heading:\n%s", notice)
+	}
+	for _, want := range []string{
+		"group chat context is not lost",
+		"rolling summary",
+		"recent room messages",
+		"multica room history",
+		"your own working memory",
+	} {
+		if !strings.Contains(notice, want) {
+			t.Errorf("room notice missing %q:\n%s", want, notice)
+		}
+	}
+	for _, forbidden := range []string{
+		"multica chat history",
+		"issue comment",
+		"comment history",
+		"tell the user up front",
+	} {
+		if strings.Contains(notice, forbidden) {
+			t.Errorf("room notice must not contain %q:\n%s", forbidden, notice)
+		}
+	}
+	// A room task with a stale ChatSessionID still takes the room branch.
+	if got := sessionContinuityNoticeFor(Task{ChatSessionID: "chat-1", ChatRoom: &ChatRoomRunContextData{}}); got != notice {
+		t.Errorf("ChatRoom branch must win over ChatSessionID:\n%s", got)
 	}
 }
 
