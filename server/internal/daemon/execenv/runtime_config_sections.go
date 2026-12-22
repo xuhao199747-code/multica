@@ -721,6 +721,14 @@ const SessionContinuityNoticeChannelHistory = "## Session Continuity Notice\n\n"
 const SessionContinuityNoticeChatTranscript = "## Session Continuity Notice\n\n" +
 	"This run was meant to continue an earlier conversation, but that provider session could not be restored, and this run does not continue it. The conversation itself is unaffected — Multica stored it, and you can read it back with `multica chat history` before acting; treat what you find there as the authoritative version. What is gone is your own working memory from the turns that did not come back: what you already tried, what you ruled out, and how far you had got. Re-derive what you need instead of assuming it. Do not open your reply by announcing this — raise it only where it actually matters.\n\n"
 
+// SessionContinuityNoticeChatRoom is the group-chat room variant. A room task
+// already carries its rolling summary and recent room messages in the current
+// turn, and earlier records are read with `multica room history` — not the 1:1
+// `multica chat history` command and never issue comments. Pointing a room run
+// at either would send it looking in a record that does not describe the room.
+const SessionContinuityNoticeChatRoom = "## Session Continuity Notice\n\n" +
+	"This run was meant to continue an earlier conversation, but that provider session could not be restored, and this run does not continue it. The group chat context is not lost — the rolling summary and recent room messages already in this turn's message are the authoritative context; proceed directly from them. If you need earlier room history, read it with `multica room history` before acting. What is gone is your own working memory from the turns that did not come back: what you already tried, what you ruled out, and how far you had got. Re-derive what you need instead of assuming it. Do not open your reply by announcing this — raise it only where it actually matters.\n\n"
+
 // SessionContinuityNoticeUnrecoverable is the defensive fallback for a surface
 // whose conversation Multica never stored and cannot read back. Every current
 // chat surface (web chat, Feishu, WeCom, DingTalk, Slack) persists a transcript

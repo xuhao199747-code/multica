@@ -17,6 +17,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/integrations/channel"
 	"github.com/multica-ai/multica/server/internal/integrations/slack"
 	"github.com/multica-ai/multica/server/internal/util"
+	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
 type fakeChatHistoryReader struct {
@@ -642,5 +643,185 @@ func TestGetChatHistory_NonChatTask(t *testing.T) {
 	testHandler.GetChatChannelHistory(w, taskActorReq("/api/chat/history", taskID))
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400: %s", w.Code, w.Body.String())
+	}
+}
+
+// newLegacyRoomHistoryTask inserts a legacy-runtime group-chat task: an
+// agent_task_queue row whose chat_session_id is NULL (the shape the old claim
+// path leaves in the database), optionally linked to a chat_room_task row and
+// carrying the server-stamped chat_room_id context.
+func newLegacyRoomHistoryTask(t *testing.T, roomID, agentID string, withRoomTask bool, taskContext string) string {
+	t.Helper()
+	var contextArg any
+	if taskContext != "" {
+		contextArg = taskContext
+	}
+	var taskID string
+	if err := testPool.QueryRow(context.Background(), `
+		INSERT INTO agent_task_queue (agent_id, runtime_id, status, priority, chat_session_id, context)
+		VALUES ($1, $2, 'running', 0, NULL, $3::jsonb)
+		RETURNING id
+	`, agentID, handlerTestRuntimeID(t), contextArg).Scan(&taskID); err != nil {
+		t.Fatalf("insert legacy room history task: %v", err)
+	}
+	t.Cleanup(func() {
+		testPool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE id = $1`, taskID)
+	})
+	if withRoomTask {
+		if _, err := testPool.Exec(context.Background(), `
+			INSERT INTO chat_room_task (room_id, root_task_id, owner_agent_id, agent_task_id, kind, state)
+			VALUES ($1, gen_random_uuid(), $2, $3, 'root', 'running')
+		`, roomID, agentID, taskID); err != nil {
+			t.Fatalf("insert legacy room task link: %v", err)
+		}
+	}
+	return taskID
+}
+
+// TestGetChatHistory_LegacyRoomTaskReturnsRoomMessages locks DAWE-120/121: an
+// old runtime group-chat task has no chat_session_id, but `multica chat history`
+// must return its own room's messages (oldest-first, paged) instead of the
+// "this task is not a chat task" 400. The same response shape stays intact.
+func TestGetChatHistory_LegacyRoomTaskReturnsRoomMessages(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	fx := newChatRoomTestFixture(t, "", 1)
+	memberID := fx.Members[1]
+	taskID := newLegacyRoomHistoryTask(t, fx.RoomID, memberID, true, "")
+	withSlackHistory(t, &fakeChatHistoryReader{})
+
+	base := time.Date(2026, 12, 22, 1, 0, 0, 0, time.UTC)
+	for _, content := range []string{"第一条群消息", "第二条群消息", "第三条群消息"} {
+		seq, err := testHandler.Queries.NextChatRoomSequence(ctx, parseUUID(fx.RoomID))
+		if err != nil {
+			t.Fatalf("allocate room sequence: %v", err)
+		}
+		if _, err := testHandler.Queries.CreateChatRoomMessage(ctx, db.CreateChatRoomMessageParams{
+			ID: parseUUID(uuid.NewString()), RoomID: parseUUID(fx.RoomID), Sequence: seq,
+			SenderType: "member", SenderID: parseUUID(testUserID), Content: content,
+			MessageKind: "message",
+		}); err != nil {
+			t.Fatalf("seed room message: %v", err)
+		}
+	}
+	// Give the messages deterministic timestamps so TS ordering is readable.
+	if _, err := testPool.Exec(ctx, `UPDATE chat_room_message SET created_at = $2 WHERE room_id = $1`, fx.RoomID, base); err != nil {
+		t.Fatalf("backdate room messages: %v", err)
+	}
+
+	// First page: newest two, oldest-first within the page, cursor points older.
+	w := httptest.NewRecorder()
+	testHandler.GetChatChannelHistory(w, taskActorReq("/api/chat/history?limit=2", taskID))
+	if w.Code != http.StatusOK {
+		t.Fatalf("legacy room history status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	var resp ChatChannelHistoryResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode legacy room history: %v", err)
+	}
+	if resp.ChannelType != "room" || resp.ChannelID != fx.RoomID || resp.ChannelName != getChatRoomDetail(t, fx.RoomID).Title {
+		t.Fatalf("legacy room history metadata = %+v", resp)
+	}
+	if resp.Note != "" {
+		t.Fatalf("legacy room history should not carry a note: %q", resp.Note)
+	}
+	if len(resp.Messages) != 2 || resp.Messages[0].Text != "第二条群消息" || resp.Messages[1].Text != "第三条群消息" {
+		t.Fatalf("legacy room history page = %+v, want oldest-first newest two", resp.Messages)
+	}
+	if resp.Messages[0].Role != channel.HistoryRoleUser || resp.Messages[0].Author == "" || resp.Messages[0].TS != base.UTC().Format(time.RFC3339Nano) {
+		t.Fatalf("legacy room history message shape = %+v", resp.Messages[0])
+	}
+	if resp.NextCursor == "" {
+		t.Fatal("full legacy room history page should advertise a cursor")
+	}
+
+	// Second page walks older without duplicating the newer rows.
+	w = httptest.NewRecorder()
+	testHandler.GetChatChannelHistory(w, taskActorReq("/api/chat/history?limit=2&before="+url.QueryEscape(resp.NextCursor), taskID))
+	if w.Code != http.StatusOK {
+		t.Fatalf("legacy room history second page status = %d: %s", w.Code, w.Body.String())
+	}
+	var older ChatChannelHistoryResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &older); err != nil {
+		t.Fatalf("decode legacy room history second page: %v", err)
+	}
+	if len(older.Messages) != 1 || older.Messages[0].Text != "第一条群消息" {
+		t.Fatalf("legacy room history older page = %+v, want only the first message", older.Messages)
+	}
+	if older.NextCursor != "" {
+		t.Fatalf("short legacy room history page advertised a cursor: %q", older.NextCursor)
+	}
+}
+
+// TestGetChatHistory_LegacyRoomTaskReadsOnlyOwnRoom verifies a room task can
+// only read its own room and a context-only chat_room_id does not let a
+// non-member read someone else's room.
+func TestGetChatHistory_LegacyRoomTaskReadsOnlyOwnRoom(t *testing.T) {
+	requireDB(t)
+	fxOwn := newChatRoomTestFixture(t, "", 1)
+	fxOther := newChatRoomTestFixture(t, "", 1)
+	seedRoomMessage(t, fxOwn.RoomID, "own room message")
+	seedRoomMessage(t, fxOther.RoomID, "other room secret")
+	withSlackHistory(t, &fakeChatHistoryReader{})
+
+	taskID := newLegacyRoomHistoryTask(t, fxOwn.RoomID, fxOwn.Members[1], true, "")
+	w := httptest.NewRecorder()
+	testHandler.GetChatChannelHistory(w, taskActorReq("/api/chat/history", taskID))
+	if w.Code != http.StatusOK {
+		t.Fatalf("own room history status = %d: %s", w.Code, w.Body.String())
+	}
+	var resp ChatChannelHistoryResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode own room history: %v", err)
+	}
+	if len(resp.Messages) != 1 || resp.Messages[0].Text != "own room message" {
+		t.Fatalf("room task read messages outside its own room: %+v", resp.Messages)
+	}
+	for _, m := range resp.Messages {
+		if strings.Contains(m.Text, "other room secret") {
+			t.Fatalf("room task leaked another room's message: %+v", m)
+		}
+	}
+
+	// Context-only link: a task that carries another room's chat_room_id but
+	// whose agent is not a member of that room must be rejected.
+	outsider := createHandlerTestAgent(t, "LegacyRoomOutsider", []byte("[]"))
+	outsiderTask := newLegacyRoomHistoryTask(t, "", outsider, false, `{"chat_room_id":"`+fxOther.RoomID+`"}`)
+	w = httptest.NewRecorder()
+	testHandler.GetChatChannelHistory(w, taskActorReq("/api/chat/history", outsiderTask))
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("non-member context room history status = %d, want 403: %s", w.Code, w.Body.String())
+	}
+
+	// A task with no room link and no room context still keeps the 400.
+	nonChatTask := newChatHistoryTask(t, false)
+	w = httptest.NewRecorder()
+	testHandler.GetChatChannelHistory(w, taskActorReq("/api/chat/history", nonChatTask))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("non-room task history status = %d, want 400: %s", w.Code, w.Body.String())
+	}
+}
+
+// TestGetChatHistory_LegacyRoomTaskFallsBackToTaskContext covers a room task
+// whose room_task link is absent but whose server-stamped chat_room_id context
+// still identifies its own room.
+func TestGetChatHistory_LegacyRoomTaskFallsBackToTaskContext(t *testing.T) {
+	requireDB(t)
+	fx := newChatRoomTestFixture(t, "", 0)
+	seedRoomMessage(t, fx.RoomID, "context linked room message")
+	taskID := newLegacyRoomHistoryTask(t, "", fx.LeadID, false, `{"chat_room_id":"`+fx.RoomID+`"}`)
+	withSlackHistory(t, &fakeChatHistoryReader{})
+
+	w := httptest.NewRecorder()
+	testHandler.GetChatChannelHistory(w, taskActorReq("/api/chat/history", taskID))
+	if w.Code != http.StatusOK {
+		t.Fatalf("context-linked room history status = %d: %s", w.Code, w.Body.String())
+	}
+	var resp ChatChannelHistoryResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode context-linked room history: %v", err)
+	}
+	if len(resp.Messages) != 1 || resp.Messages[0].Text != "context linked room message" {
+		t.Fatalf("context-linked room history = %+v", resp.Messages)
 	}
 }
