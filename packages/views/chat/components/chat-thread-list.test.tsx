@@ -1531,6 +1531,41 @@ describe("ChatThreadList right-click menu", () => {
     expect(onSelectSession).not.toHaveBeenCalled();
   });
 
+  it("keeps the root menu open while choosing a project context from the submenu", async () => {
+    const user = userEvent.setup();
+    setProjectMutate.mockClear();
+    const projects = [
+      {
+        id: "project-alpha",
+        title: "Alpha",
+        icon: null,
+        archived_at: null,
+      },
+    ] as unknown as Project[];
+
+    renderList("s1", { projects });
+    fireEvent.contextMenu(screen.getByText("Chat s2"), { clientX: 30, clientY: 90 });
+    await screen.findByRole("menu");
+
+    await user.hover(
+      screen.getByRole("menuitem", { name: enChat.input.change_project_context }),
+    );
+    const projectItem = await screen.findByRole("menuitem", { name: /Alpha/ });
+    expect(screen.getAllByRole("menu")).toHaveLength(2);
+    expect(screen.getByRole("menuitem", { name: ARCHIVE_LABEL })).toBeInTheDocument();
+
+    // jsdom has no layout for safePolygon to track the pointer path into the
+    // portaled submenu, so activate the item directly.
+    fireEvent.click(projectItem);
+    expect(setProjectMutate).toHaveBeenCalledExactlyOnceWith({
+      sessionId: "s2",
+      projectId: "project-alpha",
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole("menu")).not.toBeInTheDocument(),
+    );
+  });
+
   it("keeps the modal dismissal layer after pointer departure", async () => {
     const { onArchive, onSelectSession } = renderList("s1");
     fireEvent.contextMenu(screen.getByText("Chat s2"), { clientX: 30, clientY: 90 });

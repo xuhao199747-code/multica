@@ -1,5 +1,14 @@
+import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import {
+  DropdownMenuItem,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
+} from "@multica/ui/components/ui/dropdown-menu";
+import type { RowMenuState } from "./point-menu";
 import { RowActionsMenu, RowActionsPointMenu } from "./row-actions-menu";
 
 describe("RowActionsMenu", () => {
@@ -65,4 +74,47 @@ it("does not open an empty cursor menu", () => {
     />,
   );
   expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+});
+
+function CursorMenuWithSubmenu({ onPick }: { onPick: (projectId: string) => void }) {
+  const [menu, setMenu] = useState<RowMenuState>({
+    open: true,
+    point: { x: 30, y: 40 },
+  });
+  return (
+    <RowActionsPointMenu
+      menu={menu}
+      onOpenChange={(open) => setMenu((current) => ({ ...current, open }))}
+      groups={[[{ key: "rename", icon: null, label: "Rename", onSelect: vi.fn() }]]}
+      trailing={
+        <DropdownMenuSub>
+          <DropdownMenuSubTrigger>Move to project</DropdownMenuSubTrigger>
+          <DropdownMenuSubContent>
+            <DropdownMenuItem onClick={() => onPick("project-alpha")}>
+              Alpha
+            </DropdownMenuItem>
+          </DropdownMenuSubContent>
+        </DropdownMenuSub>
+      }
+    />
+  );
+}
+
+it("keeps a cursor menu open while its submenu opens and picks a submenu item", async () => {
+  const user = userEvent.setup();
+  const onPick = vi.fn();
+  render(<CursorMenuWithSubmenu onPick={onPick} />);
+
+  await user.hover(screen.getByRole("menuitem", { name: "Move to project" }));
+  const alpha = await screen.findByRole("menuitem", { name: "Alpha" });
+  expect(screen.getAllByRole("menu")).toHaveLength(2);
+  expect(screen.getByRole("menuitem", { name: "Rename" })).toBeInTheDocument();
+
+  // jsdom has no layout for safePolygon to track the pointer path into the
+  // portaled submenu, so activate the item directly.
+  fireEvent.click(alpha);
+  expect(onPick).toHaveBeenCalledExactlyOnceWith("project-alpha");
+  await waitFor(() =>
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument(),
+  );
 });

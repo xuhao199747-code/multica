@@ -11,15 +11,52 @@ import {
   useContextMenuOwnerRef,
 } from "@multica/ui/hooks/use-context-menu-owner"
 
-function DropdownMenu({ onOpenChange, ...props }: MenuPrimitive.Root.Props) {
+// Base UI derives a menu's floating node id from its trigger. A controlled menu
+// that opens without one (for example a right-click menu) never gets a node id,
+// so opening a submenu looks like a sibling menu opening and closes the root.
+// Track the real trigger and give triggerless menus a hidden one to register.
+const DropdownMenuTriggerPresenceContext = React.createContext<
+  (() => () => void) | null
+>(null)
+
+function DropdownMenu({
+  onOpenChange,
+  children,
+  ...props
+}: MenuPrimitive.Root.Props) {
   const owner = useContextMenuOwner(onOpenChange)
+  const [triggerCount, setTriggerCount] = React.useState(0)
+  const registerTrigger = React.useCallback(() => {
+    setTriggerCount((count) => count + 1)
+    return () => setTriggerCount((count) => Math.max(0, count - 1))
+  }, [])
+  const triggerlessAnchor = triggerCount === 0 && (
+    <MenuPrimitive.Trigger
+      data-slot="dropdown-menu-anchor"
+      nativeButton={false}
+      render={<span hidden aria-hidden="true" />}
+    />
+  )
+  const withTriggerlessAnchor = (nodes: React.ReactNode) => (
+    <>
+      {nodes}
+      {triggerlessAnchor}
+    </>
+  )
   return (
     <ContextMenuOwnerProvider value={owner.register}>
-      <MenuPrimitive.Root
-        data-slot="dropdown-menu"
-        onOpenChange={owner.onOpenChange}
-        {...props}
-      />
+      <DropdownMenuTriggerPresenceContext.Provider value={registerTrigger}>
+        <MenuPrimitive.Root
+          data-slot="dropdown-menu"
+          onOpenChange={owner.onOpenChange}
+          {...props}
+        >
+          {typeof children === "function"
+            ? (arg: { payload: unknown }) =>
+                withTriggerlessAnchor(children(arg))
+            : withTriggerlessAnchor(children)}
+        </MenuPrimitive.Root>
+      </DropdownMenuTriggerPresenceContext.Provider>
     </ContextMenuOwnerProvider>
   )
 }
@@ -29,6 +66,8 @@ function DropdownMenuPortal({ ...props }: MenuPrimitive.Portal.Props) {
 }
 
 function DropdownMenuTrigger({ ...props }: MenuPrimitive.Trigger.Props) {
+  const registerTrigger = React.useContext(DropdownMenuTriggerPresenceContext)
+  React.useEffect(() => registerTrigger?.(), [registerTrigger])
   return (
     <MenuPrimitive.Trigger
       data-slot="dropdown-menu-trigger"
