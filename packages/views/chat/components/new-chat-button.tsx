@@ -60,6 +60,7 @@ export function AgentPicker({
     const mine: Agent[] = [];
     const others: Agent[] = [];
     for (const a of agents) {
+      if (a.archived_at) continue;
       if (a.owner_id === userId) mine.push(a);
       else others.push(a);
     }
