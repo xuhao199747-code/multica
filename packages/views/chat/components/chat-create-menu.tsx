@@ -66,14 +66,10 @@ export function ChatCreateMenu({
           <Plus />
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-auto min-w-44">
+          {AddFolderMenuItems && <AddFolderMenuItems />}
           <DropdownMenuItem onClick={() => useModalStore.getState().open("create-project")}>
             <FolderKanban className="size-3.5" />
             {tLayout(($) => $.panels.work.new_project)}
-          </DropdownMenuItem>
-          {AddFolderMenuItems && <AddFolderMenuItems />}
-          <DropdownMenuItem onClick={startChat}>
-            <MessageSquare className="size-3.5" />
-            {label}
           </DropdownMenuItem>
           {onStartGroupChat && (
             <DropdownMenuItem onClick={onStartGroupChat}>
@@ -81,6 +77,10 @@ export function ChatCreateMenu({
               {t(($) => $.room.new_group_chat)}
             </DropdownMenuItem>
           )}
+          <DropdownMenuItem onClick={startChat}>
+            <MessageSquare className="size-3.5" />
+            {label}
+          </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
 
