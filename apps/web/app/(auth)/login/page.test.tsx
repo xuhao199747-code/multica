@@ -285,7 +285,7 @@ describe("LoginPage", () => {
       render(<LoginPage />, { wrapper: createWrapper() });
 
       await waitFor(() => {
-        expect(mockReplace).toHaveBeenCalledWith("/acme/issues");
+        expect(mockReplace).toHaveBeenCalledWith("/acme/chat");
       });
       expect(mockListWorkspaces).toHaveBeenCalledTimes(1);
     });

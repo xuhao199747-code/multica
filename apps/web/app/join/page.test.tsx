@@ -201,7 +201,7 @@ describe("JoinPage", () => {
     await user.click(
       await screen.findByRole("button", { name: "Join workspace" }),
     );
-    await waitFor(() => expect(mockPush).toHaveBeenCalledWith("/acme/issues"));
+    await waitFor(() => expect(mockPush).toHaveBeenCalledWith("/acme/chat"));
   });
 
   it("shows an error when join fails for another reason", async () => {
