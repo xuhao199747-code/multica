@@ -923,7 +923,7 @@ export function LiveTaskMessageRow({
 
   return (
     <div
-      className="flex max-w-[88%] items-start gap-2"
+      className="flex w-full items-start gap-2 sm:max-w-[88%]"
       data-room-live-task={taskId ?? ""}
       data-room-live-state={status ?? "running"}
     >
@@ -997,7 +997,7 @@ export function LiveRoomReplyRow({
 
   return (
     <div
-      className="flex max-w-[88%] items-start gap-2"
+      className="flex w-full items-start gap-2 sm:max-w-[88%]"
       data-room-live-reply={taskId ?? ""}
       data-room-live-state={status ?? "running"}
     >
@@ -1019,7 +1019,7 @@ export function LiveRoomReplyRow({
           {timeLabel ? <span>{timeLabel}</span> : null}
         </div>
         {timeline.length > 0 && (
-          <div className="min-w-0 max-w-[80%] rounded-2xl border border-surface-border bg-surface-raised px-3.5 py-2 text-body">
+          <div className="min-w-0 max-w-full rounded-2xl border border-surface-border bg-surface-raised px-3.5 py-2 text-body sm:max-w-[80%]">
             <TimelineView items={timeline} phase="streaming" isStreaming />
           </div>
         )}

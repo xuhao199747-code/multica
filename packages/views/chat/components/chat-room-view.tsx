@@ -2095,7 +2095,7 @@ function RoomMessageRow({
       id={`room-message-${message.id}`}
       data-testid={`room-message-${message.id}`}
       className={cn(
-        "group/room-msg flex max-w-[88%] items-start gap-2",
+        "group/room-msg flex w-full items-start gap-2 sm:max-w-[88%]",
         highlighted && "rounded-lg bg-warning/10 p-1 ring-2 ring-brand",
       )}
     >
@@ -2116,7 +2116,7 @@ function RoomMessageRow({
           )}
           <span>{timeLabel(message.created_at, locale)}</span>
         </div>
-        <div className="min-w-0 max-w-[80%] rounded-2xl border border-surface-border bg-surface-raised px-3.5 py-2 text-body">
+        <div className="min-w-0 max-w-full rounded-2xl border border-surface-border bg-surface-raised px-3.5 py-2 text-body sm:max-w-[80%]">
           {message.reply_to_message_id && (
             <RoomMessageQuote
               message={message}
