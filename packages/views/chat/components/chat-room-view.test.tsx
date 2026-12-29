@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "@multica/core/i18n/react";
-import { setApiInstance, type ApiClient } from "@multica/core/api";
+import { ApiError, setApiInstance, type ApiClient } from "@multica/core/api";
 import { createChatStore, registerChatStore, useChatStore } from "@multica/core/chat";
 import { chatKeys } from "@multica/core/chat/queries";
 import type {
@@ -135,6 +135,9 @@ vi.mock("@multica/core/chat/mutations", () => ({
 }));
 
 vi.mock("@multica/core/chat/rooms", () => ({
+  chatRoomKeys: {
+    room: () => ["test-room"],
+  },
   chatRoomDetailOptions: () => ({ queryKey: ["test-room"], queryFn: async () => state.room }),
   chatRoomMessagesOptions: () => ({
     queryKey: ["test-messages"],
@@ -650,6 +653,81 @@ describe("ChatRoomView", () => {
     await waitFor(() =>
       expect(mocks.reassign).toHaveBeenCalledWith({ taskId: "task-1", agentId: "agent-lead" }),
     );
+  });
+
+  it("flips the approval card as soon as approval succeeds", async () => {
+    state.room = makeRoom({
+      pending_approvals: 1,
+      approvals: [
+        {
+          id: "approval-1",
+          room_id: "room-1",
+          kind: "assign",
+          status: "pending",
+          summary: "本群同时回复的成员已达上限（2 个）",
+          created_at: NOW,
+        },
+      ],
+    });
+    state.messages = [
+      {
+        id: "m1",
+        room_id: "room-1",
+        sequence: 1,
+        sender_type: "system",
+        content: "本群同时回复的成员已达上限（2 个）",
+        message_kind: "approval",
+        metadata: { approval_id: "approval-1" },
+        created_at: NOW,
+      },
+    ];
+    mocks.approve.mockResolvedValueOnce({ id: "approval-1", status: "approved" });
+
+    renderRoom();
+    fireEvent.click(await screen.findByRole("button", { name: /批准/ }));
+
+    // The card reflects the result without waiting for the next room poll,
+    // so the action buttons are gone the moment the mutation resolves.
+    expect(await screen.findByText("已批准")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /批准/ })).not.toBeInTheDocument();
+  });
+
+  it("treats an already-resolved approval as done instead of toast failure", async () => {
+    state.room = makeRoom({
+      pending_approvals: 1,
+      approvals: [
+        {
+          id: "approval-1",
+          room_id: "room-1",
+          kind: "assign",
+          status: "pending",
+          summary: "本群同时回复的成员已达上限（2 个）",
+          created_at: NOW,
+        },
+      ],
+    });
+    state.messages = [
+      {
+        id: "m1",
+        room_id: "room-1",
+        sequence: 1,
+        sender_type: "system",
+        content: "本群同时回复的成员已达上限（2 个）",
+        message_kind: "approval",
+        metadata: { approval_id: "approval-1" },
+        created_at: NOW,
+      },
+    ];
+    mocks.approve.mockRejectedValueOnce(
+      new ApiError("pending approval not found", 404, "Not Found"),
+    );
+
+    renderRoom();
+    fireEvent.click(await screen.findByRole("button", { name: /批准/ }));
+
+    await waitFor(() => expect(mocks.approve).toHaveBeenCalledWith("approval-1"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(toastError).not.toHaveBeenCalled();
   });
 
   it("advances the read cursor when the room has unread messages", async () => {

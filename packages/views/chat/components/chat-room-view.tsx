@@ -10,7 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import { isImeComposing } from "@multica/core/utils";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
   Brain,
@@ -37,7 +37,7 @@ import { Input } from "@multica/ui/components/ui/input";
 import { Spinner } from "@multica/ui/components/ui/spinner";
 import { copyText } from "@multica/ui/lib/clipboard";
 import { AttachmentList } from "../../issues/components/comment-card";
-import { api } from "@multica/core/api";
+import { api, ApiError } from "@multica/core/api";
 import { Textarea } from "@multica/ui/components/ui/textarea";
 import {
   Dialog,
@@ -68,6 +68,7 @@ import { cn } from "@multica/ui/lib/utils";
 import type {
   Agent,
   Attachment,
+  ChatRoom,
   ChatRoomApproval,
   ChatRoomMessage,
   ChatRoomMessageSearchResult,
@@ -76,6 +77,7 @@ import type {
 } from "@multica/core/types";
 import {
   chatRoomDetailOptions,
+  chatRoomKeys,
   chatRoomMemoriesOptions,
   chatRoomMessagesOptions,
   useChatRoomMemoryMutations,
@@ -106,6 +108,13 @@ function timeLabel(iso: string, locale: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "";
   return d.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
+}
+
+function isApprovalAlreadyResolvedError(err: unknown): boolean {
+  // 404: the approval was already resolved (e.g. a second tap or another
+  // device got there first); 409: its paused task moved on. The card on screen
+  // is stale — refreshing it is the fix, not a "failed" toast.
+  return err instanceof ApiError && (err.status === 404 || err.status === 409);
 }
 
 function toastError(err: unknown, fallback: string) {
@@ -180,6 +189,7 @@ export function ChatRoomView({
   const memberOps = useChatRoomMemberMutations(roomId);
   const memoryOps = useChatRoomMemoryMutations(roomId);
   const taskControls = useChatRoomTaskControls(roomId);
+  const queryClient = useQueryClient();
   const { mutate: markRead } = useMarkChatRoomRead(roomId);
   const [dialog, setDialog] = useState<RoomDialog>("none");
 
@@ -385,6 +395,25 @@ export function ChatRoomView({
     for (const a of room?.approvals ?? []) map.set(a.id, a);
     return map;
   }, [room?.approvals]);
+  // Flip the card as soon as the approve/reject request comes back, instead
+  // of leaving the buttons live until the next room poll (up to 4s, longer
+  // when the tab throttles). Re-taps in that window used to POST again and
+  // surface a misleading "failed" toast for an approval that had succeeded.
+  const applyApprovalResult = (approvalId: string, status: string) => {
+    queryClient.setQueryData<ChatRoom | null>(chatRoomKeys.room(wsId, roomId), (prev) => {
+      if (!prev?.approvals) return prev;
+      const approvals = prev.approvals.map((a) =>
+        a.id === approvalId
+          ? { ...a, status, resolved_at: a.resolved_at ?? new Date().toISOString() }
+          : a,
+      );
+      return {
+        ...prev,
+        approvals,
+        pending_approvals: approvals.filter((a) => a.status === "pending").length,
+      };
+    });
+  };
   const activeTasks = useMemo(
     () => (room?.tasks ?? []).filter((t) => ["queued", "running", "paused"].includes(t.state)),
     [room?.tasks],
@@ -1010,15 +1039,19 @@ export function ChatRoomView({
               rejecting={taskControls.reject.isPending}
               onApprove={async (id) => {
                 try {
-                  await taskControls.approve.mutateAsync(id);
+                  const resolved = await taskControls.approve.mutateAsync(id);
+                  applyApprovalResult(id, resolved?.status ?? "approved");
                 } catch (err) {
+                  if (isApprovalAlreadyResolvedError(err)) return;
                   toastError(err, t(($) => $.room.approvals.approve_failed));
                 }
               }}
               onReject={async (id) => {
                 try {
-                  await taskControls.reject.mutateAsync(id);
+                  const resolved = await taskControls.reject.mutateAsync(id);
+                  applyApprovalResult(id, resolved?.status ?? "rejected");
                 } catch (err) {
+                  if (isApprovalAlreadyResolvedError(err)) return;
                   toastError(err, t(($) => $.room.approvals.reject_failed));
                 }
               }}
