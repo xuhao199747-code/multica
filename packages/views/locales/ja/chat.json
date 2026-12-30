@@ -384,6 +384,13 @@
       "sync_success": "スクワッドメンバーを同期しました",
       "sync_failed": "スクワッドメンバーの同期に失敗しました",
       "sync_hint": "メンバーは作成時にスクワッドからスナップショットされます。後のスクワッド変更は自動同期されません。必要に応じて「スクワッドメンバーを同期」を押してください。",
+      "continue_session": "セッションを再開",
+      "continue_session_title": "メンバーのセッションを再開",
+      "continue_session_description": "このグループチャットで「{{name}}」のセッションを再開しますか？前の会話はアーカイブされ、次の返信はルームの要約・共有メモリ・最近のメッセージからコンテキストを再構築します。",
+      "continue_session_confirm": "セッションを再開",
+      "continue_session_success": "「{{name}}」のセッションを再開しました",
+      "continue_session_failed": "セッションの再開に失敗しました",
+      "continue_pending": "再開中…",
       "confirm": "削除",
       "cancel": "キャンセル"
     },

@@ -35,11 +35,14 @@ const (
 // ---- Response payloads ----
 
 type ChatRoomMemberResponse struct {
-	AgentID   string `json:"agent_id"`
-	Name      string `json:"name,omitempty"`
-	Role      string `json:"role"`
-	Archived  bool   `json:"archived,omitempty"`
-	SessionID string `json:"-"`
+	AgentID             string `json:"agent_id"`
+	Name                string `json:"name,omitempty"`
+	Role                string `json:"role"`
+	Archived            bool   `json:"archived,omitempty"`
+	PreviousSessionID   string `json:"previous_session_id,omitempty"`
+	SessionContinuedAt  string `json:"session_continued_at,omitempty"`
+	ContinuationPending bool   `json:"continuation_pending,omitempty"`
+	SessionID           string `json:"-"`
 }
 
 type ChatRoomLastMessageResponse struct {
@@ -347,9 +350,12 @@ func (h *Handler) buildChatRoomResponse(ctx context.Context, room db.ChatRoom, d
 			continue
 		}
 		item := ChatRoomMemberResponse{
-			AgentID:   uuidToString(m.AgentID),
-			Role:      m.Role,
-			SessionID: m.SessionID.String,
+			AgentID:             uuidToString(m.AgentID),
+			Role:                m.Role,
+			SessionID:           m.SessionID.String,
+			PreviousSessionID:   m.PreviousSessionID.String,
+			SessionContinuedAt:  timestampToString(m.SessionContinuedAt),
+			ContinuationPending: m.PendingContinueThrough > 0,
 		}
 		if agent, aerr := h.Queries.GetAgent(ctx, m.AgentID); aerr == nil {
 			item.Name = agent.Name

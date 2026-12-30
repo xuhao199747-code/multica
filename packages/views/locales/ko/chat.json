@@ -384,6 +384,13 @@
       "sync_success": "스쿼드 멤버를 동기화했습니다",
       "sync_failed": "스쿼드 멤버를 동기화하지 못했습니다",
       "sync_hint": "멤버는 채팅방을 만들 때 스쿼드에서 스냅샷으로 가져오며, 이후 스쿼드 변경은 자동 동기화되지 않습니다. 필요할 때 ‘스쿼드 멤버 동기화’를 누르세요.",
+      "continue_session": "세션 다시 시작",
+      "continue_session_title": "멤버 세션 다시 시작",
+      "continue_session_description": "이 그룹 채팅에서 ‘{{name}}’의 세션을 다시 시작할까요? 이전 구간은 보관되며 다음 답변은 방 요약, 공유 메모리, 최근 메시지로 컨텍스트를 재구성합니다.",
+      "continue_session_confirm": "세션 다시 시작",
+      "continue_session_success": "‘{{name}}’의 세션을 다시 시작했습니다",
+      "continue_session_failed": "세션을 다시 시작하지 못했습니다",
+      "continue_pending": "다시 시작 중…",
       "confirm": "제거",
       "cancel": "취소"
     },

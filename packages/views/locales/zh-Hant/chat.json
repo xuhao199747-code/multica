@@ -384,6 +384,13 @@
       "sync_success": "已同步小隊成員",
       "sync_failed": "同步小隊成員失敗",
       "sync_hint": "建群時從名冊快照帶入，小隊後續變化不會自動同步；需要時點「同步小隊成員」。",
+      "continue_session": "重新開始",
+      "continue_session_title": "重新開始該成員會話",
+      "continue_session_description": "在這個群聊中重新開始「{{name}}」的會話？上一段對話會被存檔，下一則回覆會用群摘要、共享記憶和最近訊息重建上下文。",
+      "continue_session_confirm": "重新開始",
+      "continue_session_success": "已為「{{name}}」重新開始會話",
+      "continue_session_failed": "重新開始會話失敗",
+      "continue_pending": "續接中…",
       "confirm": "移除",
       "cancel": "取消"
     },

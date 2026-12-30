@@ -133,6 +133,7 @@ function charCount(text: string): number {
 
 type ConfirmAction =
   | { kind: "remove-member"; agentId: string; name: string }
+  | { kind: "continue-member"; agentId: string; name: string }
   | { kind: "delete-memory"; memoryId: string }
   | { kind: "clear-memories" }
   | { kind: "delete-room" };
@@ -737,6 +738,17 @@ export function ChatRoomView({
       }
       return;
     }
+    if (action.kind === "continue-member") {
+      try {
+        await memberOps.continueSession.mutateAsync(action.agentId);
+        toast.success(
+          t(($) => $.room.members.continue_session_success, { name: action.name }),
+        );
+      } catch (err) {
+        toastError(err, t(($) => $.room.members.continue_session_failed));
+      }
+      return;
+    }
     if (action.kind === "delete-memory") {
       try {
         await memoryOps.remove.mutateAsync(action.memoryId);
@@ -866,6 +878,15 @@ export function ChatRoomView({
           action: t(($) => $.room.members.confirm),
           cancel: t(($) => $.room.members.cancel),
         }
+      : confirmAction?.kind === "continue-member"
+        ? {
+            title: t(($) => $.room.members.continue_session_title),
+            description: t(($) => $.room.members.continue_session_description, {
+              name: confirmAction.name,
+            }),
+            action: t(($) => $.room.members.continue_session_confirm),
+            cancel: t(($) => $.room.members.cancel),
+          }
       : confirmAction?.kind === "delete-memory"
         ? {
             title: t(($) => $.room.memories.delete_title),
@@ -1206,25 +1227,53 @@ export function ChatRoomView({
                       {t(($) => $.room.members.archived)}
                     </span>
                   )}
+                  {m.continuation_pending && (
+                    <span className="rounded-sm bg-muted px-1.5 py-0.5 text-micro text-muted-foreground">
+                      {t(($) => $.room.members.continue_pending)}
+                    </span>
+                  )}
                 </div>
-                {m.role !== "leader" && (
+                <div className="flex shrink-0 items-center gap-1">
                   <Button
                     variant="ghost"
                     size="sm"
-                    className="text-muted-foreground hover:text-destructive"
-                    disabled={memberOps.remove.isPending}
+                    className="text-muted-foreground"
+                    disabled={memberOps.continueSession.isPending || m.continuation_pending}
                     onClick={() =>
                       setConfirmAction({
-                        kind: "remove-member",
+                        kind: "continue-member",
                         agentId: m.agent_id,
                         name: m.name ?? m.agent_id.slice(0, 8),
                       })
                     }
                   >
-                    <Trash2 className="size-3.5" />
-                    {t(($) => $.room.members.remove)}
+                    <RefreshCw
+                      className={cn(
+                        "size-3.5",
+                        m.continuation_pending && "animate-spin motion-reduce:animate-none",
+                      )}
+                    />
+                    {t(($) => $.room.members.continue_session)}
                   </Button>
-                )}
+                  {m.role !== "leader" && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="text-muted-foreground hover:text-destructive"
+                      disabled={memberOps.remove.isPending}
+                      onClick={() =>
+                        setConfirmAction({
+                          kind: "remove-member",
+                          agentId: m.agent_id,
+                          name: m.name ?? m.agent_id.slice(0, 8),
+                        })
+                      }
+                    >
+                      <Trash2 className="size-3.5" />
+                      {t(($) => $.room.members.remove)}
+                    </Button>
+                  )}
+                </div>
               </div>
             ))}
           </div>

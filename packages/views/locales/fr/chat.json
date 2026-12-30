@@ -392,6 +392,13 @@
       "sync_success": "Membres de l'escadron synchronisés",
       "sync_failed": "Impossible de synchroniser les membres",
       "sync_hint": "Les membres sont copiés depuis l'escadron à la création du salon ; les changements ultérieurs ne sont pas synchronisés automatiquement. Utilisez « Synchroniser les membres de l'escadron » si besoin.",
+      "continue_session": "Redémarrer la session",
+      "continue_session_title": "Redémarrer la session du membre",
+      "continue_session_description": "Redémarrer la session de « {{name}} » dans ce salon ? Le segment précédent est archivé ; la prochaine réponse reconstruit le contexte à partir du résumé du salon, de la mémoire partagée et des messages récents.",
+      "continue_session_confirm": "Redémarrer la session",
+      "continue_session_success": "Session redémarrée pour « {{name}} »",
+      "continue_session_failed": "Échec du redémarrage de la session",
+      "continue_pending": "Redémarrage…",
       "confirm": "Retirer",
       "cancel": "Annuler"
     },

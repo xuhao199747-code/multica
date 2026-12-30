@@ -392,6 +392,13 @@
       "sync_success": "Squad members synced",
       "sync_failed": "Failed to sync squad members",
       "sync_hint": "Members are snapshotted from the squad when the room is created; later squad changes are not synced automatically. Use “Sync squad members” when needed.",
+      "continue_session": "Restart session",
+      "continue_session_title": "Restart member session",
+      "continue_session_description": "Restart “{{name}}”’s session in this group chat? The previous segment is archived; the next reply rebuilds context from the room summary, shared memory and recent messages.",
+      "continue_session_confirm": "Restart session",
+      "continue_session_success": "Session restarted for “{{name}}”",
+      "continue_session_failed": "Failed to restart session",
+      "continue_pending": "Restarting…",
       "confirm": "Remove",
       "cancel": "Cancel"
     },

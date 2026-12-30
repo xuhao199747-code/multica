@@ -171,7 +171,14 @@ type TaskContextForEnv struct {
 	ProjectArchived               bool                    // project is archived; rendered as a note in the Project Context section
 	ProjectResources              []ProjectResourceForEnv // resources attached to the project
 	ChatSessionID                 string                  // non-empty for chat tasks
-	DocID                         string                  // non-empty for doc discussion tasks (MUL-9933)
+	// IsChatRoom marks a group-chat room task (task.ChatRoom != nil). Room
+	// tasks carry an empty ChatSessionID, so ChatSessionID alone cannot tell
+	// them apart from issue tasks; the daemon fills these from task.ChatRoom.
+	// classifyTask routes them to the dedicated slim room brief (kindChatRoom)
+	// so a room turn is not charged the ~32K issue brief.
+	IsChatRoom bool
+	ChatRoomID string // group chat room ID for room tasks
+	DocID      string // non-empty for doc discussion tasks (MUL-9933)
 	// ChatChannelType is the IM platform behind a chat session ("slack",
 	// "feishu", "wecom"); empty for a web/mobile chat. It names the surface in
 	// the brief's copy; what that surface can DELIVER is the separate field

@@ -3,6 +3,9 @@ export interface ChatRoomMember {
   name?: string;
   role: "leader" | "member" | string;
   archived?: boolean;
+  previous_session_id?: string;
+  session_continued_at?: string;
+  continuation_pending?: boolean;
 }
 
 export interface ChatRoomLastMessage {

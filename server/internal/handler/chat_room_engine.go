@@ -408,6 +408,11 @@ func (h *Handler) chatRoomAfterTaskTerminal(ctx context.Context, agentTaskID pgt
 			h.chatRoomDispatchLeaderMentions(ctx, room, fresh)
 		}
 		h.chatRoomOrchestrateCompletedTask(ctx, room, rt)
+		// DAWE-127: automatic session continuation when this member's latest
+		// input tokens approach the model context window, plus application of
+		// any pending continuation once the room is idle.
+		h.maybeContinueChatRoomMemberSession(ctx, room, rt)
+		h.applyPendingChatRoomContinuations(ctx, room.ID)
 	}
 }
 
@@ -974,8 +979,8 @@ func (h *Handler) populateChatRoomClaim(ctx context.Context, task *db.AgentTaskQ
 	if summaryThrough > start {
 		start = summaryThrough
 	}
+	omittedFrom := start
 	if through-start > maxMessages {
-		omittedFrom := start
 		start = through - maxMessages
 		ctxRoom.OmittedCount = int(start - omittedFrom)
 	}
@@ -1012,6 +1017,27 @@ func (h *Handler) populateChatRoomClaim(ctx context.Context, task *db.AgentTaskQ
 		selected := selectChatRoomMemoriesForPrompt(memories, strings.Join(contextParts, "\n"))
 		for _, m := range selected {
 			ctxRoom.Memories = append(ctxRoom.Memories, m.Text)
+		}
+	}
+	// Total character budget across memories + rolling summary + recent
+	// messages. Memories and the summary keep their fixed shares; messages fill
+	// what remains, newest first. Dropped messages fold into OmittedCount so
+	// the room prompt's `multica room history --before-sequence N` hint points
+	// at the earliest kept message.
+	ctxRoom.Memories = capChatRoomMemories(ctxRoom.Memories, chatRoomMemoryCharBudget)
+	ctxRoom.Summary = capChatRoomSummary(ctxRoom.Summary, chatRoomSummaryCharBudget)
+	messageBudget := chatRoomContextCharBudget - chatRoomMemoriesChars(ctxRoom.Memories) - chatRoomChars(ctxRoom.Summary)
+	if messageBudget < 0 {
+		messageBudget = 0
+	}
+	if kept, dropped := fitChatRoomMessagesToBudget(ctxRoom.Messages, messageBudget); dropped > 0 {
+		ctxRoom.Messages = kept
+		if len(kept) > 0 {
+			// Sequence positions strictly between omittedFrom and the earliest
+			// kept message are omitted (same counting as the 80-message window).
+			ctxRoom.OmittedCount = int(kept[0].Sequence - 1 - omittedFrom)
+		} else {
+			ctxRoom.OmittedCount = int(through - omittedFrom)
 		}
 	}
 	// Attach Download ids/filenames to trigger, quoted reply, and history rows
@@ -1637,6 +1663,8 @@ func (h *Handler) chatRoomAfterInternalTaskTerminal(ctx context.Context, room db
 		if added+updated+forgotten > 0 {
 			h.publishChatRoom(protocol.EventChatRoomUpdated, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{"room_id": uuidToString(room.ID)})
 		}
+		// DAWE-127: a pending member session continuation waits on this flush.
+		h.applyPendingChatRoomContinuations(ctx, room.ID)
 	case service.ChatRoomInternalKindRoomSummary:
 		output = cleanChatRoomSummaryOutput(output)
 		through := chatRoomTaskMetadataInt64(rt.Metadata, "through_sequence")
@@ -1652,6 +1680,9 @@ func (h *Handler) chatRoomAfterInternalTaskTerminal(ctx context.Context, room db
 			return
 		}
 		if cur, serr := h.Queries.GetChatRoomSummary(ctx, room.ID); serr == nil && cur.ThroughSequence >= through {
+			// Already covered (e.g. a newer summary landed meanwhile); still let
+			// any pending session continuation observe the flush.
+			h.applyPendingChatRoomContinuations(ctx, room.ID)
 			return
 		}
 		if _, uerr := h.Queries.UpsertChatRoomSummary(ctx, room.ID, output, through); uerr != nil {
@@ -1659,6 +1690,8 @@ func (h *Handler) chatRoomAfterInternalTaskTerminal(ctx context.Context, room db
 			return
 		}
 		h.publishChatRoom(protocol.EventChatRoomUpdated, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{"room_id": uuidToString(room.ID)})
+		// DAWE-127: a pending member session continuation waits on this flush.
+		h.applyPendingChatRoomContinuations(ctx, room.ID)
 	}
 }
 

@@ -2557,6 +2557,7 @@ func TestBriefByteIdenticalAcrossRunsForEveryKind(t *testing.T) {
 
 	kinds := map[string]TaskContextForEnv{
 		"chat":         {ChatSessionID: "chat-1", ChatChannelType: ChannelTypeSlack, AgentID: "a-1", AgentName: "Eve"},
+		"chat-room":    {IsChatRoom: true, ChatRoomID: "room-1", AgentID: "a-1", AgentName: "Eve"},
 		"quick-create": {QuickCreatePrompt: "make an issue", AgentID: "a-1", AgentName: "Eve"},
 		"autopilot":    {AutopilotRunID: "run-1", AutopilotID: "ap-1", AgentID: "a-1", AgentName: "Eve"},
 		"doc-comment":  {DocID: "doc-1", AgentID: "a-1", AgentName: "Eve"},

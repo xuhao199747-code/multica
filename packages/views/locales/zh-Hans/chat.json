@@ -384,6 +384,13 @@
       "sync_success": "已同步小队成员",
       "sync_failed": "同步小队成员失败",
       "sync_hint": "建群时从花名册快照带入，小队后续变化不会自动同步；需要时点「同步小队成员」。",
+      "continue_session": "重新开始",
+      "continue_session_title": "重新开始该成员会话",
+      "continue_session_description": "在这个群聊中重新开始「{{name}}」的会话？上一段对话会被存档，下一条回复会用群摘要、共享记忆和最近消息重建上下文。",
+      "continue_session_confirm": "重新开始",
+      "continue_session_success": "已为「{{name}}」重新开始会话",
+      "continue_session_failed": "重新开始会话失败",
+      "continue_pending": "续接中…",
       "confirm": "移除",
       "cancel": "取消"
     },

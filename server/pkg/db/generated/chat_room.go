@@ -236,13 +236,15 @@ func (q *Queries) DeleteChatRoomRows(ctx context.Context, roomID pgtype.UUID, ta
 
 const chatRoomMemberColumns = `
 	id, room_id, agent_id, role, session_id, work_dir, runtime_id,
-	last_read_sequence, joined_at, updated_at`
+	last_read_sequence, previous_session_id, session_continued_at,
+	pending_continue_through, context_warned_at, joined_at, updated_at`
 
 func scanChatRoomMember(row pgx.Row) (ChatRoomMember, error) {
 	var m ChatRoomMember
 	err := row.Scan(
 		&m.ID, &m.RoomID, &m.AgentID, &m.Role, &m.SessionID, &m.WorkDir, &m.RuntimeID,
-		&m.LastReadSequence, &m.JoinedAt, &m.UpdatedAt,
+		&m.LastReadSequence, &m.PreviousSessionID, &m.SessionContinuedAt,
+		&m.PendingContinueThrough, &m.ContextWarnedAt, &m.JoinedAt, &m.UpdatedAt,
 	)
 	return m, err
 }
@@ -300,6 +302,50 @@ func (q *Queries) UpdateChatRoomMemberCursor(ctx context.Context, roomID, agentI
 		UPDATE chat_room_member SET last_read_sequence = GREATEST(last_read_sequence, $3), updated_at = now()
 		WHERE room_id = $1 AND agent_id = $2`, roomID, agentID, sequence)
 	return err
+}
+
+// ContinueChatRoomMemberSession archives the member's current provider session
+// pointer into previous_session_id, clears session_id and resets the room read
+// cursor so the next turn rebuilds context from the rolling summary + shared
+// memories + recent messages. It also clears any pending continuation marker
+// and the context-warning dedupe state.
+func (q *Queries) ContinueChatRoomMemberSession(ctx context.Context, roomID, agentID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, `
+		UPDATE chat_room_member
+		SET previous_session_id = COALESCE(session_id, previous_session_id),
+		    session_id = NULL,
+		    last_read_sequence = 0,
+		    pending_continue_through = 0,
+		    context_warned_at = NULL,
+		    session_continued_at = now(),
+		    updated_at = now()
+		WHERE room_id = $1 AND agent_id = $2`, roomID, agentID)
+	return err
+}
+
+// SetChatRoomMemberPendingContinue records the sequence a member's session
+// continuation is waiting on before the duty agent's summary/memory flush
+// catches up. A through of 0 clears the marker.
+func (q *Queries) SetChatRoomMemberPendingContinue(ctx context.Context, roomID, agentID pgtype.UUID, through int64) error {
+	_, err := q.db.Exec(ctx, `
+		UPDATE chat_room_member
+		SET pending_continue_through = $3, updated_at = now()
+		WHERE room_id = $1 AND agent_id = $2`, roomID, agentID, through)
+	return err
+}
+
+// MarkChatRoomMemberContextWarned flips context_warned_at once per session and
+// reports whether this call was the first (rows affected > 0), deduping the
+// context-health hint posted to the room.
+func (q *Queries) MarkChatRoomMemberContextWarned(ctx context.Context, roomID, agentID pgtype.UUID) (bool, error) {
+	tag, err := q.db.Exec(ctx, `
+		UPDATE chat_room_member
+		SET context_warned_at = now(), updated_at = now()
+		WHERE room_id = $1 AND agent_id = $2 AND context_warned_at IS NULL`, roomID, agentID)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
 }
 
 // ---- Messages ----

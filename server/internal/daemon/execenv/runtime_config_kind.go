@@ -6,7 +6,7 @@ package execenv
 // flag that once gated it against a legacy verbose brief was retired in
 // MUL-4297, so this is now the only brief).
 //
-// Five kinds, mutually exclusive in practice. classifyTask documents the
+// Six kinds, mutually exclusive in practice. classifyTask documents the
 // tiebreak rule that applies if a future caller accidentally violates the
 // mutex.
 type taskKind int
@@ -32,6 +32,14 @@ const (
 	kindQuickCreate
 	// kindChat: interactive chat session, no issue.
 	kindChat
+	// kindChatRoom: a group-chat room task (task.ChatRoom != nil). Room tasks
+	// carry an empty ChatSessionID, so ChatSessionID alone would fall through
+	// to kindIssue and charge the room turn the full issue brief. The room
+	// brief is a dedicated slim variant — identity + group-chat rules +
+	// `multica room ...` commands + file upload + compressed Background Task
+	// Safety — dropping the issue workflow, precedence, mentions, comment
+	// formatting, attachments, repos, sub-issues and skills.
+	kindChatRoom
 	// kindDocComment: answering a doc discussion (MUL-9933), no issue.
 	kindDocComment
 )
@@ -39,7 +47,7 @@ const (
 // classifyTask maps a TaskContextForEnv to the single taskKind the slim
 // brief should be assembled for. Precedence (documented for the tiebreak
 // case, although the daemon never sets two specific-kind flags at once):
-// chat → doc discussion → quick-create → autopilot run-only → issue.
+// chat → chat room → doc discussion → quick-create → autopilot run-only → issue.
 //
 // Deliberately does not read ctx.TriggerCommentID: the classification must
 // not vary across runs of the same resumed session, or the brief's bytes
@@ -48,6 +56,8 @@ func classifyTask(ctx TaskContextForEnv) taskKind {
 	switch {
 	case ctx.ChatSessionID != "":
 		return kindChat
+	case ctx.IsChatRoom || ctx.ChatRoomID != "":
+		return kindChatRoom
 	case ctx.DocID != "":
 		return kindDocComment
 	case ctx.QuickCreatePrompt != "":

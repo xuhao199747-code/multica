@@ -80,6 +80,7 @@ const mocks = vi.hoisted(() => ({
   addMember: vi.fn(),
   removeMember: vi.fn(),
   syncMembers: vi.fn(),
+  continueSession: vi.fn(),
   createMemory: vi.fn(),
   updateMemory: vi.fn(),
   removeMemory: vi.fn(),
@@ -182,6 +183,7 @@ vi.mock("@multica/core/chat/rooms", () => ({
     add: mutation(mocks.addMember),
     remove: mutation(mocks.removeMember),
     sync: mutation(mocks.syncMembers),
+    continueSession: mutation(mocks.continueSession),
   }),
   useChatRoomMemoryMutations: () => ({
     create: mutation(mocks.createMemory),
@@ -1112,6 +1114,24 @@ describe("ChatRoomView", () => {
     fireEvent.click(screen.getByRole("button", { name: /同步小队成员/ }));
     await waitFor(() => expect(mocks.syncMembers).toHaveBeenCalled());
     expect(toastSuccess).toHaveBeenCalledWith("已同步小队成员");
+  });
+
+  it("restarts a member session from the member dialog after confirmation", async () => {
+    mocks.continueSession.mockResolvedValue({});
+    renderRoom();
+    await screen.findByText("产品小队");
+
+    openRoomMenu();
+    clickMenuItem("成员管理");
+    const continueButtons = screen.getAllByRole("button", { name: "重新开始" });
+    expect(continueButtons).toHaveLength(2);
+
+    fireEvent.click(continueButtons[1]!);
+    const dialog = await screen.findByRole("alertdialog");
+    expect(within(dialog).getByText(/成员乙/)).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "重新开始" }));
+    await waitFor(() => expect(mocks.continueSession).toHaveBeenCalledWith("agent-2"));
+    expect(toastSuccess).toHaveBeenCalledWith("已为「成员乙」重新开始会话");
   });
 
   it("renames the room inline from the header title", async () => {

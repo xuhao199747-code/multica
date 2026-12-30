@@ -344,7 +344,11 @@ export function useChatRoomMemberMutations(roomId: string) {
   const add = useMutation({ mutationFn: (agentId: string) => api.addChatRoomMember(roomId, agentId), onSettled: invalidate });
   const remove = useMutation({ mutationFn: (agentId: string) => api.removeChatRoomMember(roomId, agentId), onSettled: invalidate });
   const sync = useMutation({ mutationFn: () => api.syncChatRoomMembers(roomId), onSettled: invalidate });
-  return { add, remove, sync };
+  const continueSession = useMutation({
+    mutationFn: (agentId: string) => api.continueChatRoomMemberSession(roomId, agentId),
+    onSettled: invalidate,
+  });
+  return { add, remove, sync, continueSession };
 }
 
 export function useChatRoomMemoryMutations(roomId: string) {

@@ -392,6 +392,13 @@
       "sync_success": "Membros do esquadrão sincronizados",
       "sync_failed": "Não foi possível sincronizar os membros",
       "sync_hint": "Os membros são copiados do esquadrão ao criar a sala; alterações posteriores no esquadrão não são sincronizadas automaticamente. Use “Sincronizar membros do esquadrão” quando precisar.",
+      "continue_session": "Reiniciar sessão",
+      "continue_session_title": "Reiniciar sessão do membro",
+      "continue_session_description": "Reiniciar a sessão de “{{name}}” nesta sala? O trecho anterior é arquivado; a próxima resposta reconstrói o contexto com o resumo da sala, a memória compartilhada e as mensagens recentes.",
+      "continue_session_confirm": "Reiniciar sessão",
+      "continue_session_success": "Sessão reiniciada para “{{name}}”",
+      "continue_session_failed": "Falha ao reiniciar a sessão",
+      "continue_pending": "Reiniciando…",
       "confirm": "Remover",
       "cancel": "Cancelar"
     },

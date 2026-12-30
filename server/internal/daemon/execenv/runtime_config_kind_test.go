@@ -15,12 +15,16 @@ func TestClassifyTask(t *testing.T) {
 		want taskKind
 	}{
 		{"chat", TaskContextForEnv{ChatSessionID: "c"}, kindChat},
+		{"chat-room-flag", TaskContextForEnv{IsChatRoom: true, ChatRoomID: "room-1"}, kindChatRoom},
+		{"chat-room-id-only", TaskContextForEnv{ChatRoomID: "room-1"}, kindChatRoom},
 		{"quick-create", TaskContextForEnv{QuickCreatePrompt: "p"}, kindQuickCreate},
 		{"autopilot", TaskContextForEnv{AutopilotRunID: "r"}, kindAutopilotRunOnly},
 		{"issue-comment-triggered", TaskContextForEnv{IssueID: "i", TriggerCommentID: "c"}, kindIssue},
 		{"issue-assignment-triggered", TaskContextForEnv{IssueID: "i"}, kindIssue},
 		{"issue-bare", TaskContextForEnv{}, kindIssue},
 		{"tiebreak-chat-vs-quick", TaskContextForEnv{ChatSessionID: "c", QuickCreatePrompt: "p"}, kindChat},
+		{"tiebreak-chat-vs-room", TaskContextForEnv{ChatSessionID: "c", IsChatRoom: true, ChatRoomID: "room-1"}, kindChat},
+		{"tiebreak-room-vs-issue", TaskContextForEnv{IsChatRoom: true, ChatRoomID: "room-1", IssueID: "i", QuickCreatePrompt: "p"}, kindChatRoom},
 		{"tiebreak-quick-vs-autopilot", TaskContextForEnv{QuickCreatePrompt: "p", AutopilotRunID: "r"}, kindQuickCreate},
 		{"tiebreak-autopilot-vs-comment", TaskContextForEnv{AutopilotRunID: "r", IssueID: "i", TriggerCommentID: "c"}, kindAutopilotRunOnly},
 	}
@@ -47,6 +51,7 @@ func TestTaskKindHasIssueContext(t *testing.T) {
 		{kindAutopilotRunOnly, false},
 		{kindQuickCreate, false},
 		{kindChat, false},
+		{kindChatRoom, false},
 	}
 	for _, tc := range cases {
 		if got := tc.kind.hasIssueContext(); got != tc.want {
@@ -192,18 +197,26 @@ func TestBuildMetaSkillContentSlimKindMatrix(t *testing.T) {
 	}
 	allKinds := map[taskKind]bool{
 		kindIssue: true, kindAutopilotRunOnly: true,
+		kindQuickCreate: true, kindChat: true, kindChatRoom: true,
+	}
+	// allNonRoomKinds are the kinds that still carry the issue/chat shared
+	// sections (Issue Body Formatting, ### Workflow, Output, Skills). The room
+	// brief swaps those for its dedicated slim sections.
+	allNonRoomKinds := map[taskKind]bool{
+		kindIssue: true, kindAutopilotRunOnly: true,
 		kindQuickCreate: true, kindChat: true,
 	}
 	issueKinds := map[taskKind]bool{kindIssue: true}
+	roomKinds := map[taskKind]bool{kindChatRoom: true}
 	checks := []sectionCheck{
 		{"# Multica Agent Runtime", allKinds},
 		{"## Background Task Safety", allKinds},
 		{"## Agent Identity", allKinds},
 		{"## Available Commands", allKinds},
-		{"## Issue Body Formatting", allKinds},
-		{"### Workflow", allKinds},
+		{"## Issue Body Formatting", allNonRoomKinds},
+		{"### Workflow", allNonRoomKinds},
 		{"## Important: Always Use the `multica` CLI", allKinds},
-		{"## Output", allKinds},
+		{"## Output", allNonRoomKinds},
 		{"## Comment Formatting", issueKinds},
 		{"## Repositories", map[taskKind]bool{
 			kindIssue: true, kindAutopilotRunOnly: true, kindChat: true,
@@ -212,13 +225,18 @@ func TestBuildMetaSkillContentSlimKindMatrix(t *testing.T) {
 		{"## Sub-issue Creation", issueKinds},
 		// Quick-create included: it used to be skipped here and carry its own
 		// copy in issue_context.md, which nothing read. One index, one place.
-		{"## Skills", allKinds},
+		{"## Skills", allNonRoomKinds},
 		{"## Mentions", issueKinds},
 		{"## Attachments", issueKinds},
+		// Room-only sections (kindChatRoom dedupe).
+		{"## Group Chat", roomKinds},
+		{"## Files in the Room", roomKinds},
 	}
 
 	fixtures := map[taskKind]TaskContextForEnv{
 		kindChat: {ChatSessionID: "c-1", AgentName: "Eve", AgentID: "eve-1",
+			Repos: baseRepo, AgentSkills: baseSkill},
+		kindChatRoom: {IsChatRoom: true, ChatRoomID: "room-1", AgentName: "Eve", AgentID: "eve-1",
 			Repos: baseRepo, AgentSkills: baseSkill},
 		kindQuickCreate: {QuickCreatePrompt: "p", AgentName: "Eve", AgentID: "eve-1",
 			Repos: baseRepo, AgentSkills: baseSkill},
@@ -467,5 +485,54 @@ func TestBackgroundTaskSafetySlimHardPins(t *testing.T) {
 	// precisely no longer run-owned after handoff.
 	if strings.Contains(out, "The rules above") {
 		t.Errorf("slim Background Task Safety must not reintroduce the ambiguous \"The rules above\" scoping sentence\n---\n%s", out)
+	}
+}
+
+// TestChatRoomBriefIsSlim pins the group-chat room brief: it keeps the room
+// identity/rules/commands/file-upload/safety sections, drops the issue-brief
+// bulk that charged every room turn ~32K chars, and stays within 8K chars.
+func TestChatRoomBriefIsSlim(t *testing.T) {
+	t.Parallel()
+
+	out := buildMetaSkillContent("claude", TaskContextForEnv{
+		IsChatRoom:        true,
+		ChatRoomID:        "room-1",
+		AgentID:           "a-1",
+		AgentName:         "Eve",
+		AgentInstructions: "You are a specialist reviewer on the team.",
+		ProjectID:         "proj-1",
+		ProjectTitle:      "Multica",
+	})
+
+	if len(out) > 8*1024 {
+		t.Errorf("chat-room brief is %d chars, want <= 8192 (the issue brief was ~31.9K)", len(out))
+	}
+	for _, banned := range []string{
+		"## Instruction Precedence",
+		"### Workflow",
+		"## Comment Formatting",
+		"## Mentions",
+		"## Attachments",
+		"## Repositories",
+		"## Issue Body Formatting",
+		"## Sub-issue Creation",
+		"## Skills",
+		"## Output",
+	} {
+		if strings.Contains(out, banned) {
+			t.Errorf("chat-room brief must not carry issue-brief section %q\n---\n%s", banned, out)
+		}
+	}
+	for _, want := range []string{
+		"## Group Chat",
+		"multica room assign",
+		"multica room history",
+		"multica attachment upload",
+		"## Background Task Safety",
+		"## Agent Identity",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("chat-room brief missing %q\n---\n%s", want, out)
+		}
 	}
 }

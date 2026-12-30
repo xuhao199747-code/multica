@@ -25,16 +25,20 @@ type ChatRoom struct {
 }
 
 type ChatRoomMember struct {
-	ID               pgtype.UUID        `json:"id"`
-	RoomID           pgtype.UUID        `json:"room_id"`
-	AgentID          pgtype.UUID        `json:"agent_id"`
-	Role             string             `json:"role"`
-	SessionID        pgtype.Text        `json:"session_id"`
-	WorkDir          pgtype.Text        `json:"work_dir"`
-	RuntimeID        pgtype.UUID        `json:"runtime_id"`
-	LastReadSequence int64              `json:"last_read_sequence"`
-	JoinedAt         pgtype.Timestamptz `json:"joined_at"`
-	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	ID                     pgtype.UUID        `json:"id"`
+	RoomID                 pgtype.UUID        `json:"room_id"`
+	AgentID                pgtype.UUID        `json:"agent_id"`
+	Role                   string             `json:"role"`
+	SessionID              pgtype.Text        `json:"session_id"`
+	WorkDir                pgtype.Text        `json:"work_dir"`
+	RuntimeID              pgtype.UUID        `json:"runtime_id"`
+	LastReadSequence       int64              `json:"last_read_sequence"`
+	PreviousSessionID      pgtype.Text        `json:"previous_session_id"`
+	SessionContinuedAt     pgtype.Timestamptz `json:"session_continued_at"`
+	PendingContinueThrough int64              `json:"pending_continue_through"`
+	ContextWarnedAt        pgtype.Timestamptz `json:"context_warned_at"`
+	JoinedAt               pgtype.Timestamptz `json:"joined_at"`
+	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
 }
 
 type ChatRoomMessage struct {

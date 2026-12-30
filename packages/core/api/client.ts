@@ -5084,6 +5084,10 @@ export class ApiClient {
     return this.fetch(`/api/chat/rooms/${id}/members/${agentId}`, { method: "DELETE" });
   }
 
+  async continueChatRoomMemberSession(id: string, agentId: string): Promise<ChatRoom> {
+    return this.fetch(`/api/chat/rooms/${id}/members/${agentId}/continue-session`, { method: "POST" });
+  }
+
   async syncChatRoomMembers(id: string): Promise<ChatRoom> {
     return this.fetch(`/api/chat/rooms/${id}/sync-squad`, { method: "POST" });
   }

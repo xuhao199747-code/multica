@@ -3034,6 +3034,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 					r.Post("/approvals/{approvalId}/reject", h.RejectChatRoomApproval)
 					r.Post("/members", h.AddChatRoomMember)
 					r.Delete("/members/{agentId}", h.RemoveChatRoomMember)
+					r.Post("/members/{agentId}/continue-session", h.ContinueChatRoomMemberSession)
 					r.Post("/sync-squad", h.SyncChatRoomMembers)
 					r.Get("/routines", h.ListChatRoomRoutines)
 					r.Post("/routines", h.CreateChatRoomRoutine)
