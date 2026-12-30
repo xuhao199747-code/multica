@@ -93,6 +93,7 @@ import { RichContent } from "../../rich-content";
 import { ChatRoomAvatar } from "./chat-room-avatar";
 import { ChatRoomRoutinesDialog } from "./chat-room-routines-dialog";
 import { LiveRoomReplyRow, LiveTaskMessageRow } from "./chat-message-list";
+import { isAnnotatableRoomMessage, useRoomAnnotations } from "./use-chat-annotations";
 import { BreadcrumbHeader } from "../../layout/breadcrumb-header";
 import { useLocale, useT } from "../../i18n";
 import { roomSelectClassName } from "./chat-room-create-dialog";
@@ -516,6 +517,19 @@ export function ChatRoomView({
     if (m.sender_type === "system") return t(($) => $.room.messages.system);
     return memberName(m.sender_id);
   };
+
+  const annotationSources = useMemo(
+    () => messages
+      .filter(isAnnotatableRoomMessage)
+      .map((m) => ({ id: m.id, name: messageSenderName(m) })),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- sender names follow the room roster
+    [messages, room?.members, agentById, currentUserName, t],
+  );
+  const annotations = useRoomAnnotations({ roomId, sources: annotationSources });
+  const setMessageListElement = useCallback((node: HTMLDivElement | null) => {
+    listRef.current = node;
+    annotations.cardRef(node);
+  }, [annotations.cardRef]);
 
   const handleReply = (message: ChatRoomMessage) => {
     setReplyTo(message);
@@ -990,12 +1004,14 @@ export function ChatRoomView({
       />
 
       <div
-        ref={listRef}
+        ref={setMessageListElement}
         data-testid="room-message-list"
         onScroll={handleMessageListScroll}
         style={{ overflowAnchor: "none" }}
         className={cn("min-h-0 flex-1 overflow-y-auto", CHAT_GUTTER)}
+        {...annotations.captureProps}
       >
+        {annotations.popup}
         <div ref={contentRef} className={cn(CHAT_COLUMN, "space-y-4 py-4")}>
           {hasOlderMessages && (
             <div className="flex justify-center">
@@ -1100,6 +1116,7 @@ export function ChatRoomView({
         draftKeyOverride={draftKey}
         editorKeyOverride="chat-room-composer"
         focusRequest={composerFocusRequest}
+        annotations={annotations}
         placeholderOverride={t(($) => $.room.composer.placeholder)}
         inputAriaLabel={t(($) => $.room.composer.input_aria)}
         projects={projects}
@@ -2158,13 +2175,15 @@ function RoomMessageRow({
             />
           )}
           {hasContent && (
-            <RichContent
-              content={message.content}
-              attachments={message.attachments}
-              density="compact"
-              phase="settled"
-              className="leading-relaxed"
-            />
+            <div data-comment-content={isAnnotatableRoomMessage(message) ? message.id : undefined}>
+              <RichContent
+                content={message.content}
+                attachments={message.attachments}
+                density="compact"
+                phase="settled"
+                className="leading-relaxed"
+              />
+            </div>
           )}
           {hasAttachments && (
             <AttachmentList

@@ -5,7 +5,7 @@ import { useInfiniteQuery, type InfiniteData, type UseInfiniteQueryResult } from
 import { toast } from "sonner";
 import { chatMessagesPageOptions } from "@multica/core/chat/queries";
 import { useCommentDraftStore, type CommentDraftKey } from "@multica/core/issues/stores";
-import type { ChatMessage, ChatMessagesPage } from "@multica/core/types";
+import type { ChatMessage, ChatMessagesPage, ChatRoomMessage } from "@multica/core/types";
 import { useCommentAnnotations } from "../../issues/components/use-comment-annotations";
 import { useT } from "../../i18n";
 
@@ -38,6 +38,22 @@ async function loadOlderUntil(query: MessagesQuery, messageId: string): Promise<
     if (result.isFetchNextPageError) return false;
   }
   return hasMessage(result.data?.pages, messageId);
+}
+
+/** Persisted agent messages in a room are the only annotatable group-chat text. */
+export function isAnnotatableRoomMessage(message: ChatRoomMessage): boolean {
+  return message.sender_type === "agent" &&
+    message.message_kind !== "approval" &&
+    message.message_kind !== "routine" && !!message.content.trim();
+}
+
+export function useRoomAnnotations({ roomId, sources }: {
+  roomId: string;
+  sources: { id: string; name: string }[];
+}) {
+  const draftKey: CommentDraftKey = `chat-room:${roomId}`;
+  const annotations = useCommentAnnotations({ draftKey, sources, enabled: !!roomId });
+  return { ...annotations, draftKey };
 }
 
 export type ChatAnnotations = ReturnType<typeof useChatAnnotations>;
