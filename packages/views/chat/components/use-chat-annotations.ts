@@ -51,7 +51,7 @@ export function useRoomAnnotations({ roomId, sources }: {
   roomId: string;
   sources: { id: string; name: string }[];
 }) {
-  const draftKey: CommentDraftKey = `chat-room:${roomId}`;
+  const draftKey = `chat-room:${roomId}` as CommentDraftKey;
   const annotations = useCommentAnnotations({ draftKey, sources, enabled: !!roomId });
   return { ...annotations, draftKey };
 }
@@ -75,7 +75,7 @@ export function useChatAnnotations({ sessionId, agentName, enabled }: {
       .map((message) => ({ id: message.id, name: agentName ?? "" })),
     [pages, agentName],
   );
-  const draftKey: CommentDraftKey = `chat:${sessionId ?? ""}`;
+  const draftKey = `chat:${sessionId ?? ""}` as CommentDraftKey;
   // The floating chat window is z-50; markers default below it.
   const annotations = useCommentAnnotations({ draftKey, sources, enabled: enabled && !!sessionId, markerZIndex: 50 });
   const revealSourceRef = useRef<RevealChatMessage | null>(null);

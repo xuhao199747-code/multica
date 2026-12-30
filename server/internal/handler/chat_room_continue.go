@@ -153,13 +153,24 @@ func chatRoomContextDecision(inputTokens int64, model string) chatRoomContextHea
 // maxTaskUsageInputTokens reads the largest input_tokens row of a task's usage
 // (one row per provider/model; the largest is the request context driver).
 func maxTaskUsageInputTokens(usage []db.TaskUsage) int64 {
+	tokens, _ := maxTaskUsageInputTokensAndModel(usage)
+	return tokens
+}
+
+// maxTaskUsageInputTokensAndModel returns the largest input_tokens row and the
+// model that produced it. The usage row carries the actual provider model, so
+// it is preferred over an optional agent.model when resolving the context
+// window.
+func maxTaskUsageInputTokensAndModel(usage []db.TaskUsage) (int64, string) {
 	var max int64
+	var model string
 	for _, u := range usage {
 		if u.InputTokens > max {
 			max = u.InputTokens
+			model = strings.TrimSpace(u.Model)
 		}
 	}
-	return max
+	return max, model
 }
 
 // maybeContinueChatRoomMemberSession runs after a visible room task completes.
@@ -179,13 +190,14 @@ func (h *Handler) maybeContinueChatRoomMemberSession(ctx context.Context, room d
 		slog.Warn("chat room continuation: load task usage failed", "room_id", uuidToString(room.ID), "task_id", uuidToString(rt.AgentTaskID), "error", err)
 		return
 	}
-	inputTokens := maxTaskUsageInputTokens(usage)
+	inputTokens, model := maxTaskUsageInputTokensAndModel(usage)
 	if inputTokens <= 0 {
 		return
 	}
-	model := ""
-	if agent, aerr := h.Queries.GetAgent(ctx, rt.OwnerAgentID); aerr == nil {
-		model = agent.Model.String
+	if model == "" {
+		if agent, aerr := h.Queries.GetAgent(ctx, rt.OwnerAgentID); aerr == nil {
+			model = strings.TrimSpace(agent.Model.String)
+		}
 	}
 	switch chatRoomContextDecision(inputTokens, model) {
 	case chatRoomContextContinue:
@@ -201,7 +213,8 @@ func (h *Handler) maybeContinueChatRoomMemberSession(ctx context.Context, room d
 			"model", model,
 			"through", through,
 		)
-		h.applyPendingChatRoomContinuations(ctx, room.ID)
+		// The pending marker is applied by the caller after completion
+		// orchestration, once the room is idle.
 	case chatRoomContextWarn:
 		h.maybeWarnChatRoomMemberContext(ctx, room, rt.OwnerAgentID, inputTokens, model)
 	}

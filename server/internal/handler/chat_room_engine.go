@@ -399,6 +399,11 @@ func (h *Handler) chatRoomAfterTaskTerminal(ctx context.Context, agentTaskID pgt
 			h.publishChatRoom(protocol.EventChatRoomUpdated, uuidToString(room.WorkspaceID), uuidToString(room.CreatorID), uuidToString(room.ID), map[string]any{
 				"room_id": uuidToString(room.ID),
 			})
+			// DAWE-127: evaluate this member's context threshold BEFORE the
+			// completion orchestration below can enqueue new visible tasks for
+			// this turn. The pending continuation itself is only applied after
+			// orchestration, once the room is idle.
+			h.maybeContinueChatRoomMemberSession(ctx, room, rt)
 			// DAWE-108: promote a standby only when the primary explicitly asks
 			// for help, otherwise release the standby for this turn.
 			h.handleRoomTaskCompletionFallback(ctx, room, fresh)
@@ -408,10 +413,6 @@ func (h *Handler) chatRoomAfterTaskTerminal(ctx context.Context, agentTaskID pgt
 			h.chatRoomDispatchLeaderMentions(ctx, room, fresh)
 		}
 		h.chatRoomOrchestrateCompletedTask(ctx, room, rt)
-		// DAWE-127: automatic session continuation when this member's latest
-		// input tokens approach the model context window, plus application of
-		// any pending continuation once the room is idle.
-		h.maybeContinueChatRoomMemberSession(ctx, room, rt)
 		h.applyPendingChatRoomContinuations(ctx, room.ID)
 	}
 }

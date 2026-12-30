@@ -78,12 +78,20 @@ func TestChatRoomContextDecisionEnvOverrides(t *testing.T) {
 }
 
 func TestMaxTaskUsageInputTokens(t *testing.T) {
-	usage := []db.TaskUsage{{InputTokens: 120}, {InputTokens: 640}, {InputTokens: 310}}
+	usage := []db.TaskUsage{
+		{InputTokens: 120, Model: "m-a"},
+		{InputTokens: 640, Model: " commandcode/deepseek/deepseek-v4.1-flash "},
+		{InputTokens: 310, Model: "m-b"},
+	}
 	if got := maxTaskUsageInputTokens(usage); got != 640 {
 		t.Errorf("maxTaskUsageInputTokens = %d, want 640", got)
 	}
 	if got := maxTaskUsageInputTokens(nil); got != 0 {
 		t.Errorf("maxTaskUsageInputTokens(nil) = %d, want 0", got)
+	}
+	tokens, model := maxTaskUsageInputTokensAndModel(usage)
+	if tokens != 640 || model != "commandcode/deepseek/deepseek-v4.1-flash" {
+		t.Errorf("maxTaskUsageInputTokensAndModel = (%d, %q), want (640, deepseek model)", tokens, model)
 	}
 }
 
