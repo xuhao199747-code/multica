@@ -420,7 +420,24 @@ func (h *Handler) applyPendingChatRoomContinuations(ctx context.Context, roomID 
 	}
 	if summaryThrough < maxThrough || room.MemoryReviewedThrough < maxThrough {
 		h.ensureChatRoomContinuationFlush(ctx, room, maxThrough)
-		return
+		// ensure can synchronously advance either cursor: when the pending
+		// range holds no visible messages (e.g. the latest message is a system
+		// notice), scheduleForcedChatRoomSummary upserts the summary through
+		// and scheduleForcedChatRoomMemoryReview advances the memory cursor in
+		// this same call. Re-read both cursors so an immediately satisfied
+		// flush applies now instead of waiting for the next visible reply.
+		freshRoom, rerr := h.Queries.GetChatRoom(ctx, room.ID)
+		if rerr != nil || freshRoom.Status != "active" {
+			return
+		}
+		room = freshRoom
+		summaryThrough = 0
+		if s, serr := h.Queries.GetChatRoomSummary(ctx, room.ID); serr == nil {
+			summaryThrough = s.ThroughSequence
+		}
+		if summaryThrough < maxThrough || room.MemoryReviewedThrough < maxThrough {
+			return
+		}
 	}
 	if active, aerr := h.Queries.CountActiveVisibleChatRoomTasks(ctx, room.ID); aerr != nil || active > 0 {
 		return
